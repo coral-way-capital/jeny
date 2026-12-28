@@ -9,6 +9,7 @@ priv struct PruneIndex {
     groups: Map<str, u8> = Map.new(),
     evaluated: Map<str, u64> = Map.new(),
     graphs: Vec<Provenance> = [],
+    callers: WebCallers = WebCallers {},
 }
 
 priv struct Provenance {
@@ -163,13 +164,8 @@ priv fn dynamic_access(t: Vec<Token>, i: u64) -> bool {
     }
 }
 
-priv fn uncertain_name(mut g: Provenance, raw: str, file: u64, line: u64) {
-    let .Some(name) = string_key(raw) else { return }
-    if name.is_empty() || !id_start(name.byte(0)) { return }
-    for i in 1..name.len() {
-        if !id_part(name.byte(i)) { return }
-    }
-    let label = g.labels.ensure_str("Possible name lookup in a string", 0)
+priv fn uncertain_name(mut g: Provenance, name: str, file: u64, line: u64) {
+    let label = g.labels.ensure_str("Possible lookup by name", 0)
     remember_name(mut g, name, Step { file: file, line: line, origin: .Unknown, label: label })
 }
 
@@ -178,8 +174,8 @@ priv fn record_reference(mut g: Provenance, cursor: Caller, t: Vec<Token>, i: u6
         let label = g.labels.ensure_str("Unresolved dynamic lookup", 0)
         g.dynamic = .Some(Step { file: cursor.file, line: t[i].line, origin: .Unknown, label: label })
     }
-    if t[i].kind is .Literal {
-        uncertain_name(mut g, t[i].text, cursor.file, t[i].line)
+    if lookup_name(t, i, web) is .Some(name) {
+        uncertain_name(mut g, name, cursor.file, t[i].line)
     } else if local_reference(t, i, qualifier) {
         let site = caller_step(cursor, t[i].line)
         remember_name(mut g, t[i].text, site)
@@ -207,20 +203,23 @@ priv fn collect_edges(mut g: Provenance, file: u64, path: str, t: Vec<Token>, sc
     }
 }
 
-priv fn collect_prune(mut idx: PruneIndex, report: Report, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
-    if is_web(lang) && report.checks.unused_imports {
-        for i in 0..t.len() {
-            if t[i].text == "eval" && word(t, i + 1) == "(" {
-                idx.evaluated.insert_str_view(path, t[i].line)
-                break
-            }
+priv fn remember_eval(mut idx: PruneIndex, path: str, t: Vec<Token>) {
+    for i in 0..t.len() {
+        if t[i].text == "eval" && word(t, i + 1) == "(" {
+            idx.evaluated.insert_str_view(path, t[i].line)
+            break
         }
     }
+}
+
+priv fn collect_prune(mut idx: PruneIndex, report: Report, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
+    if is_web(lang) && report.checks.unused_imports { remember_eval(mut idx, path, t) }
     if !report.checks.dead_code { return }
     let local = is_web(lang) && module_scope(t, path)
+    if local { browser_callers(mut idx.callers, report.files.len(), path, t) }
     let domain = if local { "module/${path}" } else { shared_domain(t, lang) }
     let k = idx.groups.ensure_str(domain, 0)
-    if k == idx.graphs.len() { idx.graphs.push(Provenance { base: Graph { local: local } }) }
+    if k == idx.graphs.len() { idx.graphs.push(Provenance { base: Graph { local: local, web: is_web(lang) } }) }
     collect_edges(mut idx.graphs[k], report.files.len(), path, t, scopes, lang)
 }
 

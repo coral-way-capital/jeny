@@ -1,0 +1,121 @@
+namespace jeny
+
+// Explicit imports and free calls in test runners can reach helpers which
+// look private in isolation. Resolve by file first. Name-only fallback is
+// restricted to plain browser scripts, never private names in modules.
+priv struct WebCallers {
+    imports: Vec<CallerImport> = [],
+    scripts: Map<str, Step> = Map.new(),
+    resolved: Map<str, Step> = Map.new(),
+}
+
+priv struct CallerImport {
+    link: ImportSite,
+    names: Vec<str>,
+    site: Step,
+}
+
+priv fn runner_script(path: str) -> bool {
+    if test_file(path) { return true }
+    let normalized = "/${std.text.ascii_lower_str(path)}"
+    normalized.contains("/qa/") || normalized.contains("/scripts/") ||
+        normalized.contains("/e2e/") || normalized.contains(".qa.")
+}
+
+priv fn caller_module(t: Vec<Token>, from: u64, file: str) -> Option<str> {
+    let .Some(name) = web_literal(t, from + 1) else { return .None }
+    if name.starts_with("@/") { return .Some(name.clone()) }
+    local_module(t, from, file)
+}
+
+priv fn caller_names_end(t: Vec<Token>, i: u64) -> u64 {
+    if t[i].text != "require" { return import_end(t, i) }
+    if before(t, i) == "=" && word(t, i + 1) == "(" && t[i].previous == 0 { return i - 1 }
+    i
+}
+
+priv fn add_caller_import(mut index: WebCallers, file: str, t: Vec<Token>, i: u64, site: Step) {
+    let from = caller_names_end(t, i)
+    if from == i || before(t, from) != "}" { return }
+    let source = if t[i].text == "require" { i + 1 } else { from }
+    let .Some(path) = caller_module(t, source, file) else { return }
+    let link = ImportSite { file: file.clone(), target: path.clone(), line: site.line, lang: .TypeScript }
+    let names = named_specifiers(t, from)
+    index.imports.push(CallerImport { link: move link, names: move names, site: site })
+}
+
+priv fn free_call(t: Vec<Token>, i: u64) -> bool {
+    if word(t, i + 1) != "(" || !named_reference(t, i) { return false }
+    if before(t, i) == "function" || reserved_method(t[i].text) { return false }
+    word(t, after_group(t, i + 1)) != "{"
+}
+
+priv fn browser_callers(mut index: WebCallers, file: u64, path: str, t: Vec<Token>) {
+    let runner = runner_script(path)
+    for i in 0..t.len() {
+        let site = Step { file: file, line: t[i].line, origin: .Unknown }
+        match t[i].text {
+            "import" | "export" | "require" => add_caller_import(mut index, path, t, i, site),
+            _ if runner && free_call(t, i) => index.scripts.insert_str_view(t[i].text, site),
+            _ => {},
+        }
+    }
+}
+
+priv fn resolve_callers(mut index: WebCallers, report: Report) {
+    if index.imports.is_empty() { return }
+    let files: Set<str> = Set.new()
+    for file in report.files { let _ = files.insert_str_view(file.path) }
+    let links = ImportTable {}
+    let entries = std.mem.take(mut index.imports)
+    for item in entries {
+        let .Some(path) = resolved_site(files, links, item.link) else { continue }
+        for name in item.names {
+            index.resolved.insert("${path}\u{0}${name}", item.site)
+        }
+    }
+}
+
+priv fn external_caller(index: WebCallers, graph: Graph, d: Definition) -> Option<Step> {
+    if !graph.web { return .None }
+    let name = graph.names.keys_view()[d.id]
+    let key = "${d.location.path}\u{0}${name}"
+    if (try index.resolved.get_str(key)) is .Ok(site) { return .Some(site) }
+    if !graph.local { return index.scripts.lookup(name) }
+    .None
+}
+
+// A named global member is as uncertain as the equivalent bracket lookup.
+// Ignore ordinary object fields and test titles, which are not lookups.
+priv fn global_member(t: Vec<Token>, i: u64) -> bool {
+    if i < 2 || !(t[i].kind is .Word) { return false }
+    if before(t, i) != "." && before(t, i) != "?." { return false }
+    match t[i - 2].text {
+        "window" | "global" | "globalThis" | "registry" => true,
+        _ => false,
+    }
+}
+
+priv fn lookup_name(t: Vec<Token>, i: u64, web: bool) -> Option<str> {
+    if web && global_member(t, i) { return .Some(t[i].text.clone()) }
+    if !(t[i].kind is .Literal) { return .None }
+    let .Some(name) = string_key(t[i].text) else { return .None }
+    if name.is_empty() || !id_start(name.byte(0)) { return .None }
+    for k in 1..name.len() {
+        if !id_part(name.byte(k)) { return .None }
+    }
+    .Some(name.clone())
+}
+
+priv fn web_test_title(t: Vec<Token>, i: u64) -> bool {
+    if i < 2 || before(t, i) != "(" { return false }
+    if web_test_head(t, i - 2) { return true }
+    i >= 4 && t[i - 3].text == "." && web_test_head(t, i - 4)
+}
+
+priv fn possible_reference(mut graph: Graph, t: Vec<Token>, i: u64) {
+    if !graph.web || graph.dynamic { return }
+    if dynamic_access(t, i) { graph.dynamic = true; return }
+    let .Some(name) = lookup_name(t, i, true) else { return }
+    if !web_test_title(t, i) { reference(mut graph, std.u64.MAX, name) }
+}

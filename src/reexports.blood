@@ -1,0 +1,78 @@
+namespace jeny
+
+// Export labels are deliberately not local references. A direct re-export
+// instead keeps the binding for that exact module and original source name.
+priv struct Reexports {
+    named: Set<str> = Set.new(),
+    all: Set<str> = Set.new(),
+}
+
+priv fn original_specifier(t: Vec<Token>, first: u64) -> str {
+    let k = first
+    if word(t, k) == "type" && !binding_end(word(t, k + 1)) && word(t, k + 1) != "as" { k += 1 }
+    if k >= t.len() { return "" }
+    quoted_text(t[k].text) ?? t[k].text.clone()
+}
+
+priv fn named_specifiers(t: Vec<Token>, from: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    if before(t, from) != "}" { return names }
+    let open = t[from - 1].mate
+    if open >= from { return names }
+    for k in open + 1..from - 1 {
+        if k > open + 1 && t[k - 1].text != "," { continue }
+        names.push(original_specifier(t, k))
+    }
+    names
+}
+
+priv fn record_reexport(mut result: Reexports, t: Vec<Token>, start: u64) {
+    let first = if word(t, start + 1) == "type" { start + 2 } else { start + 1 }
+    if word(t, first) != "{" && word(t, first) != "*" { return }
+    let from = import_end(t, start)
+    if from == start { return }
+    let .Some(source) = quoted_text(t[from + 1].text) else { return }
+    if word(t, first) == "*" {
+        if word(t, first + 1) == "as" { let _ = result.named.insert("${source}\u{0}*") }
+        else { let _ = result.all.insert(move source) }
+        return
+    }
+    for name in named_specifiers(t, from) {
+        let _ = result.named.insert("${source}\u{0}${name}")
+    }
+}
+
+priv fn reexports(t: Vec<Token>, lang: Language) -> Reexports {
+    let result = Reexports {}
+    if !is_web(lang) { return result }
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i].text == "export" { record_reexport(mut result, t, i) }
+        i = after_group(t, i)
+    }
+    result
+}
+
+priv fn original_import(t: Vec<Token>, start: u64, k: u64) -> str {
+    if k == start + 1 || (k == start + 2 && word(t, start + 1) == "type") { return "default" }
+    let name = imported_name(t, k)
+    quoted_text(name) ?? name.to_owned()
+}
+
+priv fn exported_binding(exports: Reexports, source: str, name: str) -> bool {
+    if exports.named.contains("${source}\u{0}${name}") { return true }
+    name != "default" && name != "*" && exports.all.contains(source)
+}
+
+priv fn keep_reexports(mut used: Set<str>, exports: Reexports, t: Vec<Token>, start: u64, end: u64, ids: Vec<u64>) {
+    if exports.named.is_empty() && exports.all.is_empty() { return }
+    if t[start].text != "import" || end < 2 || t[end - 2].text != "from" { return }
+    let .Some(source) = quoted_text(t[end - 1].text) else { return }
+    let i = ids.len()
+    while i > 0 && ids[i - 1] > start {
+        i -= 1
+        if exported_binding(exports, source, original_import(t, start, ids[i])) {
+            let _ = used.insert_str_view(t[ids[i]].text)
+        }
+    }
+}

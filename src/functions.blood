@@ -228,10 +228,23 @@ priv fn statement_boundary(t: Vec<Token>, start: u64, i: u64) -> bool {
     i > start && t[i].line > t[i - 1].last && starts_statement(t[i].text)
 }
 
+// A postfix update, non-null assertion or TS instantiation can end an arrow
+// expression. A prefix operator or a comparison still needs its operand.
+priv fn complete_operand(t: Vec<Token>, start: u64, i: u64) -> bool {
+    if !(t[i].kind is .Punct) || closer(t[i].text) { return true }
+    if i == start { return false }
+    match t[i].text {
+        "++" | "--" | "!" => !(t[i - 1].kind is .Punct) || closer(t[i - 1].text),
+        ">" => generic_head(t, i + 1) < i,
+        _ => false,
+    }
+}
+
 // A new identifier after a complete expression can start a statement without
 // a semicolon. Continuation operators and multiline operands stay attached.
 priv fn new_expression(t: Vec<Token>, start: u64, i: u64) -> bool {
-    if i <= start || t[i].line <= t[i - 1].last || !(t[i].kind is .Word) { return false }
+    if i <= start || t[i].line <= t[i - 1].last { return false }
+    if !(t[i].kind is .Word) && t[i].text != "!" && t[i].text != "~" { return false }
     match t[i].text {
         "as" | "satisfies" | "in" | "instanceof" | "of" | "is" => return false,
         _ => {},
@@ -241,7 +254,7 @@ priv fn new_expression(t: Vec<Token>, start: u64, i: u64) -> bool {
         "void" | "delete" | "is" | "of" | "yield" | "throw" => return false,
         _ => {},
     }
-    !(t[i - 1].kind is .Punct) || closer(t[i - 1].text)
+    complete_operand(t, start, i - 1)
 }
 
 priv fn expression_end(t: Vec<Token>, start: u64) -> u64 {
