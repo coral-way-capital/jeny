@@ -378,8 +378,11 @@ class GitReview(unittest.TestCase):
             self.assertFalse((self.repo / "unexpected").exists())
             self.assertEqual(state(), baseline)
 
-    def test_outside_repository(self):
-        info = self.review("--staged", "--ai-preview", cwd=self.home, code=2)
+    def test_outside_working_tree(self):
+        # A bare repository stays outside any enclosing checkout, even in TMPDIR.
+        bare = self.home / "bare"
+        self.git("init", "--bare", "-q", str(bare))
+        info = self.review("--staged", "--ai-preview", cwd=bare, code=2)
         self.assertIn("Git working tree", str(info["warnings"]))
         self.assertEqual(info["ai"]["status"], "skipped")
 

@@ -105,6 +105,11 @@ contains 'cognitive-complexity'
 expect_status 2 scan demo --max-cognitive -1
 expect_status 2 scan demo --max-cognitive=1000001
 
+# Run the self-check before creating source fixtures in an in-tree TMPDIR.
+expect_status 0 check .
+expect_status 0 check src --json
+contains '"findings":[]'
+
 # Cross-file reachability and Rust method resolution must not depend on file order.
 mkdir "$tmp/mixed"
 printf 'namespace inventory\npriv fn count() -> u64 { 1 }\n' > "$tmp/mixed/a.blood"
@@ -127,9 +132,6 @@ contains 'Quality check inconclusive'
 expect_status 2 scan "$tmp/broken.js" --json
 contains '"unused_imports":0'
 contains '"dead_functions":0'
-expect_status 0 check .
-expect_status 0 check src --json
-contains '"findings":[]'
 expect_status 2 scan "$tmp/missing" --json
 contains 'Cannot access scan path'
 expect_status 2 scan "$tmp/first"
