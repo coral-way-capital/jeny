@@ -17,6 +17,7 @@ priv struct Unit {
     path: str,
     family: Language,
     items: Vec<Piece>,
+    preamble: u64 = 0,
 }
 
 priv struct Corpus {
@@ -39,7 +40,8 @@ priv fn add_unit(mut pool: Corpus, path: str, lang: Language, x: Lexed, cfg: Lim
         })
     }
     let family = if is_web(lang) { Language.JavaScript } else { lang }
-    pool.units.push(Unit { path: path.clone(), family: family, items: move parts })
+    let preamble = if pool.facts.command is .Review && is_web(lang) { import_prefix(x.tokens) } else { 0u64 }
+    pool.units.push(Unit { path: path.clone(), family: family, items: move parts, preamble: preamble })
 }
 
 @derive(Copy)
@@ -50,6 +52,7 @@ priv struct Region {
     earlier: Anchor,
     later: Anchor,
     length: u64,
+    signature: u64 = 0,
 }
 
 priv fn occupied(u: Unit, start: u64, n: u64) -> u64 {

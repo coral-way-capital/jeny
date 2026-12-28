@@ -34,6 +34,8 @@ priv struct Evidence {
 @derive(std.Json)
 priv struct Insight {
     @std.Json(omit_empty: true)
+    changed_file: Option<bool> = .None,
+    @std.Json(omit_empty: true)
     similarity_percent: Option<u64> = .None,
     @std.Json(omit_empty: true)
     delegation: str = "",

@@ -24,6 +24,7 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
 "#
     text.push(workflow_help())
     text.push(r#"Reports
+  --all-files                     Include indirect review findings outside changed hunks
   --functions                     Show every function and its measurements
   --top N                         Show up to N text results in scan, check, metrics or improve (default 5)
   --explain                       Explain the evidence behind each result
@@ -200,6 +201,7 @@ priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
 
 priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
     match arg {
+        "--all-files" if opts.command is .Review => opts.all_files = true,
         "--preview" => opts.work.preview = true,
         "--patch" => opts.work.patch = true,
         "--exact-ref" => opts.git.exact = true,

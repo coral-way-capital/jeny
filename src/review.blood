@@ -22,27 +22,29 @@ priv fn compare_surface(mut out: Outcome, old: Revision, new: Revision) {
     out.findings.push(move row)
 }
 
-priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewIndex) {
+priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewIndex, matches: RevisionMatches) {
     let a = left.revisions
     let b = right.revisions
     for key in a.keys_view() {
         let .Some(old) = a.get_view(key) else { continue }
-        let .Some(new) = b.get_view(key) else {
-            unpaired(mut out, old[0], "before", "No counterpart with this path and name.")
+        let id = matches.forward.get_str(key) ?? key.clone()
+        let .Some(new) = b.get_view(id) else {
+            unpaired(mut out, old[0], "before", "No unambiguous counterpart.")
             continue
         }
         if old.len() != 1 || new.len() != 1 {
             unpaired(mut out, old[0], "before", "Ambiguous name (${old.len()} before, ${new.len()} after).")
             continue
         }
-        compare_conditions(mut out, old[0], new[0])
+        let helpers = matches.helpers.get_str(key) ?? []
+        compare_conditions(mut out, old[0], new[0], right, helpers)
         compare_surface(mut out, old[0], new[0])
         compare_inputs(mut out, old[0], new[0])
     }
     for key in b.keys_view() {
-        if a.contains(key) { continue }
+        if a.contains(key) || matches.backward.contains_str(key) { continue }
         let .Some(new) = b.get_view(key) else { continue }
-        unpaired(mut out, new[0], "after", "No counterpart with this path and name.")
+        unpaired(mut out, new[0], "after", "No unambiguous counterpart.")
     }
 }
 
@@ -72,10 +74,16 @@ priv fn review(before: Analysis, after: Analysis, opts: Options) -> Outcome {
         result.warnings.push(Notice { path: opts.root.clone(), message: "Use two files in the same language." })
         return result
     }
-    compare_revisions(mut result, left, right)
+    let matches = revision_matches(before, after)
+    let scope = review_scope(before, after)
+    compare_revisions(mut result, left, right, matches)
     compare_tests(mut result, left, right)
-    compare_findings(mut result, before, after)
+    compare_findings(mut result, before, after, matches, scope)
     compare_work(mut result, before, after)
+    if opts.command is .Review {
+        mark_scope(mut result.findings, scope, opts.all_files)
+        mark_scope(mut result.unmatched, scope, opts.all_files)
+    }
     result
 }
 

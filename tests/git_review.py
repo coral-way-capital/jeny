@@ -182,7 +182,7 @@ class GitReview(unittest.TestCase):
         self.git("add", "--all")
         staged = self.review("--staged", "--ai-preview")
         self.assertEqual(self.changes(staged), expected)
-        self.assertEqual(staged["summary"]["unmatched"], 2)
+        self.assertEqual(staged["summary"]["unmatched"], 0)
         self.commit()
         self.assertEqual(self.changes(self.review("--last")), expected)
         (self.repo / new_name).unlink()

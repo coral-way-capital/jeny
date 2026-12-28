@@ -1,0 +1,75 @@
+namespace jeny
+
+// A rename with edits may have neither the same name nor an unchanged
+// body. Require a majority of the eight-token windows on both sides, and
+// count only windows unique to one candidate. Small or ambiguous functions
+// stay unmatched. No pairwise cross-product is needed.
+@overflow(wrap)
+priv fn body_windows(r: Revision, minimum: u64 = 16) -> Vec<u64> {
+    let windows: Vec<u64> = []
+    if r.size < minimum || r.name.starts_with("<") { return windows }
+    let factor: u64 = 1
+    for _ in 0..8 { factor *= 1000003 }
+    let value: u64 = 0
+    for i in 0..r.size {
+        value = value * 1000003 + r.fragments[i]
+        if i >= 8 { value -= r.fragments[i - 8] * factor }
+        if i >= 7 { windows.push(value) }
+    }
+    windows
+}
+
+priv fn window_owners(left: ReviewIndex, paired: Map<str, str>) -> Map<u64, u64> {
+    let owners: Map<u64, u64> = Map.new()
+    let ids = left.revisions.keys_view()
+    for i in 0..ids.len() {
+        if paired.contains_str(ids[i]) { continue }
+        let .Some(group) = left.revisions.get_view(ids[i]) else { continue }
+        if group.len() != 1 { continue }
+        for key in body_windows(group[0]) {
+            let owner = if owners.contains(key) { std.u64.MAX } else { i }
+            owners.insert(key, owner)
+        }
+    }
+    owners
+}
+
+priv fn majority(hits: u64, size: u64) -> bool {
+    size >= 16 && 2 * hits > size - 7
+}
+
+priv fn similar_body(left: ReviewIndex, owners: Map<u64, u64>, r: Revision) -> str {
+    let counts: Map<u64, u64> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let best: u64 = 0
+    let max: u64 = 0
+    for key in body_windows(r) {
+        let id = owners.get(key) ?? std.u64.MAX
+        if id == std.u64.MAX || !seen.insert(key) { continue }
+        let votes = (counts.get(id) ?? 0) + 1
+        counts.insert(id, votes)
+        if votes > max { best = id; max = votes }
+    }
+    if !majority(max, r.size) { return "" }
+    let id = left.revisions.keys_view()[best]
+    let .Some(rows) = left.revisions.get_view(id) else { return "" }
+    if rows[0].family != r.family || !majority(max, rows[0].size) { return "" }
+    id.clone()
+}
+
+priv fn pair_similar(mut m: RevisionMatches, left: ReviewIndex, right: ReviewIndex) {
+    let owners = window_owners(left, m.forward)
+    if owners.is_empty() { return }
+    let found: Map<str, str> = Map.new()
+    for id in right.revisions.keys_view() {
+        if m.backward.contains_str(id) { continue }
+        let .Some(group) = right.revisions.get_view(id) else { continue }
+        if group.len() != 1 { continue }
+        let old = similar_body(left, owners, group[0])
+        if !old.is_empty() { unique_key(mut found, move old, id) }
+    }
+    for key in found.keys_view() {
+        let id = found.get_str(key) ?? ""
+        if !id.is_empty() { pair_revisions(mut m, key, id) }
+    }
+}

@@ -61,6 +61,7 @@ priv struct Options {
     ai: AiOptions = AiOptions {},
     command: Command = .Scan,
     before: str = "",
+    all_files: bool = false,
     fail_on_findings: bool = false,
     checks: Checks = Checks {},
     root: str = ".",

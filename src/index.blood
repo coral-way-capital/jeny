@@ -82,7 +82,7 @@ priv fn collect_copies(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>, mu
             let .Some(raw) = best.pair else { continue }
             let pair = trim_declaration(pool, raw, cfg)
             if add_duplicate(mut findings, pool, pair, cfg.min_tokens) { changed += 1 }
-            if reuse_command(pool.facts.command) { pairs.push(pair) }
+            remember_copy(mut pairs, pool, pair)
             used = pair.later.pos + pair.length
         }
     }
