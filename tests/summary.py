@@ -116,6 +116,37 @@ class Summary(unittest.TestCase):
         self.assertIn("98 more warnings", out)
         self.assertEqual(out.count("  warning   "), 2)
 
+    def test_prune_top_limits_each_text_section_only(self):
+        (self.root / "prune.ts").write_text("""
+function first() {}
+function second() {}
+function third() {}
+function shared() { inner() }
+function inner() {}
+test("uses helper", () => shared())
+function maybe() { indirect() }
+function indirect() {}
+export const callback = registry["maybe"]
+""")
+        args = ("prune", "--explain", "--functions", "--fail-on-findings")
+        full = self.data(*args, code=1)
+        self.assertEqual(len(full["findings"]), 3)
+        self.assertEqual(len(full["uncertain"]), 2)
+        self.assertEqual(len(full["kept"]), 2)
+        self.assertEqual(self.data(*args, "--top", "1", code=1), full)
+        short = self.cli(*args, "--top=1", code=1)
+        self.assertEqual(short.count("  unreferenced   "), 1)
+        self.assertEqual(short.count("  unknown   "), 1)
+        self.assertEqual(short.count("  test-only   "), 1)
+        self.assertIn("2 more findings", short)
+        self.assertIn("3 findings", short)
+        self.assertIn("more functions", short)
+        self.assertIn("--top N", short)
+        self.assertEqual(self.cli("prune", "--top", "2").count("  unreferenced   "), 2)
+        self.cli("prune", "--rule", "dead-code", "--top", "10")
+        self.cli("prune", "--top", "0", code=2)
+        self.cli("prune", "--top=1001", code=2)
+
 
 if __name__ == "__main__":
     unittest.main()

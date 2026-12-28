@@ -582,7 +582,12 @@ cannot establish that two programs behave identically.
 ```sh
 ./bin/jeny prune demo --explain
 ./bin/jeny prune demo-after --explain
+./bin/jeny prune src --rule unreferenced --top 10
 ```
+
+Use `--top N` to limit each section of a prune text report, including
+uncertain callers and kept helpers. Counts, JSON and exit status still
+cover every matching result.
 
 In the original snapshot, `retired_rate` has no observed caller. In the
 second snapshot a [historical test](demo-after/rates_test.blood#L3) calls
