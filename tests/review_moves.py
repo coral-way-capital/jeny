@@ -312,6 +312,36 @@ export function finish(job) { return job.catch(() => false); }
         row, = self.review(*args)["findings"]
         self.assertEqual(row["location"]["path"], "z.ts")
 
+    def test_partial_extraction_and_an_independent_new_copy_in_either_order(self):
+        def prefix(name, call):
+            return "".join(f"  {call}({name}, {i});\n" for i in range(10))
+
+        def route(name, body):
+            tail = "".join(f"  finish({name}, {i});\n" for i in range(5))
+            self.write(name + ".ts", f"export async function {name}({name}) {{\n"
+                       + body + tail + "}\n")
+
+        for name in ("m", "n"):
+            route(name, prefix(name, "load"))
+        self.commit()
+        for name in ("m", "n"):
+            route(name, f"  const result = await go({name});\n  if (!result) return null;\n")
+        helper = "export async function go(y) {\n" + prefix("y", "load") + "  return true;\n}\n"
+        self.write("go.ts", helper)
+        flags = ("--since=main", "--rule=new-renamed-duplicate", "--rule=new-duplicate")
+        self.assertFalse(self.review(*flags)["findings"])
+        for pair in ("ab", "xy"):
+            for name in pair:
+                route(name, prefix(name, "other"))
+            for extra in ((), ("--all-files",)):
+                row, = self.review(*flags, *extra, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], pair[1] + ".ts")
+            for name in pair:
+                (self.repo / (name + ".ts")).unlink()
+        self.write("go.ts", helper.replace("load(", "unrelated("))
+        row, = self.review(*flags)["findings"]
+        self.assertEqual(row["location"]["path"], "n.ts")
+
     def test_renamed_binding_clone_survives_file_rename_and_offsets(self):
         self.write("p.ts", "export function f(x) {\n" + clone(1, "x") + "}\n")
         self.write("q.ts", "export function g(y) {\n" + clone(1, "y") + "}\n")

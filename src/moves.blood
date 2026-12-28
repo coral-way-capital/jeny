@@ -136,18 +136,19 @@ priv fn shares_body(prior: Set<u64>, helper: Revision) -> bool {
     2 * hits > keys.len()
 }
 
-priv fn helper_origins(mut origins: Map<str, str>, prev: str, old: Revision, next: ReviewIndex, ids: Vec<str>) {
+priv fn helper_origins(mut m: RevisionMatches, prev: str, old: Revision, wrapper: Revision, next: Analysis, ids: Vec<str>) {
     let prior: Set<u64> = Set.new()
     for key in body_windows(old, 8) { let _ = prior.insert(key) }
     for id in ids {
-        let .Some(group) = next.revisions.get_view(id) else { continue }
+        let .Some(group) = next.facts.review.revisions.get_view(id) else { continue }
         let helper = group[0]
         if helper.shape == old.shape && helper.size == old.size {
             // Several identical originals can converge on a shared helper.
-            if !origins.contains_str(id) { origins.insert(id.clone(), prev.clone()) }
+            if !m.origins.contains_str(id) { m.origins.insert(id.clone(), prev.clone()) }
         } else if shares_body(prior, helper) {
-            unique_key(mut origins, id.clone(), prev)
-        }
+            unique_key(mut m.origins, id.clone(), prev)
+        } else { continue }
+        record_delegation(mut m.delegations, old, wrapper, helper, id, next.report.limits)
     }
 }
 
@@ -161,8 +162,7 @@ priv fn pair_helpers(mut m: RevisionMatches, a: Analysis, b: Analysis) {
         if new[0].calls.is_empty() || same_content(new[0].location.path, a.facts, b.facts) { continue }
         let found = helper_calls(names, old[0], new[0])
         if found.is_empty() { continue }
-        record_delegation(mut m.delegations, old[0], new[0], b.facts.review, found, a.report.limits)
-        helper_origins(mut m.origins, prev, old[0], b.facts.review, found)
+        helper_origins(mut m, prev, old[0], new[0], b, found)
         m.helpers.insert(prev.clone(), move found)
     }
 }

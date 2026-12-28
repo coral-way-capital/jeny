@@ -21,7 +21,7 @@ priv struct Revision {
     shape: u64 = 0,
     size: u64 = 0,
     calls: Vec<str> = [],
-    arguments: Map<str, Vec<str>> = Map.new(),
+    arguments: Map<str, ForwardedCall> = Map.new(),
     fragments: Vec<u64> = [],
     conditions: Vec<Condition> = [],
     inputs: Vec<InputUse> = [],

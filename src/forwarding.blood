@@ -1,5 +1,11 @@
 namespace jeny
 
+priv struct ForwardedCall {
+    names: Vec<str> = [],
+    line: u64 = 0,
+    tokens: u64 = 0,
+}
+
 // A caller can pass a property as an entire helper parameter. Preserve
 // argument positions even when another argument is a complex expression.
 priv fn argument_path(t: Vec<Token>, first: u64, end: u64) -> str {
@@ -25,13 +31,31 @@ priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> Vec<str> {
     names
 }
 
+// Account for a simple assignment or return around an extracted call.
+priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
+    let start = i
+    let end = t[i + 1].mate + 1
+    if before(t, start) == "await" { start -= 1 }
+    if before(t, start) == "return" { start -= 1 }
+    else if start >= 3 && before(t, start) == "=" && t[start - 2].previous == std.u32.MAX {
+        start -= 3
+    }
+    if word(t, end) == ";" { end += 1 }
+    end - start
+}
+
 // Repeated calls need an unambiguous argument mapping.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     let name = t[i].text
     rev.calls.push(name.clone())
     if !paired(t, i + 1) { return }
-    let args = if rev.arguments.contains_str(name) { [] } else { forwarded_arguments(t, i + 1) }
-    rev.arguments.insert(name.clone(), move args)
+    let call = ForwardedCall {}
+    if !rev.arguments.contains_str(name) {
+        call.names = forwarded_arguments(t, i + 1)
+        call.line = t[i].line
+        call.tokens = invocation_size(t, i)
+    }
+    rev.arguments.insert(name.clone(), move call)
 }
 
 // Resolve a renamed parameter by position, without changing the operand
@@ -62,8 +86,8 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
         let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
         for c in helper.conditions {
             let name = c.operand.clone()
-            if new.arguments.get_view(callee) is .Some(args) {
-                name = forwarded_operand(c.operand, helper.inputs, args)
+            if new.arguments.get_view(callee) is .Some(call) {
+                name = forwarded_operand(c.operand, helper.inputs, call.names)
             }
             let target = c.clone()
             target.alias = forwarded_operand(name, new.inputs, names)
