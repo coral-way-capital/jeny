@@ -45,7 +45,8 @@ priv fn visible_rule(filters: Filters, rule: str) -> bool {
 priv fn keep_row(filters: Filters, row: Insight) -> bool {
     if !visible_rule(filters, row.rule) { return false }
     if visible_path(filters, row.location.path) { return true }
-    if row.rule == "boundary-violation" && visible_path(filters, row.symbol) { return true }
+    if (row.rule == "boundary-violation" || row.rule == "new-boundary-violation") && visible_path(filters, row.symbol) { return true }
+    for member in row.members { if visible_path(filters, member) { return true } }
     for e in row.evidence {
         if visible_path(filters, e.location.path) { return true }
     }
@@ -88,6 +89,7 @@ priv fn filter_advice(mut result: Outcome, a: Analysis, filters: Filters) {
         result.findings.push(row.clone())
     }
     if filtered(filters) { filter_context(mut result, filters) }
+    refresh_cycle_summary(mut result)
 }
 
 // A filtered improve report must never leave addresses pointing at the old

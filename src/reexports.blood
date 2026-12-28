@@ -7,22 +7,11 @@ priv struct Reexports {
     all: Set<str> = Set.new(),
 }
 
-priv fn original_specifier(t: Vec<Token>, first: u64) -> str {
-    let k = first
-    if word(t, k) == "type" && !binding_end(word(t, k + 1)) && word(t, k + 1) != "as" { k += 1 }
-    if k >= t.len() { return "" }
-    quoted_text(t[k].text) ?? t[k].text.clone()
-}
-
-priv fn named_specifiers(t: Vec<Token>, from: u64) -> Vec<str> {
+priv fn names_before_from(t: Vec<Token>, from: u64) -> Vec<str> {
     let names: Vec<str> = []
     if before(t, from) != "}" { return names }
     let open = t[from - 1].mate
-    if open >= from { return names }
-    for k in open + 1..from - 1 {
-        if k > open + 1 && t[k - 1].text != "," { continue }
-        names.push(original_specifier(t, k))
-    }
+    if open < from { let _ = named_specifiers(t, open, mut names) }
     names
 }
 
@@ -37,7 +26,7 @@ priv fn record_reexport(mut result: Reexports, t: Vec<Token>, start: u64) {
         else { let _ = result.all.insert(move source) }
         return
     }
-    for name in named_specifiers(t, from) {
+    for name in names_before_from(t, from) {
         let _ = result.named.insert("${source}\u{0}${name}")
     }
 }

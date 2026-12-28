@@ -67,6 +67,9 @@ class Filters(unittest.TestCase):
                          [("qa/c.js", "unused-import")])
         data = self.data("coupling", str(ROOT / "showcase"), "--path", "src/ui", "--rule", "dependency-cycle")
         self.assertEqual(len(data["modules"]), 1)
+        self.assertEqual(data["cycle_summary"]["cycles"], 1)
+        boundaries = self.data("coupling", str(ROOT / "showcase"), "--rule", "boundary-violation")
+        self.assertEqual(boundaries["cycle_summary"]["cycles"], 0)
         self.assertEqual(len(data["findings"]), 1)
         data = self.data("review", str(ROOT / "demo"), str(ROOT / "demo-after"),
                          "--rule", "boundary-change", "--path", "delivery.rs")

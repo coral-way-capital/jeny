@@ -40,7 +40,7 @@ priv fn add_caller_import(mut index: WebCallers, file: str, t: Vec<Token>, i: u6
     let source = if t[i].text == "require" { i + 1 } else { from }
     let .Some(path) = caller_module(t, source, file) else { return }
     let link = ImportSite { file: file.clone(), target: path.clone(), line: site.line, lang: .TypeScript }
-    let names = named_specifiers(t, from)
+    let names = names_before_from(t, from)
     index.imports.push(CallerImport { link: move link, names: move names, site: site })
 }
 
