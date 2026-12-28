@@ -42,13 +42,18 @@ priv fn same_content(path: str, a: Facts, b: Facts) -> bool {
     old == now
 }
 
-priv fn edge_exists(g: ModuleGraph, from: str, to: str) -> bool {
-    let .Ok(i) = try g.ids.get_str(from) else { return false }
-    let .Ok(j) = try g.ids.get_str(to) else { return false }
+priv fn edge_node(g: ModuleGraph, path: str, aliases: Map<str, str>) -> Option<u64> {
+    if aliases.get_view(path) is .Some(other) { return g.ids.lookup(other) }
+    g.ids.lookup(path)
+}
+
+priv fn edge_exists(g: ModuleGraph, from: str, to: str, aliases: Map<str, str>) -> bool {
+    let .Some(i) = edge_node(g, from, aliases) else { return false }
+    let .Some(j) = edge_node(g, to, aliases) else { return false }
     g.seen.contains("${i}/${j}")
 }
 
-priv fn measure_work(mut w: Workload, a: Analysis, other: Facts, g: ModuleGraph, baseline: ModuleGraph) -> u64 {
+priv fn measure_work(mut w: Workload, a: Analysis, other: Facts, g: ModuleGraph, baseline: ModuleGraph, aliases: Map<str, str>) -> u64 {
     let changed: u64 = 0
     for i in 0..a.report.files.len() {
         let file = a.report.files[i]
@@ -56,7 +61,7 @@ priv fn measure_work(mut w: Workload, a: Analysis, other: Facts, g: ModuleGraph,
         file_work(mut w, file)
         w.imports += g.nodes[i].edges.len()
         for link in g.nodes[i].edges {
-            if !edge_exists(baseline, file.path, g.nodes[link.target].path) { changed += 1 }
+            if !edge_exists(baseline, file.path, g.nodes[link.target].path, aliases) { changed += 1 }
         }
     }
     changed
@@ -68,36 +73,46 @@ priv fn architecture_issues(a: Analysis, g: ModuleGraph) -> Vec<Insight> {
     result
 }
 
-priv fn architecture_key(row: Insight) -> str {
+priv fn component_identity(members: Vec<str>, aliases: Map<str, str>) -> str {
+    if aliases.is_empty() { return std.text.join(members, "\u{0}") }
+    let paths: Vec<str> = []
+    for path in members { paths.push(aliases.get_str(path) ?? path.clone()) }
+    // A rename can change the order as well as the path.
+    paths.sort()
+    std.text.join(paths, "\u{0}")
+}
+
+priv fn architecture_key(row: Insight, aliases: Map<str, str>) -> str {
     // Moving a declaration or picking another shortest path does not
     // create a dependency group. Paths cannot contain NUL.
-    if row.rule == "dependency-cycle" { return "cycle\u{0}${std.text.join(row.members, "\u{0}")}" }
+    if row.rule == "dependency-cycle" { return "cycle\u{0}${component_identity(row.members, aliases)}" }
     "${row.rule}\u{0}${row.location.path}\u{0}${row.symbol}\u{0}${row.reason}"
 }
 
 // A component can split solely because edges disappeared. Report the
 // surviving cycles only when the comparison actually added a dependency.
-priv fn introduced_edge(row: Insight, left: ModuleGraph, a: Facts, b: Facts) -> Option<u64> {
+priv fn introduced_edge(row: Insight, left: ModuleGraph, a: Facts, b: Facts, aliases: Map<str, str>) -> Option<u64> {
     let added: Option<u64> = .None
     for i in 0..row.edges.len() {
         let edge = row.edges[i]
-        if edge_exists(left, edge.from, edge.to) { continue }
+        if edge_exists(left, edge.from, edge.to, aliases) { continue }
         if !same_content(edge.from, a, b) { return .Some(i) }
         added = .Some(i)
     }
     added
 }
 
-priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGraph, right: ModuleGraph) {
+priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGraph, right: ModuleGraph, aliases: Map<str, str>) {
     let old = architecture_issues(a, left)
     let new = architecture_issues(b, right)
     let earlier: Set<str> = Set.new()
-    for f in old { let _ = earlier.insert(architecture_key(f)) }
+    let unchanged: Map<str, str> = Map.new()
+    for f in old { let _ = earlier.insert(architecture_key(f, unchanged)) }
     for f in new {
-        if earlier.contains(architecture_key(f)) { continue }
+        if earlier.contains(architecture_key(f, aliases)) { continue }
         let row = f.clone()
         if f.rule == "dependency-cycle" {
-            let .Some(i) = introduced_edge(f, left, a.facts, b.facts) else { continue }
+            let .Some(i) = introduced_edge(f, left, a.facts, b.facts, aliases) else { continue }
             let edge = f.edges[i]
             row.location = at_line(edge.from, edge.line)
             row.symbol = edge.to.clone()
@@ -108,16 +123,23 @@ priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: M
     }
 }
 
-priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis) {
+// The move matcher supplies unique after-to-before file identities. Compare
+// edges in both directions while keeping diagnostic locations in the new tree.
+priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis, aliases: Map<str, str> = Map.new()) {
+    let forward: Map<str, str> = Map.new()
+    for path in aliases.keys_view() {
+        let .Some(old) = aliases.get_view(path) else { continue }
+        forward.insert(old.to_owned(), path.clone())
+    }
     let left = module_graph(a)
     let right = module_graph(b)
     let report = Effectiveness {}
-    report.removed_dependencies = measure_work(mut report.before, a, b.facts, left, right)
-    report.added_dependencies = measure_work(mut report.after, b, a.facts, right, left)
+    report.removed_dependencies = measure_work(mut report.before, a, b.facts, left, right, forward)
+    report.added_dependencies = measure_work(mut report.after, b, a.facts, right, left, aliases)
     report.redistributed = report.after.max_complexity < report.before.max_complexity &&
         report.after.decisions >= report.before.decisions && report.after.functions > report.before.functions
     out.effectiveness = .Some(report)
-    compare_architecture(mut out, a, b, left, right)
+    compare_architecture(mut out, a, b, left, right, aliases)
 }
 
 priv fn show_work(mut text: str, o: Outcome) {
@@ -130,4 +152,31 @@ priv fn show_work(mut text: str, o: Outcome) {
     if delta.redistributed {
         text.push("  Peak complexity fell while the total decision count held steady or grew across more functions.\n")
     }
+}
+
+priv fn cycle_snapshot(neighbor: str) -> Analysis {
+    let opts = Options { command: .Review }
+    let report = empty_report(opts)
+    let corpus = start_corpus(report, opts)
+    let paths: Vec<str> = ["m.ts", neighbor.clone()]
+    paths.sort()
+    for path in paths {
+        let code = if path == "m.ts" { "import './${neighbor}'" } else { "import './m.ts'" }
+        analyze(mut report, mut corpus, path, .TypeScript, code)
+    }
+    finish_analysis(mut report, mut corpus, opts)
+    Analysis { report: move report, facts: move corpus.facts }
+}
+
+test "a module rename preserves its component and incoming and outgoing edges" {
+    let before = cycle_snapshot("a.ts")
+    let after = cycle_snapshot("z.ts")
+    let result = outcome(after.report, "review")
+    let aliases: Map<str, str> = Map.new()
+    aliases.insert("z.ts", "a.ts")
+    compare_work(mut result, before, after, aliases)
+    assert result.findings.is_empty()
+    let .Some(delta) = result.effectiveness else { assert false; return }
+    assert delta.added_dependencies == 0 && delta.removed_dependencies == 0
+    assert delta.before.imports == 2 && delta.after.imports == 2
 }
