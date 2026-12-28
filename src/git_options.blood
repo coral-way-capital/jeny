@@ -7,6 +7,8 @@ priv enum GitMode { Off, Worktree, Staged, Since, Last }
 priv struct GitOptions {
     mode: GitMode = .Off,
     revision: str = "",
+    exact: bool = false,
+    incremental: bool = false,
 }
 
 priv fn git_choice(mut opts: GitOptions, mode: GitMode) -> Option<str> {
@@ -28,6 +30,13 @@ priv fn since_revision(mut opts: GitOptions, revision: str) -> bool {
 }
 
 priv fn select_review(mut opts: Options, path_seen: bool) -> Option<str> {
+    if opts.git.exact && !(opts.git.mode is .Since) {
+        return .Some("--exact-ref requires --since or --changed-since.")
+    }
+    if opts.git.incremental {
+        if opts.command is .Scan | .Improve | .Check { return .None }
+        return .Some("--changed-since requires scan, check, metrics or improve.")
+    }
     if !(opts.command is .Review | .Verify) || path_seen {
         if !(opts.git.mode is .Off) {
             return .Some("Git options require review or verify without BEFORE and AFTER paths.")

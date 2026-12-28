@@ -187,10 +187,15 @@ priv fn unused_bindings(t: Vec<Token>, lang: Language) -> Vec<u64> {
     let ids: Vec<u64> = []
     if lang is .Blood { return ids }
     let used: Set<str> = Set.new()
+    let exports = reexports(t, lang)
     let i: u64 = 0
     while i < t.len() {
         let end = collect_import(t, i, lang, mut ids)
-        if end > i { i = end; continue }
+        if end > i {
+            keep_reexports(mut used, exports, t, i, end, ids)
+            i = end
+            continue
+        }
         mark_reference(t, i, mut used)
         i += 1
     }

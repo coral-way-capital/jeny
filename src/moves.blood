@@ -1,0 +1,179 @@
+namespace jeny
+
+// A match is only made once. An absent counterpart and an ambiguous one
+// both stay unmatched, rather than arbitrarily consuming another function.
+priv struct RevisionMatches {
+    forward: Map<str, str> = Map.new(),
+    backward: Map<str, str> = Map.new(),
+    helpers: Map<str, Vec<str>> = Map.new(),
+    origins: Map<str, str> = Map.new(),
+    paths: Map<str, str> = Map.new(),
+}
+
+priv fn unique_key(mut table: Map<str, str>, move label: str, key: str) {
+    let value = if table.contains_str(label) { "" } else { key.clone() }
+    table.insert(move label, move value)
+}
+
+priv fn unpaired_files(files: Facts, other: Facts) -> Map<str, str> {
+    let digests: Map<str, str> = Map.new()
+    for path in files.snapshots.keys_view() {
+        if other.snapshots.contains_str(path) { continue }
+        let .Some(digest) = files.snapshots.get_view(path) else { continue }
+        unique_key(mut digests, std.enc.hex_32(digest), path)
+    }
+    digests
+}
+
+priv fn renamed_paths(a: Facts, b: Facts) -> Map<str, str> {
+    let paths: Map<str, str> = Map.new()
+    let removed = unpaired_files(a, b)
+    if removed.is_empty() { return paths }
+    let added = unpaired_files(b, a)
+    for digest in added.keys_view() {
+        let .Some(old) = removed.get_view(digest) else { continue }
+        let .Some(new) = added.get_view(digest) else { continue }
+        if old.is_empty() || new.is_empty() { continue }
+        paths.insert(new.to_owned(), old.to_owned())
+    }
+    paths
+}
+
+priv fn pair_revisions(mut matches: RevisionMatches, old: str, new: str) {
+    matches.forward.insert(old.clone(), new.clone())
+    matches.backward.insert(new.clone(), old.clone())
+}
+
+// Preserve the name within a uniquely recognized file rename. Directory
+// and Git snapshots use the same source IDs, including unstaged moves.
+priv fn pair_common(mut matches: RevisionMatches, a: ReviewIndex, b: ReviewIndex) {
+    for key in b.revisions.keys_view() {
+        let .Some(next) = b.revisions.get_view(key) else { continue }
+        if next.len() != 1 { continue }
+        let path = next[0].location.path
+        let from = key.clone()
+        if !b.single && matches.paths.get_view(path) is .Some(previous) {
+            from = "${previous}${key[path.len()..]}"
+        }
+        let .Some(old) = a.revisions.get_view(from) else { continue }
+        if old.len() == 1 { pair_revisions(mut matches, from, key) }
+    }
+}
+
+@derive(Copy)
+priv enum MoveBy { Body, Shape, Name }
+
+priv fn match_id(r: Revision, by: MoveBy) -> str {
+    let family = language_name(r.family)
+    if by is .Name { return "${family}\u{0}${r.name}" }
+    if r.size == 0 { return "" }
+    let digest = if by is .Body { r.body } else { r.shape }
+    "${family}\u{0}${r.input_count}/${r.size}/${digest}"
+}
+
+priv fn candidates_for_move(index: ReviewIndex, paired: Map<str, str>, by: MoveBy) -> Map<str, str> {
+    let ids: Map<str, str> = Map.new()
+    for key in index.revisions.keys_view() {
+        if paired.contains_str(key) { continue }
+        let .Some(rows) = index.revisions.get_view(key) else { continue }
+        if rows.len() != 1 || rows[0].name.starts_with("<") { continue }
+        let id = match_id(rows[0], by)
+        if !id.is_empty() { unique_key(mut ids, move id, key) }
+    }
+    ids
+}
+
+priv fn pair_moves(mut m: RevisionMatches, a: ReviewIndex, b: ReviewIndex, by: MoveBy) {
+    let old = candidates_for_move(a, m.forward, by)
+    if old.is_empty() { return }
+    let current = candidates_for_move(b, m.backward, by)
+    for id in current.keys_view() {
+        let .Some(from) = old.get_view(id) else { continue }
+        let .Some(to) = current.get_view(id) else { continue }
+        if from.is_empty() || to.is_empty() { continue }
+        pair_revisions(mut m, from.to_owned(), to.to_owned())
+    }
+}
+
+priv fn helper_index(b: ReviewIndex, paired: Map<str, str>) -> Map<str, str> {
+    let by_name: Map<str, str> = Map.new()
+    for key in b.revisions.keys_view() {
+        if paired.contains_str(key) { continue }
+        let .Some(group) = b.revisions.get_view(key) else { continue }
+        if group.len() != 1 || group[0].name.starts_with("<") { continue }
+        let r = group[0]
+        let label = "${language_name(r.family)}\u{0}${r.name}"
+        unique_key(mut by_name, "${r.location.path}\u{0}${label}", key)
+        unique_key(mut by_name, move label, key)
+    }
+    by_name
+}
+
+priv fn helper_calls(m: Map<str, str>, old: Revision, caller: Revision) -> Vec<str> {
+    let helpers: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for name in old.calls { let _ = seen.insert_str_view(name) }
+    for name in caller.calls {
+        if !seen.insert_str_view(name) { continue }
+        let local = "${caller.location.path}\u{0}${language_name(caller.family)}\u{0}"
+        let nested = "${local}${caller.name}.${name}"
+        let global = "${language_name(caller.family)}\u{0}${name}"
+        let id = m.get_str(nested) ?? m.get_str("${local}${name}") ?? m.get_str(global) ?? ""
+        if !id.is_empty() { helpers.push(move id) }
+    }
+    helpers
+}
+
+// A new call identifies a possible destination for a guard. Transferring
+// an existing limit violation also needs evidence of the old body.
+priv fn shares_body(prior: Set<u64>, helper: Revision) -> bool {
+    let keys = body_windows(helper, 8)
+    let hits: u64 = 0
+    for key in keys {
+        if prior.contains(key) { hits += 1 }
+    }
+    2 * hits > keys.len()
+}
+
+priv fn helper_origins(mut origins: Map<str, str>, prev: str, old: Revision, next: ReviewIndex, ids: Vec<str>) {
+    let prior: Set<u64> = Set.new()
+    for key in body_windows(old, 8) { let _ = prior.insert(key) }
+    for id in ids {
+        let .Some(group) = next.revisions.get_view(id) else { continue }
+        let helper = group[0]
+        if helper.shape == old.shape && helper.size == old.size {
+            // Several identical originals can converge on a shared helper.
+            if !origins.contains_str(id) { origins.insert(id.clone(), prev.clone()) }
+        } else if shares_body(prior, helper) {
+            unique_key(mut origins, id.clone(), prev)
+        }
+    }
+}
+
+priv fn pair_helpers(mut m: RevisionMatches, a: Analysis, b: Analysis) {
+    let names = helper_index(b.facts.review, m.backward)
+    if names.is_empty() { return }
+    for prev in m.forward.keys_view() {
+        let .Some(next) = m.forward.get_view(prev) else { continue }
+        let .Some(old) = a.facts.review.revisions.get_view(prev) else { continue }
+        let .Some(new) = b.facts.review.revisions.get_view(next) else { continue }
+        if new[0].calls.is_empty() || same_content(new[0].location.path, a.facts, b.facts) { continue }
+        let found = helper_calls(names, old[0], new[0])
+        if found.is_empty() { continue }
+        helper_origins(mut m.origins, prev, old[0], b.facts.review, found)
+        m.helpers.insert(prev.clone(), move found)
+    }
+}
+
+priv fn revision_matches(a: Analysis, b: Analysis) -> RevisionMatches {
+    let m = RevisionMatches {}
+    if !(a.facts.command is .Review) { return m }
+    m.paths = renamed_paths(a.facts, b.facts)
+    pair_common(mut m, a.facts.review, b.facts.review)
+    for by in [MoveBy.Body, MoveBy.Shape, MoveBy.Name] {
+        pair_moves(mut m, a.facts.review, b.facts.review, by)
+    }
+    pair_similar(mut m, a.facts.review, b.facts.review)
+    pair_helpers(mut m, a, b)
+    m
+}

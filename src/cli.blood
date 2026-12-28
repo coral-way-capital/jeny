@@ -1,7 +1,7 @@
 namespace jeny
 
 priv fn help_text() -> str {
-    let text = r#"Jeny 0.9.0  |  Your favorite code janitor
+    let text = r#"Jeny 0.10.0  |  Your favorite code janitor
 
   jeny scan  [PATH] [OPTIONS]      Inspect a directory or file without edits
   jeny check [PATH] [OPTIONS]      Exit 1 if the scan finds issues
@@ -24,12 +24,18 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
 "#
     text.push(workflow_help())
     text.push(r#"Reports
+  --all-files                     Include indirect review findings outside changed hunks
+  --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
+  --top N                         Text limit for scan, check, metrics and improve (1–1000, default 5)
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for findings, useful in CI
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --changed-since REV             Limit scan, check, improve or metrics to changed paths
+  --rule NAME                     Show a rule (repeatable)
+  --path PREFIX|GLOB              Limit displayed paths without hiding context (repeatable)
   --no-duplicates                 Skip clone detection (always skipped by prune)
   --exact-only                    Match duplicates without variable renaming
   --no-dead-code                  Skip private function and unreachable checks
@@ -73,7 +79,8 @@ Only static checks run by default. No patch is applied to the working tree.
 
 Git review or verify (choose one, omit both paths)
   --staged                        Compare HEAD with the staged index only
-  --since REV                     Compare REV with the working tree
+  --since REV                     Compare the merge base of HEAD and REV with local files
+  --exact-ref                     Use REV directly with --since or --changed-since
   --last                          Compare the first parent of HEAD with HEAD
 Working tree reviews include non-ignored untracked files.
 
@@ -144,16 +151,26 @@ priv fn assign_extra_limit(mut limits: Limits, name: str, n: u64) -> bool {
 
 priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
     if value.is_empty() { return false }
+    if name == "--rule" || name == "--path" { return add_filter(mut opts.filters, name, value) }
     if name == "--exclude" {
         let pattern = pattern_text(value)
         if !valid_pattern(pattern) { return false }
         opts.excludes.push(move pattern)
         return true
     }
+    return set_display(mut opts, name, value)
+}
+
+priv fn set_display(mut opts: Options, name: str, value: str) -> bool {
+    if name == "--function" { return function_option(mut opts, value) }
     if name == "--format" {
         if value != "text" && value != "json" { return false }
         opts.json = value == "json"
         return true
+    }
+    if name == "--top" {
+        opts.top = std.num.parse_u64(value) ?? 0
+        return scored(opts.command) && opts.top > 0 && opts.top <= 1000
     }
     set_measurement(mut opts, name, value)
 }
@@ -161,7 +178,8 @@ priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
 priv fn set_measurement(mut opts: Options, name: str, value: str) -> bool {
     if name == "--days" || name == "--limit" { return set_count(mut opts, name, value) }
     if task_value(mut opts.work, name, value) { return true }
-    if name == "--since" { return since_revision(mut opts.git, value) }
+    if name == "--changed-since" { opts.git.incremental = true }
+    if name == "--since" || name == "--changed-since" { return since_revision(mut opts.git, value) }
     if ai_value_option(name) { return set_ai_option(mut opts.ai, name, value) }
     set_limit(mut opts.limits, name, value)
 }
@@ -185,8 +203,10 @@ priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
 
 priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
     match arg {
+        "--all-files" if opts.command is .Review => opts.all_files = true,
         "--preview" => opts.work.preview = true,
         "--patch" => opts.work.patch = true,
+        "--exact-ref" => opts.git.exact = true,
         "--staged" => return git_choice(mut opts.git, .Staged),
         "--last" => return git_choice(mut opts.git, .Last),
         "--ai" | "--ai=local" => enable_ai(mut opts.ai, args, mut i, arg == "--ai"),
@@ -252,15 +272,23 @@ priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
     finish_options(move opts, path_seen)
 }
 
+priv fn report_flags(opts: Options) -> Option<str> {
+    if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
+        return .Some("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
+    }
+    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling) {
+        return .Some("--rule and --path require scan, check, metrics, improve, prune, review or coupling.")
+    }
+    .None
+}
+
 priv fn finish_options(move opts: Options, path_seen: bool) -> Result<Options, str> {
     if task_ai(mut opts) is .Some(issue) { return .Err(issue.clone()) }
     if select_review(mut opts, path_seen) is .Some(issue) { return .Err(issue.clone()) }
     if counts_valid(mut opts) is .Some(issue) { return .Err(issue.clone()) }
     if task_flags(opts) is .Some(issue) { return .Err(issue.clone()) }
+    if report_flags(opts) is .Some(issue) { return .Err(issue.clone()) }
     if opts.work.timeout == 0 { opts.work.timeout = 240 }
-    if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
-        return .Err("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
-    }
     if opts.command is .Prune | .Coupling | .Drift | .Hotspots { opts.duplicates = false }
     .Ok(move opts)
 }

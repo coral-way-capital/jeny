@@ -109,11 +109,15 @@ priv fn can_link(facts: Facts, report: Report, lang: Language) -> bool {
     reuse_command(facts.command) && report.duplicates_enabled && report.checks.unused_imports && is_web(lang)
 }
 
+priv fn needs_graph(cmd: Command) -> bool {
+    cmd is .Coupling || scored(cmd) || comparing(cmd)
+}
+
 priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: Language, mut t: Vec<Token>, scopes: Vec<Scope>) {
     let checks = report.checks
     mark_bindings(mut t, scopes, lang)
-    silent_failures(mut report, path, lang, t)
-    if corpus.facts.command is .Coupling || comparing(corpus.facts.command) {
+    silent_failures(mut report, path, lang, t, scopes)
+    if needs_graph(corpus.facts.command) {
         collect_dependencies(mut corpus.facts.links, path, t, scopes, lang)
     }
     if can_link(corpus.facts, report, lang) {
@@ -129,7 +133,7 @@ priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: L
 
 priv fn scan_tokens(path: str, source: str, lang: Language, reviewing: bool) -> Lexed {
     let jsx = lang is .JavaScript || std.text.ascii_lower_str(path).ends_with(".tsx")
-    lex_source(source, lang, jsx, reviewing && is_web(lang))
+    lex_source(source, lang, jsx, (reviewing && is_web(lang)) || source.contains("jeny-ignore-next-line"))
 }
 
 priv fn extra_facts(mut facts: Facts, path: str, x: Lexed, scopes: Vec<Scope>, lang: Language, limits: Limits) -> Vec<BindingSpan> {
@@ -155,6 +159,7 @@ priv fn analyze(mut report: Report, mut corpus: Corpus, path: str, lang: Languag
     let x = scan_tokens(path, source, lang, reviewing)
     if corpus.facts.rank_edits { corpus.facts.token_digests.insert(path.clone(), token_digest(x)) }
     if reviewing { record_directives(mut report, path, x.directives) }
+    collect_exceptions(mut corpus.facts, path, x.directives)
     if x.incomplete {
         warn(mut report, path, "Unbalanced delimiters or unfinished literal. Metrics may be partial.")
     }
@@ -232,7 +237,9 @@ priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
     let report = empty_report(opts)
     let corpus = start_corpus(report, opts)
     let paths = discover(opts, mut report, mut corpus.facts)
+    let prior = report.warnings.len()
     for path in paths { read_source(mut report, mut corpus, path) }
+    if opts.command is .Next { next_warnings(mut report, prior) }
     if report.files.is_empty() && report.warnings.is_empty() {
         warn(mut report, opts.root, "No supported source files found.")
     }

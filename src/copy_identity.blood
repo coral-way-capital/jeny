@@ -1,0 +1,51 @@
+namespace jeny
+
+// Shared file headers can become the prefix of a maximal match. Changing
+// one import may trim that prefix without changing the duplicated body.
+priv fn import_prefix(t: Vec<Token>) -> u64 {
+    let i: u64 = 0
+    while word(t, i) == "import" {
+        let end = import_end(t, i)
+        if end + 1 >= t.len() || !(t[end + 1].kind is .Literal) { break }
+        i = end + 2
+        if word(t, i) == ";" { i += 1 }
+    }
+    i
+}
+
+priv fn body_start(u: Unit, pos: u64, n: u64) -> u64 {
+    if u.preamble <= pos || u.preamble >= pos + n { return 0 }
+    u.preamble - pos
+}
+
+// Token IDs are local to a scan. Use token bytes for fixed names and the
+// binding's relative occurrence for renamed locals. A reference outside
+// the matched block is the first use of that name in this block.
+priv fn copy_signature(pool: Corpus, pair: Region) -> u64 {
+    let names = pool.symbols.keys_view()
+    let unit = pool.units[pair.later.file]
+    let signature = std.hash.wyhash(language_name(unit.family), 0)
+    let start = body_start(unit, pair.later.pos, pair.length)
+    for i in start..pair.length {
+        let piece = unit.items[pair.later.pos + i]
+        let raw = names[piece.id.to_u64() - 1]
+        if start == i && (raw == ";" || raw == "}") { start += 1; continue }
+        if piece.previous == 0 {
+            signature = std.hash.wyhash(raw, signature)
+        } else {
+            let gap = std.num.min(piece.previous.to_u64(), i - start + 1)
+            signature = std.hash.wyhash("\u{0}${gap}", signature)
+        }
+    }
+    signature
+}
+
+priv fn remember_copy(mut pairs: Vec<Region>, pool: Corpus, pair: Region) {
+    if pool.facts.command is .Review {
+        let copy = pair
+        copy.signature = copy_signature(pool, pair)
+        pairs.push(copy)
+    } else if reuse_command(pool.facts.command) {
+        pairs.push(pair)
+    }
+}

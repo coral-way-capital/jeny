@@ -9,7 +9,9 @@ priv fn metric_name_id(path: str, line: u64, name: str) -> str {
 priv fn reported_name(index: ReviewIndex, f: Finding) -> str {
     if f.function.is_empty() { return f.symbol.clone() }
     let key = metric_name_id(f.location.path, f.location.line, f.function)
-    index.qualified.get_str(key) ?? f.function.clone()
+    let .Some(identity) = index.identities.get_view(key) else { return f.function.clone() }
+    let .Some(revs) = index.revisions.get_view(identity) else { return f.function.clone() }
+    revs[0].name.clone()
 }
 
 priv fn issue_identity(index: ReviewIndex, f: Finding) -> str {
@@ -20,7 +22,7 @@ priv fn issue_identity(index: ReviewIndex, f: Finding) -> str {
     "${path}\u{0}${f.rule}\u{0}${reported_name(index, f)}"
 }
 
-priv fn new_finding(index: ReviewIndex, f: Finding) -> Insight {
+priv fn new_finding(index: ReviewIndex, f: Finding, scope: ReviewScope) -> Insight {
     let row = Insight {
         rule: "new-${f.rule}", location: f.location.clone(),
         symbol: reported_name(index, f), reason: f.reason.clone(),
@@ -29,7 +31,12 @@ priv fn new_finding(index: ReviewIndex, f: Finding) -> Insight {
         row.reason = "${f.rule} is now ${f.value} (limit ${f.threshold}). No comparable violation before."
     } else if f.original is .Some(source) {
         row.reason = "An additional ${f.value}-token copy was detected between these paths."
-        cite(mut row, "also after", source, "Matching block")
+        if !touches_edit(scope, f.location) && touches_edit(scope, source) {
+            row.location = source.clone()
+            cite(mut row, "also after", f.location, "Matching block")
+        } else {
+            cite(mut row, "also after", source, "Matching block")
+        }
     }
     row
 }
@@ -45,15 +52,18 @@ priv fn metric_growth(index: ReviewIndex, a: Finding, b: Finding) -> Insight {
     row
 }
 
-priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis) {
+priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: RevisionMatches, scope: ReviewScope) {
     let previous: Map<str, Vec<u64>> = Map.new()
     let counts: Map<str, u64> = Map.new()
-    for i in 0..a.report.findings.len() {
-        let key = issue_identity(a.facts.review, a.report.findings[i])
+    let old = finding_keys(a, matches, false)
+    let new = finding_keys(b, matches, true)
+    for i in 0..old.len() {
+        let key = old[i].clone()
         previous.push_entry(move key, i)
     }
-    for f in b.report.findings {
-        let key = issue_identity(b.facts.review, f)
+    for i in comparison_order(b, scope) {
+        let key = new[i]
+        let f = b.report.findings[i]
         let k = counts.get_str(key) ?? 0
         counts.insert_str_view(key, k + 1)
         if previous.get_view(key) is .Some(ids) {
@@ -65,7 +75,7 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis) {
                 continue
             }
         }
-        out.findings.push(new_finding(b.facts.review, f))
+        out.findings.push(new_finding(b.facts.review, f, scope))
     }
 }
 

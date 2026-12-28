@@ -1,0 +1,154 @@
+namespace jeny
+
+// Keep one stamp per nonempty token line. Physical line numbers belong to
+// the report, not the comparison. A new import or comment can shift them.
+@derive(Copy)
+priv struct CodeLine {
+    line: u64,
+    digest: u64 = 0,
+}
+
+priv fn code_lines(t: Vec<Token>) -> Vec<CodeLine> {
+    let lines: Vec<CodeLine> = []
+    for token in t {
+        if lines.is_empty() || lines[lines.len() - 1].line != token.line {
+            lines.push(CodeLine { line: token.line })
+        }
+        let k = lines.len() - 1
+        let old = lines[k].digest
+        lines[k].digest = std.hash.wyhash(token.text, old)
+    }
+    lines
+}
+
+priv struct ReviewScope {
+    // Files present on only one side have no line mask.
+    changed: Set<str> = Set.new(),
+    edits: Map<str, Vec<u64>> = Map.new(),
+}
+
+priv fn lower_bound(values: Vec<u64>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = values.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if values[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Match common lines as a subsequence. Reversed candidate order ensures a
+// single new line never accounts for two old lines. Cap ambiguous repeats
+// so generated, repetitive inputs cannot turn this into a quadratic diff.
+@derive(Copy)
+priv struct LinePair {
+    line: u64,
+    previous: u64,
+}
+
+priv struct AlignmentRows {
+    tails: Vec<u64> = [],
+    ids: Vec<u64> = [],
+    pairs: Vec<LinePair> = [],
+}
+
+priv fn align_line(mut state: AlignmentRows, after: u64, positions: Vec<u64>) {
+    let i = positions.len()
+    while i > 0 {
+        i -= 1
+        let pos = positions[i]
+        let k = lower_bound(state.tails, pos)
+        let last = if k == 0 { std.u64.MAX } else { state.ids[k - 1] }
+        let id = state.pairs.len()
+        if k == state.tails.len() {
+            state.ids.push(id)
+            state.tails.push(pos)
+        } else {
+            if state.tails[k] == pos { continue }
+            state.ids[k] = id
+            state.tails[k] = pos
+        }
+        state.pairs.push(LinePair { line: after, previous: last })
+    }
+}
+
+priv fn align_middle(mut stable: Vec<bool>, old: Vec<CodeLine>, new: Vec<CodeLine>, start: u64, tail: u64) {
+    let lookup: Map<u64, Vec<u64>> = Map.new()
+    let rows = AlignmentRows {}
+    for i in start..old.len() - tail {
+        let hash = old[i].digest
+        if lookup.get_view(hash) is .Some(found) && found.len() > 16 { continue }
+        lookup.push_entry(hash, i)
+    }
+    for i in start..new.len() - tail {
+        let .Some(found) = lookup.get_view(new[i].digest) else { continue }
+        if found.len() <= 16 { align_line(mut rows, i, found) }
+    }
+    if rows.ids.is_empty() { return }
+    let id = rows.ids[rows.ids.len() - 1]
+    while id != std.u64.MAX {
+        stable[rows.pairs[id].line] = true
+        id = rows.pairs[id].previous
+    }
+}
+
+priv fn line_edits(old: Vec<CodeLine>, new: Vec<CodeLine>) -> Vec<u64> {
+    let start: u64 = 0
+    let tail: u64 = 0
+    let bound = std.num.min(old.len(), new.len())
+    while start < bound && old[start].digest == new[start].digest { start += 1 }
+    while tail < bound - start && old[old.len()-1-tail].digest == new[new.len()-1-tail].digest { tail += 1 }
+    let stable = Vec.filled<bool>(new.len(), false)
+    if start + tail < bound { align_middle(mut stable, old, new, start, tail) }
+    let result: Vec<u64> = []
+    for i in start..new.len() - tail {
+        if !stable[i] { result.push(new[i].line) }
+    }
+    result
+}
+
+priv fn review_scope(a: Analysis, b: Analysis) -> ReviewScope {
+    let scope = ReviewScope {}
+    if !(a.facts.command is .Review) { return scope }
+    for file in a.report.files {
+        if !b.facts.snapshots.contains(file.path) { let _ = scope.changed.insert_str_view(file.path) }
+    }
+    for file in b.report.files {
+        let path = file.path
+        if same_content(path, a.facts, b.facts) { continue }
+        let _ = scope.changed.insert_str_view(path)
+        let .Some(old) = a.facts.review.lines.get_view(path) else { continue }
+        let .Some(new) = b.facts.review.lines.get_view(path) else { continue }
+        scope.edits.insert(path.clone(), line_edits(old, new))
+    }
+    scope
+}
+
+priv fn touches_edit(scope: ReviewScope, loc: Location) -> bool {
+    if !scope.changed.contains_str(loc.path) { return false }
+    let .Some(edits) = scope.edits.get_view(loc.path) else { return true }
+    let i = lower_bound(edits, loc.line)
+    i < edits.len() && edits[i] <= loc.end_line
+}
+
+priv fn affected(scope: ReviewScope, row: Insight) -> bool {
+    if !scope.changed.contains_str(row.location.path) { return false }
+    // A semantic comparison already identified an edit (including a
+    // deletion). Its evidence can point at a declaration or a test title
+    // even when the edit removed the last use of an import. Reachability and clones,
+    // in contrast, can change solely because another file was modified.
+    match row.rule {
+        "new-dead-code" | "new-duplicate" | "new-renamed-duplicate" => touches_edit(scope, row.location),
+        _ => true,
+    }
+}
+
+priv fn mark_scope(mut rows: Vec<Insight>, scope: ReviewScope, include_all: bool) {
+    let kept: Vec<Insight> = []
+    for row in move std.mem.take(mut rows) {
+        if !include_all && !affected(scope, row) { continue }
+        row.changed_file = .Some(scope.changed.contains_str(row.location.path))
+        kept.push(move row)
+    }
+    rows = move kept
+}

@@ -1,0 +1,119 @@
+namespace jeny
+
+priv fn add_count(mut counts: Map<str, u64>, rule: str) {
+    let n = counts.get_str(rule) ?? 0
+    counts.insert(rule.clone(), n + 1)
+}
+
+priv fn show_counts(mut out: str, counts: Map<str, u64>) {
+    if counts.is_empty() { return }
+    let names = counts.keys()
+    names.sort()
+    out.push("\nBy rule")
+    let column: u64 = 7
+    for rule in names {
+        let n = counts.get_str(rule) ?? 0
+        let label = "   ${rule} ${n}"
+        if column + label.len() > 96 { out.push("\n"); column = 0 }
+        out.push(label)
+        column += label.len()
+    }
+    out.push("\n")
+}
+
+priv fn short_line(mut out: str, line: str) {
+    if line.len() > 112 { out.push("${clipped(line, 109)}…\n") }
+    else { out.push("${line}\n") }
+}
+
+priv fn more_rows(mut out: str, size: u64, top: u64) {
+    if size > top { out.push("  ${size - top} more. Use --top N, --explain or --json for details.\n") }
+}
+
+priv fn show_warnings(mut out: str, rows: Vec<Notice>, brief: bool) {
+    let limit = if brief { std.num.min(rows.len(), 3) } else { rows.len() }
+    for i in 0..limit {
+        let w = rows[i]
+        let line = "  warning   ${printable(w.path)}  ${printable(w.message)}"
+        if brief { short_line(mut out, line) }
+        else { out.push("${line}\n") }
+    }
+    if limit < rows.len() { out.push("  ${rows.len() - limit} more warnings. Use --explain or --json for details.\n") }
+}
+
+priv fn brief_advice(mut out: str, rows: Vec<Insight>, top: u64) {
+    let counts: Map<str, u64> = Map.new()
+    for row in rows { add_count(mut counts, row.rule) }
+    show_counts(mut out, counts)
+    for i in 0..std.num.min(top, rows.len()) {
+        let r = rows[i]
+        let where = show_location(r.location)
+        short_line(mut out, "  ${i + 1}. ${r.rule}  ${where}  ${printable(r.symbol)}  ${printable(r.reason)}")
+    }
+    more_rows(mut out, rows.len(), top)
+}
+
+// Rank compact references so even a large function profile is never copied
+// into the sorting buffer. Source order breaks ties deterministically.
+@derive(Copy)
+priv struct Highlight {
+    rank: u64,
+    file: u64 = 0,
+    index: u64,
+}
+
+priv fn highlight_order(x: Highlight, y: Highlight) -> Ordering {
+    if x.rank != y.rank { return y.rank.cmp(x.rank) }
+    if x.file != y.file { return x.file.cmp(y.file) }
+    x.index.cmp(y.index)
+}
+
+priv fn finding_rank(f: Finding) -> u64 {
+    if f.rule == "silent-failure" { return std.u64.MAX }
+    if metric_rule(f.rule) || f.original.is_some() { return 1000 * f.value / std.num.max(1u64, f.threshold) }
+    1000
+}
+
+priv fn brief_finding(mut out: str, row: Finding, pos: u64) {
+    let line = "  ${pos}. ${row.rule}  ${show_location(row.location)}"
+    if row.original is .Some(other) { line.push("  ${row.value} tokens, also at ${show_location(other)}") }
+    else if metric_rule(row.rule) { line.push("  ${printable(row.function)}  ${row.value} > ${row.threshold}") }
+    else {
+        let name = if row.symbol.is_empty() { row.function.clone() } else { row.symbol.clone() }
+        line.push("  ${printable(name)}  ${printable(row.reason)}")
+    }
+    short_line(mut out, line)
+}
+
+priv fn top_metrics(mut out: str, files: Vec<FileReport>, top: u64) {
+    let order: Vec<Highlight> = []
+    for i in 0..files.len() {
+        for j in 0..files[i].functions.len() {
+            let f = files[i].functions[j]
+            order.push(Highlight { file: i, index: j, rank: f.cognitive + f.complexity })
+        }
+    }
+    order.sort_by { x, y => highlight_order(x, y) }
+    if !order.is_empty() { out.push("\nFunctions ranked by CC + Cog\n") }
+    for i in 0..std.num.min(top, order.len()) {
+        let file = files[order[i].file]
+        let f = file.functions[order[i].index]
+        let stats = "CC ${f.complexity}  Cog ${f.cognitive}  lines ${f.lines}  depth ${f.depth}"
+        short_line(mut out, "  ${i + 1}. ${stats}   ${printable(file.path)}:${f.line}  ${printable(f.name)}")
+    }
+    more_rows(mut out, order.len(), top)
+}
+
+priv fn brief_scan(mut out: str, report: Report, top: u64, profiles: bool) {
+    let counts: Map<str, u64> = Map.new()
+    for row in report.findings { add_count(mut counts, row.rule) }
+    show_counts(mut out, counts)
+    if profiles { top_metrics(mut out, report.files, top); return }
+    let order: Vec<Highlight> = []
+    for i in 0..report.findings.len() {
+        order.push(Highlight { rank: finding_rank(report.findings[i]), index: i })
+    }
+    order.sort_by { x, y => highlight_order(x, y) }
+    for i in 0..std.num.min(top, order.len()) { brief_finding(mut out, report.findings[order[i].index], i + 1) }
+    more_rows(mut out, order.len(), top)
+}

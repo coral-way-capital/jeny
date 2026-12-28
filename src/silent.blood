@@ -46,7 +46,18 @@ priv fn native_failure(t: Vec<Token>, i: u64) -> str {
     fallback_expression(t, k, end)
 }
 
-priv fn silent_failures(mut report: Report, path: str, lang: Language, t: Vec<Token>) {
+priv fn handler_name(scopes: Vec<Scope>, mut start: u64, token: u64) -> str {
+    while start < scopes.len() && scopes[start].head <= token { start += 1 }
+    let i = start
+    while i > 0 {
+        i -= 1
+        if token <= scopes[i].last { return scopes[i].name.clone() }
+    }
+    ""
+}
+
+priv fn silent_failures(mut report: Report, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
+    let cursor: u64 = 0
     for i in 0..t.len() {
         let kind = match t[i].text {
             "catch" if is_web(lang) => web_failure(t, i),
@@ -55,6 +66,7 @@ priv fn silent_failures(mut report: Report, path: str, lang: Language, t: Vec<To
         }
         if kind.is_empty() { continue }
         report.findings.push(Finding {
+            function: handler_name(scopes, mut cursor, i),
             rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
             reason: "Possible swallowed error (${kind}). Confirm the caller can distinguish failure from a valid result.",
             value: 1, threshold: 0,

@@ -1,0 +1,71 @@
+namespace jeny
+
+// Line numbers only locate a record inside its own snapshot. The actual
+// comparison key survives file and function moves.
+priv fn metric_key(a: ReviewIndex, f: Finding, matches: RevisionMatches, after: bool) -> str {
+    let name = metric_name_id(f.location.path, f.location.line, f.function)
+    let id = a.identities.get_str(name) ?? a.identities.get_str(metric_name_id(f.location.path, 0, f.function)) ?? ""
+    if id.is_empty() { return issue_identity(a, f) }
+    if after {
+        if matches.backward.get_view(id) is .Some(old) { return "${f.rule}\u{0}${old}" }
+        if matches.origins.get_view(id) is .Some(old) && !old.is_empty() { return "${f.rule}\u{0}${old}" }
+    }
+    "${f.rule}\u{0}${id}"
+}
+
+priv fn catch_key(a: ReviewIndex, f: Finding, mut counts: Map<str, u64>) -> str {
+    let label = metric_name_id(f.location.path, f.location.line, f.symbol)
+    let .Some(operations) = a.catches.get_view(label) else { return issue_identity(a, f) }
+    let k = counts.get_str(label) ?? 0
+    counts.insert(move label, k + 1)
+    if k >= operations.len() || operations[k] == 0 { return issue_identity(a, f) }
+    "catch\u{0}${operations[k]}\u{0}${f.reason}"
+}
+
+priv fn tracks_symbol(rule: str) -> bool {
+    metric_rule(rule) || rule == "dead-code" || rule == "unreachable"
+}
+
+priv fn comparison_key(a: Analysis, i: u64, matches: RevisionMatches, after: bool, mut counts: Map<str, u64>) -> str {
+    let index = a.facts.review
+    let f = a.report.findings[i]
+    if !(a.facts.command is .Review) { return issue_identity(index, f) }
+    if f.original is .Some(_) {
+        // The scanner appends one finding per retained region at the end.
+        let pairs = a.facts.reuse.pairs
+        let remaining = a.report.findings.len() - i
+        if remaining <= pairs.len() { return "copy\u{0}${pairs[pairs.len() - remaining].signature}" }
+    }
+    if f.rule == "silent-failure" && f.symbol == "catch" { return catch_key(index, f, mut counts) }
+    if tracks_symbol(f.rule) {
+        return metric_key(index, f, matches, after)
+    }
+    if after && matches.paths.get_view(f.location.path) is .Some(path) {
+        return "${path}\u{0}${f.rule}\u{0}${reported_name(index, f)}"
+    }
+    issue_identity(index, f)
+}
+
+priv fn finding_keys(a: Analysis, matches: RevisionMatches, after: bool) -> Vec<str> {
+    let keys: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..a.report.findings.len() {
+        keys.push(comparison_key(a, i, matches, after, mut counts))
+    }
+    keys
+}
+
+// Give unchanged occurrences first claim on existing counts. Inserting a
+// third copy before either existing file must cite the edited occurrence.
+priv fn comparison_order(b: Analysis, scope: ReviewScope) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let touched: Vec<u64> = []
+    for i in 0..b.report.findings.len() {
+        let f = b.report.findings[i]
+        if touches_edit(scope, f.location) { touched.push(i) }
+        else if f.original is .Some(loc) && touches_edit(scope, loc) { touched.push(i) }
+        else { order.push(i) }
+    }
+    for i in touched { order.push(i) }
+    order
+}

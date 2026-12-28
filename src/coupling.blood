@@ -4,6 +4,9 @@ namespace jeny
 priv struct ModuleLink {
     path: str,
     line: u64,
+    kind: str,
+    names: Vec<str>,
+    dynamic: bool,
 }
 
 @derive(std.Json)
@@ -36,8 +39,7 @@ priv fn boundary_check(mut out: Vec<Insight>, cfg: ProjectConfig, file: str, tar
 
 priv fn graph_findings(mut out: Vec<Insight>, g: ModuleGraph, c: Components, cfg: ProjectConfig) {
     for k in 0..c.members.len() {
-        let root = c.members[k][0]
-        if c.members[k].len() == 1 && !g.seen.contains("${root}/${root}") { continue }
+        if !is_cyclic(g, c, k) { continue }
         if cycle_finding(g, c, k) is .Some(row) { out.push(row.clone()) }
     }
     if cfg.boundaries.is_empty() { return }
@@ -61,17 +63,22 @@ priv fn coupling(a: Analysis) -> Outcome {
             path: v.path.clone(), fan_in: v.incoming.len(), fan_out: v.edges.len(),
             depth: c.depth[k], component_size: c.members[k].len(), unresolved: v.unresolved,
         }
-        for e in v.edges {
-            row.imports.push(ModuleLink { path: g.nodes[e.target].path.clone(), line: e.line })
+        for site in v.imports {
+            row.imports.push(ModuleLink {
+                path: g.nodes[site.target].path.clone(), line: site.line,
+                kind: import_kind(site.info), names: site.info.names.clone(), dynamic: site.info.dynamic,
+            })
         }
         modules.push(move row)
     }
     result.modules = .Some(move modules)
+    refresh_cycle_summary(mut result)
     result
 }
 
 priv fn show_modules(mut text: str, result: Outcome, explain: bool) {
     let .Some(modules) = result.modules else { return }
+    show_cycle_summary(mut text, result)
     if modules.is_empty() { return }
     text.push("\n   In   Out   Depth   Unresolved   File\n")
     for m in modules {
@@ -81,8 +88,46 @@ priv fn show_modules(mut text: str, result: Outcome, explain: bool) {
         std.text.push_u64_pad_start(mut text, m.unresolved, 13, std.text.Char(' '))
         text.push("   ${printable(m.path)}\n")
         if explain {
-            for link in m.imports { text.push("       L${link.line} -> ${printable(link.path)}\n") }
+            for link in m.imports {
+                text.push("       L${link.line} -> ${printable(link.path)}")
+                show_import_kind(mut text, link.kind, link.names, link.dynamic)
+            }
         }
     }
 }
 
+priv fn show_import_kind(mut text: str, kind: str, names: Vec<str>, dynamic: bool) {
+    text.push("   ${kind}")
+    if dynamic { text.push("   dynamic") }
+    if !names.is_empty() { text.push("   ${printable(std.text.join(names, ", "))}") }
+    text.push("\n")
+}
+
+priv fn show_component(mut text: str, row: Insight) {
+    if row.members.is_empty() { return }
+    let label = if row.type_only is .Some(true) { "type-only" }
+        else if row.runtime_cycle is .Some(true) { "value cycle" }
+        else { "mixed, no value cycle" }
+    text.push("    Members (${label})   ${printable(std.text.join(row.members, ", "))}\n")
+    for edge in row.edges {
+        text.push("      ${printable(edge.from)}:${edge.line} -> ${printable(edge.to)}")
+        show_import_kind(mut text, edge.kind, edge.names, edge.dynamic)
+    }
+}
+
+priv fn compact_cycle(cycle: Vec<str>) -> str {
+    if cycle.len() <= 6 {
+        let path = printable(std.text.join(cycle, " -> "))
+        if path.len() <= 120 { return path }
+    }
+    "${printable(cycle[0])} (${counted(cycle.len() - 1, "edge")})"
+}
+
+priv fn show_cycle_summary(mut text: str, result: Outcome) {
+    let .Some(summary) = result.cycle_summary else { return }
+    text.push("\n${counted(summary.cycles, "cycle")}   ${summary.type_only} type-only")
+    let paths: Vec<str> = []
+    for cycle in summary.shortest { paths.push(compact_cycle(cycle)) }
+    if !paths.is_empty() { text.push("   Shortest   ${std.text.join(paths, " | ")}") }
+    text.push("\n")
+}

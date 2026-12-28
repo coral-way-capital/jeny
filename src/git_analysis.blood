@@ -46,6 +46,8 @@ priv fn git_ignores(mut child: std.sys.IoChild, root: str, tree: GitTree, mut pa
 priv fn git_patterns(mut child: std.sys.IoChild, root: str, opts: Options, old: GitTree, new: GitTree) -> ProjectConfig needs { std.sys.Fs } fails { GitIssue } {
     let skip = ProjectConfig { ignore: opts.excludes.clone() }
     git_ignores(mut child, root, old, mut skip)?
+    // The target decides which exceptions still apply. Keep path exclusions from both.
+    skip.allowlist.clear()
     git_ignores(mut child, root, new, mut skip)?
     skip
 }
@@ -95,14 +97,37 @@ priv fn finish_batch(mut child: std.sys.IoChild) needs { std.sys.Process } fails
 }
 
 priv fn git_pair(opts: Options) -> GitPair needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } {
-    let repo = git_repository()?
-    let info = git_info(repo, opts.git)?
+    let target = GitTarget { repo: git_repository()?, prefix: "", single: false }
+    read_comparison(opts, target)?
+}
+
+priv struct ComparisonTrees {
+    info: GitInfo,
+    old: GitTree,
+    new: GitTree,
+}
+
+priv fn comparison_trees(repo: GitRepo, selection: GitOptions) -> ComparisonTrees needs { std.sys.Process } fails { GitIssue } {
+    let info = git_info(repo, selection)?
     let old = committed_files(repo, info.base_commit)?
     let new = target_files(repo, info, old)?
+    ComparisonTrees { info: move info, old: move old, new: move new }
+}
+
+priv fn read_comparison(opts: Options, target: GitTarget) -> GitPair needs { std.sys.Fs, std.sys.Process } fails { GitIssue } {
+    let repo = target.repo
+    let files = comparison_trees(repo, opts.git)?
+    let info = move files.info
+    let old = move files.old
+    let new = move files.new
     std.sys.Process.ignore_sigpipe()
     let child = git_child(repo, ["cat-file", "--batch"], .Pipe)?
     defer std.sys.IoChild.abort(move child)
     let skip = git_patterns(mut child, repo.root, opts, old, new)?
+    if opts.git.incremental {
+        let snapshot = git_scan(repo, mut child, move new, opts, skip)?
+        return incremental_pair(mut child, target, old, move snapshot, move info)?
+    }
     let a = git_scan(repo, mut child, move old, opts, skip)?
     let b = git_scan(repo, mut child, move new, opts, skip)?
     finish_batch(mut child)?
@@ -112,6 +137,10 @@ priv fn git_pair(opts: Options) -> GitPair needs { std.sys.Env, std.sys.Fs, std.
 
 priv fn show_git(mut out: str, info: GitInfo, explain: bool) {
     out.push("Git   ${printable(info.base)}  ->  ${info.target}\n")
+    if !info.comparison.is_empty() {
+        out.push("${info.comparison}   ${info.base_commit}\n")
+    }
+    if !info.base_warning.is_empty() { out.push("Notice   ${printable(info.base_warning)}\n") }
     out.push("${printable(info.repository)}\n")
     if info.changes.is_empty() { out.push("No supported source changes.\n"); return }
     out.push("${counted(info.changes.len(), "changed source file")}\n")

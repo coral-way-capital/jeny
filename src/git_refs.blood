@@ -12,6 +12,12 @@ priv struct GitInfo {
     base_commit: str = "",
     @std.Json(omit_empty: true)
     target_commit: str = "",
+    @std.Json(omit_empty: true)
+    comparison: str = "",
+    @std.Json(omit_empty: true)
+    reference_commit: str = "",
+    @std.Json(omit_empty: true)
+    base_warning: str = "",
     changes: Vec<GitChange> = [],
 }
 
@@ -61,28 +67,6 @@ priv fn first_parent(repo: GitRepo, oid: str) -> str needs { std.sys.Process } f
     if object_id(parent) { return parent.clone() }
     if fields.len() == 1 && full_history(repo)? { return "" }
     fail git_issue("The first parent of HEAD is missing. A shallow clone needs more local history for --last.")
-}
-
-priv fn git_info(repo: GitRepo, selection: GitOptions) -> GitInfo needs { std.sys.Process } fails { GitIssue } {
-    let info = GitInfo { mode: "worktree", repository: repo.root.clone(), base: "HEAD", target: "working tree" }
-    if selection.mode is .Since {
-        info.mode = "since"
-        info.base = selection.revision.clone()
-        info.base_commit = resolve_revision(repo, selection.revision, false)?
-        return info
-    }
-    if selection.mode is .Last {
-        info.mode = "last"
-        info.target = "HEAD"
-        info.target_commit = resolve_revision(repo, "HEAD", false)?
-        info.base = "HEAD^1"
-        info.base_commit = first_parent(repo, info.target_commit)?
-    } else {
-        if selection.mode is .Staged { info.mode = "staged"; info.target = "index" }
-        info.base_commit = resolve_revision(repo, "HEAD", true)?
-    }
-    if info.base_commit.is_empty() { info.base = "empty tree" }
-    info
 }
 
 test "Git revision lookups require a single full object ID" {

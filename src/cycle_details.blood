@@ -1,0 +1,104 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct CycleEdge {
+    from: str,
+    to: str,
+    line: u64,
+    kind: str,
+    names: Vec<str>,
+    dynamic: bool,
+}
+
+@derive(std.Json)
+priv struct CycleSummary {
+    cycles: u64 = 0,
+    type_only: u64 = 0,
+    shortest: Vec<Vec<str>> = [],
+}
+
+priv fn cycle_edge(g: ModuleGraph, from: u64, site: ResolvedImport) -> CycleEdge {
+    CycleEdge {
+        from: g.nodes[from].path.clone(), to: g.nodes[site.target].path.clone(),
+        line: site.line, kind: import_kind(site.info), names: site.info.names.clone(),
+        dynamic: site.info.dynamic,
+    }
+}
+
+priv fn internal_value(site: ResolvedImport, c: Components, id: u64) -> bool {
+    !site.info.type_only && c.owner[site.target] == id
+}
+
+priv fn value_indegrees(g: ModuleGraph, c: Components, id: u64) -> Map<u64, u64> {
+    let counts: Map<u64, u64> = Map.new()
+    for from in c.members[id] {
+        for site in g.nodes[from].imports {
+            if !internal_value(site, c, id) { continue }
+            let n = counts.get(site.target) ?? 0
+            counts.insert(site.target, n + 1)
+        }
+    }
+    counts
+}
+
+// A mixed component can contain a value-only cycle, or it can fall apart
+// completely when type imports disappear. Peel the acyclic value edges
+// iteratively to distinguish these cases without enumerating every path.
+priv fn value_cycle(g: ModuleGraph, c: Components, id: u64) -> bool {
+    let counts = value_indegrees(g, c, id)
+    let roots: Vec<u64> = []
+    for v in c.members[id] { if !counts.contains(v) { roots.push(v) } }
+    let processed: u64 = 0
+    while !roots.is_empty() {
+        let from = roots.pop() ?? 0
+        processed += 1
+        for site in g.nodes[from].imports {
+            if !internal_value(site, c, id) { continue }
+            let n = counts.get(site.target) ?? 1
+            counts.insert(site.target, n - 1)
+            if n == 1 { roots.push(site.target) }
+        }
+    }
+    processed < c.members[id].len()
+}
+
+priv fn cycle_finding(g: ModuleGraph, c: Components, id: u64) -> Option<Insight> {
+    let .Some(best) = shortest_cycle(g, c, id) else { return .None }
+    let row = Insight {
+        rule: "dependency-cycle", location: at_line(best.paths[best.paths.len() - 2], best.line),
+        symbol: best.paths[0].clone(), reason: "Import closes a cycle. ${std.text.join(best.paths, " -> ")}",
+        cycle: best.paths.clone(),
+    }
+    let types = false
+    let values = false
+    for v in c.members[id] {
+        row.members.push(g.nodes[v].path.clone())
+        for site in g.nodes[v].imports {
+            if c.owner[site.target] != id { continue }
+            row.edges.push(cycle_edge(g, v, site))
+            if site.info.type_only { types = true } else { values = true }
+        }
+    }
+    row.type_only = .Some(!values)
+    row.runtime_cycle = .Some(values && (!types || value_cycle(g, c, id)))
+    .Some(move row)
+}
+
+priv fn by_cycle_length(a: Vec<str>, b: Vec<str>) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.text.cmp(a[0], b[0])
+}
+
+priv fn refresh_cycle_summary(mut result: Outcome) {
+    if result.command != "coupling" || !result.warnings.is_empty() { return }
+    let summary = CycleSummary {}
+    for row in result.findings {
+        if row.rule != "dependency-cycle" || row.cycle.is_empty() { continue }
+        summary.cycles += 1
+        if row.type_only is .Some(true) { summary.type_only += 1 }
+        summary.shortest.push(row.cycle.clone())
+        summary.shortest.sort_by { a, b => by_cycle_length(a, b) }
+        if summary.shortest.len() > 5 { let _ = summary.shortest.pop() ?? [] }
+    }
+    result.cycle_summary = .Some(move summary)
+}

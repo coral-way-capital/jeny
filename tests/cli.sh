@@ -28,7 +28,7 @@ contains() {
 }
 
 expect_status 0 --version
-contains 'jeny 0.9.0'
+contains 'jeny 0.10.0'
 expect_status 0 --help
 contains 'Your favorite code janitor'
 contains 'antigravity (agy)'

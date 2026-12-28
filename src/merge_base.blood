@@ -1,0 +1,66 @@
+namespace jeny
+
+// Only compare locally available objects. A stale tracking ref is an advisory,
+// not a reason to silently change the user's requested branch or to fetch.
+priv fn branch_upstream(repo: GitRepo, name: str) -> str needs { std.sys.Process } fails { GitIssue } {
+    let ref = git_run(repo, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", "--end-of-options", name.clone()], 65536)?
+    if ref.code != 0 || !ref.text.starts_with("refs/heads/") { return "" }
+    let branch = ref.text.trim()
+    let result = git_run(repo, ["for-each-ref", "--count=1", "--format=%(upstream)", "--", branch.clone()], 65536)?
+    if result.code != 0 { return "" }
+    let upstream = result.text.trim()
+    if upstream.is_empty() { return "refs/remotes/origin/${branch[11..]}" }
+    upstream.clone()
+}
+
+priv fn base_notice(repo: GitRepo, name: str, ref: str) -> str needs { std.sys.Process } fails { GitIssue } {
+    let upstream = branch_upstream(repo, name)?
+    if upstream.is_empty() { return "" }
+    let .Ok(oid) = try resolve_revision(repo, upstream, false) else { return "" }
+    if oid == ref { return "" }
+    let other = git_run(repo, ["merge-base", "--is-ancestor", oid.clone(), ref.clone()], 1024)?
+    if other.code != 1 { return "" }
+    let label = upstream.strip_prefix("refs/remotes/") ?? upstream.clone()
+    "Local ${name} is behind or has diverged from ${label}. Use ${label} to include the latest known upstream history in the base."
+}
+
+priv fn select_base(mut info: GitInfo, repo: GitRepo, selection: GitOptions) needs { std.sys.Process } fails { GitIssue } {
+    let name = selection.revision
+    let ref = resolve_revision(repo, name, false)?
+    info.base = name.clone()
+    info.reference_commit = ref.clone()
+    info.base_warning = base_notice(repo, name, ref)?
+    if selection.exact {
+        info.base_commit = ref.clone()
+        info.comparison = "exact ref"
+        return
+    }
+    let head = resolve_revision(repo, "HEAD", false)?
+    let common = git_run(repo, ["merge-base", head.clone(), ref.clone()], 65536)?
+    if common.code != 0 || !object_id(common.text.trim()) {
+        fail git_issue("Cannot find a local merge base of HEAD and ${name}. Check the history depth or choose --exact-ref for a direct comparison.")
+    }
+    info.base_commit = common.text.trim()
+    info.comparison = "merge base"
+}
+
+priv fn git_info(repo: GitRepo, selection: GitOptions) -> GitInfo needs { std.sys.Process } fails { GitIssue } {
+    let info = GitInfo { mode: "worktree", repository: repo.root.clone(), base: "HEAD", target: "working tree" }
+    if selection.mode is .Since {
+        info.mode = "since"
+        select_base(mut info, repo, selection)?
+        return info
+    }
+    if selection.mode is .Last {
+        info.mode = "last"
+        info.target = "HEAD"
+        info.target_commit = resolve_revision(repo, "HEAD", false)?
+        info.base = "HEAD^1"
+        info.base_commit = first_parent(repo, info.target_commit)?
+    } else {
+        if selection.mode is .Staged { info.mode = "staged"; info.target = "index" }
+        info.base_commit = resolve_revision(repo, "HEAD", true)?
+    }
+    if info.base_commit.is_empty() { info.base = "empty tree" }
+    info
+}

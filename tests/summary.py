@@ -1,0 +1,88 @@
+"""Bounded terminal output and comparable full-scan health measurements."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = Path(os.environ.get("JENY_BIN", ROOT / "bin/jeny")).resolve()
+
+
+class Summary(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "a.ts").write_text("export function simple() { return 42; }\n")
+
+    def cli(self, *args, code=0):
+        p = subprocess.run([APP, *args], cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, code, (args, p.stderr, p.stdout[:200]))
+        return p.stdout
+
+    def data(self, *args, code=0):
+        return json.loads(self.cli(*args, "--json", code=code))
+
+    def many(self):
+        data = "".join(f"export function task{i}(x) {{ if(x) return {i}; return 0; }}\n"
+                       for i in range(250))
+        (self.root / "bulk.ts").write_text(data + "export function hardest(a,b){if(a){if(b) return b;}return a;}\n")
+
+    def test_health_components_are_independent_of_presentation(self):
+        self.assertEqual(self.data("scan")["score"], 100)
+        (self.root / "b.ts").write_text("import './c';\nfunction stale(){return 0;}\n")
+        (self.root / "c.ts").write_text("import './b';\n")
+        out = self.data("scan")
+        h = out["health"]
+        self.assertEqual(h["cycles"]["count"], 1)
+        self.assertEqual(h["cycles"]["penalty"], 3.75)
+        self.assertEqual(h["other"]["count"], 1)
+        self.assertAlmostEqual(out["score"], 100 - sum(h[k]["penalty"] for k in ("metrics", "duplicates", "other", "cycles")))
+        for command in ("metrics", "improve", "scan"):
+            self.assertEqual(out["score"], self.data(command, "--path", "a.ts")["score"])
+            self.assertIn("Health", self.cli(command))
+
+    def test_score_comparison_and_no_false_clean_score_on_error(self):
+        for d in ("old", "new"):
+            (self.root / d).mkdir()
+            (self.root / d / "a.ts").write_text("export function ok(){return 1;}\n")
+        (self.root / "old/b.ts").write_text("function stale(){return 1;}\n")
+        report = self.data("review", "old", "new")
+        self.assertEqual(report["before_score"], self.data("scan", "old")["score"])
+        self.assertEqual(report["score"], 100)
+        self.assertEqual(report["before_health"]["other"]["count"], 1)
+        self.assertIn("Health", self.cli("review", "old", "new"))
+        (self.root / "bug.ts").write_text("function bad(){")
+        self.assertNotIn("score", self.data("scan", code=2))
+
+    def test_top_and_details(self):
+        self.many()
+        for cmd in ("scan", "metrics", "improve"):
+            args = (cmd, "--max-complexity", "1", "--no-duplicates")
+            out = self.cli(*args)
+            self.assertLess(len(out.splitlines()), 23)
+            self.assertIn("251", out)
+            self.assertIn("simplify-function" if cmd == "improve" else "complexity", out)
+            self.assertIn("--explain", out)
+            self.assertLess(len(self.cli(*args, "--top", "2")), len(out))
+            self.assertGreater(len(self.cli(*args, "--explain").splitlines()), 250)
+            self.assertGreater(len(self.cli(*args, "--functions").splitlines()), 250)
+            self.assertEqual(len(self.data(*args, "--top=1")["findings"]), 251)
+        for cmd in ("scan", "metrics"):
+            self.assertIn("hardest", self.cli(cmd, "--max-complexity=1", "--top=1"))
+
+    def test_metrics_show_clean_functions_and_bound_warnings(self):
+        self.assertIn("simple", self.cli("metrics"))
+        self.cli("scan", "--top=0", code=2)
+        self.cli("review", "--top=10", code=2)
+        for i in range(100):
+            (self.root / f"bad{i}.ts").write_text("function bad(){")
+        for cmd in ("scan", "metrics", "improve"):
+            self.assertLess(len(self.cli(cmd, code=2).splitlines()), 25)
+            self.assertEqual(len(self.data(cmd, code=2)["warnings"]), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()

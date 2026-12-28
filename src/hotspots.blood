@@ -84,11 +84,7 @@ priv fn history_rows(a: Analysis, opts: Options) -> Vec<Hotspot> needs { std.sys
     let dir = a.report.root
     let repo = git_at(dir)?
     let oid = resolve_revision(repo, "HEAD", false)?
-    let local = repo.clone()
-    local.root = dir.clone()
-    let folder = git_run(local, ["rev-parse", "--show-prefix"], 65536)?
-    if folder.code != 0 { fail git_issue("Cannot resolve the Git subdirectory.") }
-    let prefix = folder.text.strip_suffix("\n") ?? folder.text.clone()
+    let prefix = git_prefix(repo, dir)?
     let h = History {}
     for file in a.report.files { history_add(mut h, prefix, file)? }
     let paths = h.files.keys()

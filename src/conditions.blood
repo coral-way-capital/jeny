@@ -11,6 +11,8 @@ priv struct Condition {
     line: u64,
     early: bool = false,
     reversed: bool = false,
+    alias: str = "",
+    helper: str = "",
 }
 
 priv fn comparison(text: str) -> bool {
@@ -184,8 +186,9 @@ priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
         let c = entries[i]
-        index_condition(mut ids, c.operand, i)
-        index_condition(mut ids, "${c.operand}\u{0}${c.value}", i)
+        let operand = if c.alias.is_empty() { c.operand.clone() } else { c.alias.clone() }
+        index_condition(mut ids, operand, i)
+        index_condition(mut ids, "${operand}\u{0}${c.value}", i)
     }
     ids
 }
@@ -199,23 +202,32 @@ priv fn counterpart(a: Condition, old: Map<str, u64>, new: Map<str, u64>) -> Opt
     .Some(k)
 }
 
-priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision) {
+priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
+    let row = Insight {
+        rule: "guard-removed", symbol: new.name.clone(), location: new.location.clone(),
+        reason: "An early exit no longer has a matching simple comparison. Check the former boundary.",
+        before: condition_text(a), after: "no matching condition", examples: witnesses(a, a),
+    }
+    cite(mut row, "before", at_line(old.location.path, a.line), condition_text(a))
+    row
+}
+
+priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>) {
     if old.conditions.is_empty() { return }
+    let targets = condition_targets(old, new, right, helpers)
     let previous = condition_index(old.conditions)
-    let current = condition_index(new.conditions)
+    let current = condition_index(targets)
     for a in old.conditions {
         if counterpart(a, previous, current) is .Some(i) {
-            let b = new.conditions[i]
+            let b = targets[i]
             if a.value == b.value && a.operator == b.operator { continue }
-            out.findings.push(changed_condition(old, new, a, b))
-        } else if a.early && !current.contains(a.operand) && new.conditions.is_empty() {
-            let row = Insight {
-                rule: "guard-removed", symbol: new.name.clone(), location: new.location.clone(),
-                reason: "An early exit no longer has a matching simple comparison. Check the former boundary.",
-                before: condition_text(a), after: "no matching condition", examples: witnesses(a, a),
+            if right.revisions.get_view(b.helper) is .Some(group) {
+                out.findings.push(changed_condition(old, group[0], a, b))
+            } else {
+                out.findings.push(changed_condition(old, new, a, b))
             }
-            cite(mut row, "before", at_line(old.location.path, a.line), condition_text(a))
-            out.findings.push(move row)
+        } else if a.early && !current.contains(a.operand) {
+            out.findings.push(removed_guard(old, new, a))
         }
     }
 }

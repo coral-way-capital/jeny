@@ -4,7 +4,7 @@ priv struct InputUse {
     name: str,
     line: u64,
     read_line: u64 = 0,
-    returned: bool = false,
+    read_at: u64 = 0,
 }
 
 priv struct ReturnShape {
@@ -13,6 +13,8 @@ priv struct ReturnShape {
     names: Vec<str> = [],
     line: u64 = 0,
     literal: str = "",
+    start: u64 = 0,
+    fallback: bool = false,
 }
 
 priv fn atomic_value(t: Vec<Token>, i: u64) -> bool {
@@ -56,8 +58,13 @@ priv fn direct_result(t: Vec<Token>, s: Scope) -> ReturnShape {
     if word(t, start) == "await" { start += 1 }
     if start >= stop { return shape }
     shape.line = t[start].line
-    if start + 1 == stop && atomic_value(t, start) { shape.literal = t[start].text.clone() }
-    else { call_arguments(mut shape, t, start, stop) }
+    shape.start = start
+    if start + 1 == stop && atomic_value(t, start) {
+        shape.literal = t[start].text.clone()
+        for i in s.first..start {
+            if t[i].text == "return" && i + 1 < start { shape.fallback = true; break }
+        }
+    } else { call_arguments(mut shape, t, start, stop) }
     shape
 }
 
@@ -65,7 +72,7 @@ priv fn input_use(t: Vec<Token>, span: BindingSpan, s: Scope, i: u64) -> InputUs
     let param = InputUse { name: t[i].text.clone(), line: t[i].line }
     if span.read <= i || span.read >= s.limit { return param }
     param.read_line = t[span.read].line
-    param.returned = before(t, span.read) == "return" || span.read + 1 == s.limit
+    param.read_at = span.read
     param
 }
 
@@ -98,7 +105,9 @@ priv fn input_change(old: Revision, new: Revision, slot: u64, mut loc: Location)
     let index = replaced_slot(old, new, slot)
     let arg = index ?? slot
     if new.inputs[slot].read_line != 0 && index.is_none() {
-        if !old.inputs[slot].returned || value.literal.is_empty() { return "" }
+        // A parameter read in a conditional return still matters even when
+        // the function ends in a literal fallback on both sides.
+        if value.fallback || old.inputs[slot].read_at != old.result_shape.start || value.literal.is_empty() { return "" }
     }
     if !value.literal.is_empty() {
         loc.line = value.line

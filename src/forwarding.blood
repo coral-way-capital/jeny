@@ -1,0 +1,53 @@
+namespace jeny
+
+// Keep the actual arguments for a simple call, including calls inside a
+// statement. Repeated calls need an unambiguous argument mapping.
+priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
+    let name = t[i].text
+    rev.calls.push(name.clone())
+    if !paired(t, i + 1) { return }
+    let shape = ReturnShape {}
+    call_arguments(mut shape, t, i, t[i + 1].mate + 1)
+    if rev.arguments.contains_str(name) || shape.args.is_empty() { shape.names.clear() }
+    rev.arguments.insert(name.clone(), move shape.names)
+}
+
+// Resolve a renamed parameter by position, without changing the operand
+// printed as evidence. Preserve the suffix of simple paths such as xs.len.
+priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> str {
+    if inputs.len() != names.len() { return operand.clone() }
+    for i in 0..inputs.len() {
+        let name = inputs[i].name
+        if names[i].is_empty() { continue }
+        if operand == name || operand.starts_with("${name}.") {
+            return "${names[i]}${operand[name.len()..]}"
+        }
+    }
+    operand.clone()
+}
+
+priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>) -> Vec<Condition> {
+    let names: Vec<str> = []
+    for param in old.inputs { names.push(param.name.clone()) }
+    let targets = new.conditions.clone()
+    for i in 0..targets.len() {
+        let name = forwarded_operand(targets[i].operand, new.inputs, names)
+        targets[i].alias = move name
+    }
+    for id in helpers {
+        let .Some(group) = right.revisions.get_view(id) else { continue }
+        let helper = group[0]
+        let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
+        for c in helper.conditions {
+            let name = c.operand.clone()
+            if new.arguments.get_view(callee) is .Some(args) {
+                name = forwarded_operand(c.operand, helper.inputs, args)
+            }
+            let target = c.clone()
+            target.alias = forwarded_operand(name, new.inputs, names)
+            target.helper = id.clone()
+            targets.push(move target)
+        }
+    }
+    targets
+}

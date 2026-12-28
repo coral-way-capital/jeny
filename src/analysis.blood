@@ -11,6 +11,7 @@ priv struct Facts {
     drift: DriftIndex = DriftIndex {},
     links: ImportTable = ImportTable {},
     config: ProjectConfig = ProjectConfig {},
+    ignored_lines: Map<str, str> = Map.new(),
     git: Option<GitSources> = .None,
     command: Command = .Scan,
     capture: bool = false,
@@ -32,6 +33,8 @@ priv struct Evidence {
 
 @derive(std.Json)
 priv struct Insight {
+    @std.Json(omit_empty: true)
+    changed_file: Option<bool> = .None,
     @std.Json(omit_empty: true)
     similarity_percent: Option<u64> = .None,
     @std.Json(omit_empty: true)
@@ -55,6 +58,18 @@ priv struct Insight {
     addresses: Vec<u64> = [],
     @std.Json(omit_empty: true)
     estimated_lines_saved: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    members: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    edges: Vec<CycleEdge> = [],
+    @std.Json(omit_empty: true)
+    cycle: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    type_only: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    runtime_cycle: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    id: str = "",
 }
 
 @derive(Copy, std.Json)
@@ -62,6 +77,7 @@ priv struct Totals {
     files: u64,
     functions: u64,
     findings: u64 = 0,
+    suppressed: u64 = 0,
     warnings: u64 = 0,
     kept: u64 = 0,
     unmatched: u64 = 0,
@@ -70,6 +86,18 @@ priv struct Totals {
 
 @derive(std.Json)
 priv struct Outcome {
+    @std.Json(omit_empty: true)
+    function_metrics: Option<FunctionChange> = .None,
+    @std.Json(omit_empty: true)
+    score: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    health: Option<Health> = .None,
+    @std.Json(omit_empty: true)
+    before_score: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    before_health: Option<Health> = .None,
+    @std.Json(omit_empty: true)
+    scope: Option<ScanScope> = .None,
     @std.Json(omit_empty: true)
     tasks: Option<Vec<Task>> = .None,
     @std.Json(omit_empty: true)
@@ -86,6 +114,8 @@ priv struct Outcome {
     effectiveness: Option<Effectiveness> = .None,
     @std.Json(omit_empty: true)
     modules: Option<Vec<ModuleReport>> = .None,
+    @std.Json(omit_empty: true)
+    cycle_summary: Option<CycleSummary> = .None,
     @std.Json(omit_empty: true)
     git: Option<GitInfo> = .None,
     @std.Json(omit_empty: true)
@@ -117,8 +147,9 @@ priv fn outcome(report: Report, name: str) -> Outcome {
     Outcome {
         version: report.version.clone(), command: name.clone(), root: report.root.clone(),
         limits: report.limits.clone(), checks: report.checks, duplicates_enabled: report.duplicates_enabled,
-        summary: Totals { files: report.summary.files, functions: report.summary.functions },
-        warnings: report.warnings.clone(),
+        summary: Totals { files: report.summary.files, functions: report.summary.functions, suppressed: report.summary.suppressed },
+        score: report.score, health: report.health.clone(),
+        warnings: report.warnings.clone(), scope: report.scope, git: report.git.clone(),
     }
 }
 
@@ -128,7 +159,9 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.findings = result.findings.len()
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
+    if opts.command is .Next { next_files(mut result) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
+    filter_output(mut result, opts.filters)
 }
 
 priv fn at_line(path: str, line: u64) -> Location {
@@ -159,6 +192,7 @@ priv fn show_insight(mut out: str, row: Insight, explain: bool) {
     if !row.symbol.is_empty() { out.push("   ${printable(row.symbol)}") }
     out.push("\n    ${printable(row.reason)}\n")
     show_details(mut out, row)
+    show_component(mut out, row)
     if explain && !row.addresses.is_empty() {
         out.push("    Source findings addressed    ${row.addresses.len()}\n")
     }
@@ -204,24 +238,34 @@ priv fn show_root(mut out: str, result: Outcome, explain: bool) {
     }
 }
 
-priv fn show_outcome(result: Outcome, explain: bool) -> str {
+priv fn brief_report(result: Outcome, opts: Options) -> bool {
+    result.command == "improve" && !opts.explain && !opts.functions
+}
+
+priv fn show_outcome(result: Outcome, opts: Options) -> str {
+    let explain = opts.explain
+    let brief = brief_report(result, opts)
     let out = "Jeny ${result.version}  |  ${result.command}  |  Read-only\n"
     show_root(mut out, result, explain)
+    show_scope(mut out, result.scope)
+    show_health(mut out, result.before_health, " before")
+    show_health(mut out, result.health)
     for file in result.files { show_functions(mut out, file) }
-    for w in result.warnings {
-        out.push("  warning   ${printable(w.path)}  ${printable(w.message)}\n")
-    }
+    show_warnings(mut out, result.warnings, brief)
     if !result.warnings.is_empty() && result.command != "improve" {
         out.push("Incomplete input. Withholding ${result.command} results.\n")
     }
     show_tasks(mut out, result)
     show_work(mut out, result)
+    show_selection(mut out, result.function_metrics)
     show_hotspots(mut out, result)
     show_modules(mut out, result, explain)
-    show_ranked(mut out, result, explain)
+    if brief { brief_advice(mut out, result.findings, opts.top) }
+    else if result.command != "next" { show_ranked(mut out, result, explain) }
     show_context(mut out, result, explain)
     if result.ai is .Some(ai) { out.push(show_ai(ai)) }
     let s = result.summary
+    show_suppressed(mut out, s.suppressed)
     if result.command == "prune" && result.warnings.is_empty() && result.checks.dead_code {
         out.push("\n${s.kept} reachable from production   ${s.uncertain} uncertain\n")
     }
@@ -232,7 +276,7 @@ priv fn show_outcome(result: Outcome, explain: bool) -> str {
 priv fn emit_outcome(result: Outcome, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if opts.json {
         write_json(std.json.encode(result))?
-    } else { std.sys.Stdio.write_out(show_outcome(result, opts.explain))? }
+    } else { std.sys.Stdio.write_out(show_outcome(result, opts))? }
     if !result.warnings.is_empty() { return 2 }
     if opts.fail_on_findings {
         if !result.findings.is_empty() { return 1 }

@@ -1,0 +1,130 @@
+namespace jeny
+
+// Retain the source names (before "as") for named specifiers. The binding
+// is more useful for a default import, which always imports "default".
+priv struct ImportInfo {
+    names: Vec<str> = [],
+    type_only: bool = false,
+    dynamic: bool = false,
+}
+
+priv fn import_kind(info: ImportInfo) -> str {
+    if info.type_only { "type-only" } else { "value" }
+}
+
+// "type" can itself be a value name in { type } and { type as label }.
+priv fn type_specifier(t: Vec<Token>, i: u64) -> bool {
+    if word(t, i) != "type" { return false }
+    let next = word(t, i + 1)
+    if binding_end(next) { return false }
+    next != "as" || word(t, i + 2) == "as" || binding_end(word(t, i + 2))
+}
+
+priv fn named_specifiers(t: Vec<Token>, open: u64, mut names: Vec<str>) -> bool {
+    let only_types = true
+    let start = names.len()
+    for i in open + 1..t[open].mate {
+        if i != open + 1 && before(t, i) != "," { continue }
+        let item = i
+        if type_specifier(t, i) { item += 1 } else { only_types = false }
+        let name = t[item].text
+        names.push(quoted_text(name) ?? name.clone())
+    }
+    only_types && start != names.len()
+}
+
+priv fn star_name(t: Vec<Token>, i: u64) -> str {
+    if star_export(t, i) { "* as ${t[i + 2].text}" } else { "*" }
+}
+
+// Recognize explicit "type Result = import(...).T", "type API = typeof
+// import(...)" and "import type API = require(...)" declarations.
+priv fn type_load(t: Vec<Token>, i: u64) -> bool {
+    let start = i
+    if before(t, start) == "typeof" { start -= 1 }
+    if start < 3 || before(t, start) != "=" { return false }
+    if t[start - 3].text != "type" || !identifier_at(t, start - 2) { return false }
+    t[i].text == "import" || before(t, start - 3) == "import"
+}
+
+priv fn load_info(t: Vec<Token>, i: u64) -> ImportInfo {
+    let erased = type_load(t, i)
+    let end = after_group(t, i + 1)
+    let dynamic = t[i].text == "import" && !erased
+    if !dynamic && word(t, end) == "." && identifier_at(t, end + 1) {
+        return ImportInfo { names: [t[end + 1].text.clone()], type_only: erased }
+    }
+    let names: Vec<str> = if erased { ["*"] } else { load_names(t, i) }
+    ImportInfo { names: move names, type_only: erased, dynamic: dynamic }
+}
+
+priv fn load_names(t: Vec<Token>, i: u64) -> Vec<str> {
+    let first = i
+    if before(t, first) == "await" { first -= 1 }
+    if first < 2 || before(t, first) != "=" { return ["*"] }
+    let target = first - 2
+    if identifier_at(t, target) { return ["* as ${t[target].text}"] }
+    if t[target].text != "}" || t[target].mate >= target { return ["*"] }
+    let names: Vec<str> = []
+    let next = t[target].mate + 1
+    while next < target {
+        if identifier_at(t, next) && binding_start(t, next) { names.push(t[next].text.clone()) }
+        next = after_group(t, next)
+    }
+    names
+}
+
+priv fn binding_start(t: Vec<Token>, i: u64) -> bool {
+    before(t, i) == "{" || before(t, i) == ","
+}
+
+priv fn import_header(t: Vec<Token>, i: u64, end: u64, mut info: ImportInfo) -> u64 {
+    let start = i + 1
+    if word(t, start) == "type" && start + 1 < end && word(t, start + 1) != "," {
+        info.type_only = true
+        start += 1
+    }
+    if start < end && identifier_at(t, start) {
+        info.names.push(t[start].text.clone())
+        start += 2
+    }
+    start
+}
+
+priv fn web_import_info(t: Vec<Token>, i: u64) -> ImportInfo {
+    if word(t, i + 1) == "(" { return load_info(t, i) }
+    let end = import_end(t, i)
+    let info = ImportInfo {}
+    let start = import_header(t, i, end, mut info)
+    if start >= end { return info }
+    if word(t, start) == "*" {
+        info.names.push(star_name(t, start))
+    } else if word(t, start) == "{" && paired(t, start) {
+        let named_only = info.names.is_empty()
+        let only_types = named_specifiers(t, start, mut info.names)
+        if only_types && named_only { info.type_only = true }
+    }
+    info
+}
+
+// Keep the requested names from a grouped Rust use statement, even when
+// bindings have local aliases. Resolution still follows the module prefix.
+priv fn rust_import_names(t: Vec<Token>, keyword: u64, target: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if t[keyword].text == "use" {
+        let end = use_end(t, keyword)
+        for i in keyword + 1..end {
+            if before(t, i) == "as" { continue }
+            if rust_requested_name(t, i) { names.push(t[i].text.clone()) }
+        }
+    }
+    if names.is_empty() { names.push(std.path.file_name(target) ?? "") }
+    names
+}
+
+priv fn rust_requested_name(t: Vec<Token>, i: u64) -> bool {
+    if word(t, i) == "*" { return true }
+    if !identifier_at(t, i) { return false }
+    let next = word(t, i + 1)
+    next == "as" || next == ";" || binding_end(next)
+}

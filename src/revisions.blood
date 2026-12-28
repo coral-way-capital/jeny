@@ -3,15 +3,25 @@ namespace jeny
 priv struct ReviewIndex {
     single: bool = false,
     revisions: Map<str, Vec<Revision>> = Map.new(),
-    qualified: Map<str, str> = Map.new(),
+    identities: Map<str, str> = Map.new(),
+    lines: Map<str, Vec<CodeLine>> = Map.new(),
+    catches: Map<str, Vec<u64>> = Map.new(),
     cases: Map<str, Vec<TestCase>> = Map.new(),
 }
 
 priv struct Revision {
+    ordinal: u64 = 0,
     name: str,
     location: Location,
     signature: str = "",
     visible: bool = false,
+    family: Language = .JavaScript,
+    body: u64 = 0,
+    shape: u64 = 0,
+    size: u64 = 0,
+    calls: Vec<str> = [],
+    arguments: Map<str, Vec<str>> = Map.new(),
+    fragments: Vec<u64> = [],
     conditions: Vec<Condition> = [],
     inputs: Vec<InputUse> = [],
     input_count: u64 = 0,
@@ -112,9 +122,15 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
     name
 }
 
+priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, global: bool) {
+    if !global { body_token(mut rev, t, i) }
+    if comparison(t[i].text) && simple_condition(t, i) is .Some(c) { rev.conditions.push(c.clone()) }
+}
+
 // A nested body belongs to its own record. Comparing the outer body as
 // well would either double-report a change or pair unrelated branches.
 priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language) {
+    rev.family = if is_web(lang) { Language.JavaScript } else { lang }
     let global = k == scopes.len()
     let i: u64 = if global { 0 } else { scopes[k].first }
     let limit = if global { t.len() } else { scopes[k].limit }
@@ -122,15 +138,14 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
     while i < limit {
         let next = skip_child(t, scopes, mut child, i, limit, lang)
         if next > i { i = next; continue }
-        if comparison(t[i].text) {
-            if simple_condition(t, i) is .Some(c) { rev.conditions.push(c.clone()) }
-        }
+        inspect_token(mut rev, t, i, global)
         i += 1
     }
 }
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
     collect_cases(mut index, path, lang, t)
+    review_sites(mut index, path, t)
     let frames: Vec<Container> = []
     let cursor: u64 = 0
     let domain = if lang is .Blood { blood_namespace(t) } else { language_name(lang) }
@@ -138,13 +153,14 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
     for k in 0..scopes.len() {
         let name = enclosing_name(mut frames, t, mut cursor, scopes[k])
         let rev = function_revision(path, name, t, scopes[k])
-        if name != scopes[k].name {
-            let id = metric_name_id(path, rev.location.line, scopes[k].name)
-            index.qualified.insert(move id, name.clone())
-        }
+        rev.ordinal = k
+        let id = metric_name_id(path, rev.location.line, scopes[k].name)
+        let key = "${file}\u{0}${name}"
+        index.identities.insert(move id, key.clone())
+        unique_key(mut index.identities, metric_name_id(path, 0, scopes[k].name), key)
         collect_inputs(mut rev, t, scopes[k], spans)
         inspect_range(mut rev, t, scopes, k, lang)
-        index.revisions.push_entry("${file}\u{0}${name}", move rev)
+        index.revisions.push_entry(move key, move rev)
     }
     let root = Revision { name: "<module>", location: at_line(path, 1) }
     inspect_range(mut root, t, scopes, scopes.len(), lang)

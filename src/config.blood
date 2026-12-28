@@ -12,6 +12,7 @@ priv struct Boundary {
 priv struct ProjectConfig {
     ignore: Vec<str> = [],
     boundaries: Vec<Boundary> = [],
+    allowlist: Vec<RuleException> = [],
 }
 
 priv fn project_file(path: str) -> bool {
@@ -44,12 +45,12 @@ priv fn boundary_fields(root: std.json.Value) -> bool {
 
 priv fn config_fields(text: str) -> bool {
     let .Ok(root) = try std.json.decode_value_bytes(text, 12) else { return false }
-    if !boundary_fields(root) { return false }
+    if !boundary_fields(root) || !allow_fields(root) { return false }
     let .Object { keys, .. } = root else { return false }
     let seen: Set<str> = Set.new()
     for i in 0..keys.len() {
         let key = keys.get(i)
-        if key != "ignore" && key != "boundaries" { return false }
+        if !config_key(key) { return false }
         if seen.contains(key) { return false }
         seen.insert(key.clone())
     }
@@ -67,16 +68,18 @@ priv fn project_config(text: str) -> Option<ProjectConfig> {
     for b in cfg.boundaries {
         if !valid_pattern(pattern_text(b.from)) || !valid_pattern(pattern_text(b.to)) { return .None }
     }
+    if !valid_exceptions(cfg.allowlist) { return .None }
     .Some(move cfg)
 }
 
 priv fn config_message() -> str {
-    "Invalid Jeny configuration. Expected JSON with ignore (relative patterns) or boundaries (from and to), at most 64 KiB."
+    "Invalid Jeny configuration. Expected ignore, boundaries or allowlist (rule with path or symbol), at most 64 KiB."
 }
 
 priv fn merge_project(mut cfg: ProjectConfig, other: ProjectConfig) {
     for rule in other.ignore { cfg.ignore.push(rule.clone()) }
     for b in other.boundaries { cfg.boundaries.push(b.clone()) }
+    for entry in other.allowlist { cfg.allowlist.push(entry.clone()) }
 }
 
 priv fn read_project_file(mut cfg: ProjectConfig, root: str, path: str, mut report: Report) needs { std.sys.Fs } {

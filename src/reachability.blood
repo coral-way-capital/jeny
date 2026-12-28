@@ -1,10 +1,11 @@
 namespace jeny
 
-// File-local modules can be resolved and released after a single pass. Blood
-// namespaces, Rust modules and ordinary browser scripts may span files.
+// Keep only modules with unresolved candidates for cross-file checks.
 priv struct Reachability {
     shared: Vec<Graph> = [],
     domains: Map<str, u8> = Map.new(),
+    pending: Vec<Graph> = [],
+    callers: WebCallers = WebCallers {},
 }
 
 priv struct Graph {
@@ -12,6 +13,8 @@ priv struct Graph {
     nodes: Vec<Node> = [],
     definitions: Vec<Definition> = [],
     local: bool = false,
+    web: bool = false,
+    dynamic: bool = false,
 }
 
 priv struct Node {
@@ -36,6 +39,7 @@ priv fn module_marker(t: Vec<Token>, i: u64) -> bool {
     match t[i].text {
         "export" => true,
         "import" => word(t, i + 1) != "(",
+        "require" => before(t, i) == "=" && word(t, i + 1) == "(",
         "module" => word(t, i + 1) == "." && word(t, i + 2) == "exports",
         "exports" => word(t, i + 1) == ".",
         _ => false,
@@ -202,6 +206,7 @@ priv fn references(mut graph: Graph, t: Vec<Token>, targets: Vec<Target>) {
         } else if t[i].kind is .Markup {
             for name in component_names(t[i].text) { reference(mut graph, source, name) }
         }
+        possible_reference(mut graph, t, i)
     }
 }
 
@@ -223,7 +228,11 @@ priv fn trace(mut graph: Graph) {
     }
 }
 
-priv fn report_dead(mut graph: Graph, mut report: Report) {
+priv fn report_dead(mut graph: Graph, mut report: Report, callers: WebCallers) {
+    if graph.dynamic { return }
+    for d in graph.definitions {
+        if external_caller(callers, graph, d).is_some() { graph.nodes[d.id].live = true }
+    }
     trace(mut graph)
     for d in graph.definitions {
         if graph.nodes[d.id].live { continue }
@@ -245,24 +254,37 @@ priv fn shared_domain(t: Vec<Token>, lang: Language) -> str {
     }
 }
 
+priv fn has_unresolved(mut graph: Graph) -> bool {
+    if graph.dynamic { return false }
+    trace(mut graph)
+    for d in graph.definitions {
+        if !graph.nodes[d.id].live { return true }
+    }
+    false
+}
+
 priv fn track_functions(mut reach: Reachability, mut report: Report, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
-    if is_web(lang) && module_scope(t, path) {
-        let graph = Graph { local: true }
+    let local = is_web(lang) && module_scope(t, path)
+    if local {
+        browser_callers(mut reach.callers, report.files.len(), path, t)
+        let graph = Graph { local: true, web: true }
         let targets = top_level(mut graph, path, t, scopes, lang)
         references(mut graph, t, targets)
-        report_dead(mut graph, mut report)
+        if has_unresolved(mut graph) { reach.pending.push(move graph) }
         return
     }
     let domain = shared_domain(t, lang)
     let k = reach.domains.ensure_str(domain, 0)
-    if k == reach.shared.len() { reach.shared.push(Graph {}) }
+    if k == reach.shared.len() { reach.shared.push(Graph { web: is_web(lang) }) }
     let targets = top_level(mut reach.shared[k], path, t, scopes, lang)
     references(mut reach.shared[k], t, targets)
 }
 
 priv fn resolve_shared(mut reach: Reachability, mut report: Report) {
     if !report.warnings.is_empty() { return }
-    for i in 0..reach.shared.len() { report_dead(mut reach.shared[i], mut report) }
+    resolve_callers(mut reach.callers, report)
+    for i in 0..reach.pending.len() { report_dead(mut reach.pending[i], mut report, reach.callers) }
+    for i in 0..reach.shared.len() { report_dead(mut reach.shared[i], mut report, reach.callers) }
 }
 
 

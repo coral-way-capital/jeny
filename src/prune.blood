@@ -32,7 +32,7 @@ priv fn traverse(g: Provenance, origin: Origin) -> Vec<u64> {
     via
 }
 
-priv fn uncertain_roots(mut g: Provenance, indices: Map<str, u64>) {
+priv fn uncertain_roots(mut g: Provenance, indices: Map<str, u64>, callers: WebCallers) {
     for i in 0..g.base.definitions.len() {
         let d = g.base.definitions[i]
         if g.base.nodes[d.id].live {
@@ -40,6 +40,11 @@ priv fn uncertain_roots(mut g: Provenance, indices: Map<str, u64>) {
             let file = indices.get_str(d.location.path) ?? 0
             let site = Step { file: file, line: d.location.line, origin: .Unknown, target: d.id, label: label }
             remember_step(mut g, site)
+        } else if external_caller(callers, g.base, d) is .Some(site) {
+            let edge = site
+            edge.target = d.id
+            edge.label = g.labels.ensure_str("Possible external reference", 0)
+            remember_step(mut g, edge)
         } else if g.dynamic is .Some(root) {
             let edge = root
             edge.target = d.id
@@ -119,9 +124,10 @@ priv fn classify_private(mut out: Outcome, report: Report, g: Provenance, d: Def
 priv fn classify_groups(mut out: Outcome, report: Report, mut idx: PruneIndex) {
     let positions: Map<str, u64> = Map.new()
     for i in 0..report.files.len() { positions.insert_str_view(report.files[i].path, i) }
+    resolve_callers(mut idx.callers, report)
     for i in 0..idx.graphs.len() {
         if idx.graphs[i].base.definitions.is_empty() { continue }
-        uncertain_roots(mut idx.graphs[i], positions)
+        uncertain_roots(mut idx.graphs[i], positions, idx.callers)
         let g = idx.graphs[i]
         let paths = Paths {
             production: traverse(g, .Production), tests: traverse(g, .Test), unknown: traverse(g, .Unknown),

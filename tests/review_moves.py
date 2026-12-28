@@ -1,0 +1,272 @@
+"""Offline review regressions for moves, extracted code, clones and scope."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+JENY = Path(os.environ.get("JENY_BIN", ROOT / "bin/jeny")).resolve()
+LIMITS = ["--max-complexity=1", "--max-depth=0", "--max-cognitive=1",
+          "--max-lines=4", "--max-params=1", "--max-live=0"]
+HANDLER = """export function handle(items, fallback) {
+  if (items.length === 0) return fallback;
+  try {
+    const decoded = parse(items);
+    if (decoded > 15) { return decoded; }
+  } catch { return null; }
+  return fallback;
+}
+"""
+
+
+def clone(offset=1, name="value"):
+    return "".join(f"emit({name}, {n + offset});\n" for n in range(12))
+
+
+class ReviewMoves(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.env = dict(HOME=tmp.name, PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-qb", "main")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], env=self.env, cwd=self.repo, check=True, timeout=10)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Tests", "-c", "user.email=test@example.org", "commit", "-qm", "snapshot")
+
+    def write(self, name, content):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        return path
+
+    def review(self, *args, code=0):
+        p = subprocess.run([JENY, "review", "--json", *args], cwd=self.repo,
+                           env=self.env, capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, code, (args, p.stderr, p.stdout[:900]))
+        out = json.loads(p.stdout)
+        self.assertFalse(out["warnings"])
+        self.assertEqual(out["summary"]["findings"], len(out["findings"]))
+        if "git" in out:
+            changed = {item["path"] for item in out["git"]["changes"]}
+            for row in out["findings"] + out.get("unmatched", []):
+                self.assertIs(row["changed_file"], row["location"]["path"] in changed)
+        return out
+
+    def test_unchanged_and_shifted_fallback_returns(self):
+        text = "export function value(input) { if (ok) return input; return null; }\n"
+        self.write("stable.js", text)
+        self.write("edited.js", text)
+        self.commit()
+        self.write("edited.js", "import 'setup';\n" + text.replace("ok", "ready"))
+        for args in [(), ("--since", "main"), ("--all-files",)]:
+            self.assertFalse(self.review(*args, "--fail-on-findings")["findings"])
+
+    def test_adding_an_early_return_and_default(self):
+        self.write("calc.js", "export function amount(x){ return x; }")
+        self.commit()
+        self.write("calc.js", "export function amount(x){ if (ready) { return x; } return null; }")
+        self.assertFalse(self.review()["findings"])
+        self.write("calc.js", "export function amount(x){ log(x); return null; }")
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "lost-parameter")
+
+    def test_path_scope_all_files_and_unchanged_hunks(self):
+        helper = "function helper(n) { return n + 1; }\n"
+        self.write("helper.js", helper)
+        self.write("call.js", "helper(1);\n")
+        self.commit()
+        self.write("call.js", "run();\n")
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        row, = self.review("--all-files", "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-dead-code")
+        self.assertIs(row["changed_file"], False)
+        self.write("helper.js", "run();\n" + helper + "run();\n")
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        row, = self.review("--all-files")["findings"]
+        self.assertIs(row["changed_file"], True)
+
+    def test_renamed_function_and_file_keep_existing_violations(self):
+        original = self.write("route.ts", HANDLER)
+        self.commit()
+        original.unlink()
+        self.write("lib/handler.ts", "// note\n" + HANDLER.replace("handle(", "accept("))
+        for args in [(), ("--all-files",)]:
+            result = self.review(*args, *LIMITS)
+            self.assertFalse([r for r in result["findings"] if r["rule"].startswith("new-")])
+            self.assertFalse(result.get("unmatched"))
+
+    def test_moved_function_still_reports_changed_boundary_and_growth(self):
+        path = self.write("action.ts", HANDLER)
+        self.commit()
+        path.unlink()
+        changed = HANDLER.replace("decoded > 15", "decoded >= 15").replace(
+            "return decoded;", "if (ok) return decoded;")
+        self.write("lib/action.ts", changed)
+        result = self.review(*LIMITS, "--fail-on-findings", code=1)
+        rules = {r["rule"] for r in result["findings"]}
+        self.assertIn("boundary-change", rules)
+        self.assertIn("increased-complexity", rules)
+        self.assertNotIn("new-silent-failure", rules)
+        self.assertNotIn("new-complexity", rules)
+
+    def test_extracted_helper_preserves_guard_and_catch(self):
+        self.write("route.ts", HANDLER)
+        self.commit()
+        self.write("route.ts", "import { parseItems } from './parse';\n"
+                   "export function handle(items, fallback) { return parseItems(items, fallback); }")
+        helper = HANDLER.replace("handle(", "parseItems(").replace("items", "input")
+        self.write("parse.ts", helper)
+        for args in [(), ("--all-files",)]:
+            rows = self.review(*args, "--max-complexity=1")["findings"]
+            self.assertFalse(rows, rows)
+        self.write("parse.ts", helper.replace("length === 0", "length === 1"))
+        rows = self.review()["findings"]
+        self.assertIn("threshold-change", {r["rule"] for r in rows})
+        self.write("parse.ts", helper.replace("if (input.length === 0) return fallback;", ""))
+        rows = self.review()["findings"]
+        self.assertIn("guard-removed", {r["rule"] for r in rows})
+
+    def test_unrelated_helper_does_not_excuse_a_removed_guard(self):
+        self.write("route.ts", "export function handle(x) { if (x === 0) return false; return f(x); }")
+        self.commit()
+        self.write("route.ts", "export function handle(x) { return f(x); }\n"
+                   "export function unrelated(x) { if (x === 0) return false; return g(x); }")
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_duplicate_handlers_moved_into_a_shared_helper(self):
+        for name in ["run", "send"]:
+            self.write(name + ".ts", HANDLER.replace("handle(", name + "("))
+        self.commit()
+        for name in ["run", "send"]:
+            self.write(name + ".ts", f"export function {name}(items, fallback) {{ return shared(items, fallback); }}")
+        self.write("shared.ts", HANDLER.replace("handle(", "shared("))
+        self.assertFalse(self.review("--max-complexity=1")["findings"])
+
+    def test_unrelated_new_helper_does_not_inherit_complexity(self):
+        self.write("work.js", "export function run(x) { if (x) return f(x); return g(x); }")
+        self.commit()
+        self.write("work.js", "export function run(x) { record(x); return g(x); }")
+        self.write("log.js", "export function record(x) { for (const row of x) write(row); }")
+        rows = self.review("--max-complexity=1")["findings"]
+        self.assertIn("new-complexity", {r["rule"] for r in rows})
+
+    def test_relocated_catch_and_new_catch_in_same_change(self):
+        self.write("a.js", "export function read(v){ try { return parse(v); } catch { return null; } }")
+        self.commit()
+        self.write("a.js", "export function read(v){ return load(v); }")
+        self.write("b.js", "export function load(v){ try { return parse(v); } catch { return null; } }\n"
+                   "export function send(v){ try { return post(v); } catch { return null; } }")
+        rows = [r for r in self.review()["findings"] if r["rule"] == "new-silent-failure"]
+        self.assertEqual([r["location"]["line"] for r in rows], [2])
+
+    def test_duplicates_with_moving_imports_and_different_origins(self):
+        self.write("d.ts", clone())
+        self.write("z.ts", clone())
+        self.commit()
+        self.write("d.ts", "import 'setup';\n" + clone())
+        self.assertFalse(self.review("--all-files")["findings"])
+        (self.repo / "d.ts").rename(self.repo / "zz.ts")
+        self.assertFalse(self.review("--all-files")["findings"])
+        self.commit()
+        self.write("a.ts", clone())
+        report = self.review("--fail-on-findings", code=1)
+        row, = report["findings"]
+        self.assertEqual(row["rule"], "new-duplicate")
+        self.assertEqual(row["location"]["path"], "a.ts")
+
+    def test_different_clone_replacing_old_pair_is_new(self):
+        for path in ["a.ts", "b.ts"]:
+            self.write(path, clone())
+        self.commit()
+        for path in ["a.ts", "b.ts"]:
+            self.write(path, clone(50))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-duplicate")
+
+    def test_renamed_binding_clone_survives_file_rename_and_offsets(self):
+        self.write("p.ts", "export function f(x) {\n" + clone(1, "x") + "}\n")
+        self.write("q.ts", "export function g(y) {\n" + clone(1, "y") + "}\n")
+        self.commit()
+        (self.repo / "q.ts").unlink()
+        self.write("moved.ts", "import 'log';\nexport function g(z) {\n" + clone(1, "z") + "}\n")
+        rows = self.review("--all-files")["findings"]
+        self.assertFalse([r for r in rows if "duplicate" in r["rule"]])
+
+    def test_deleted_test_behavioral_changes_and_unmatched_markers(self):
+        self.write("old.test.js", "it('one', () => expect(1).toBe(1));\n")
+        self.write("calc.js", "export function fee(n) { return n > 10; }")
+        self.commit()
+        (self.repo / "old.test.js").unlink()
+        self.write("calc.js", "export function fee(n) { return n >= 10; }\nexport function extra() { return 2; }")
+        self.git("add", "-A")
+        for args in [(), ("--staged",), ("--since", "main")]:
+            result = self.review(*args)
+            self.assertIn("missing-test", {r["rule"] for r in result["findings"]})
+            self.assertIn("boundary-change", {r["rule"] for r in result["findings"]})
+            self.assertTrue(any(r["symbol"] == "extra" for r in result["unmatched"]))
+
+    def test_moved_renamed_function_compares_even_with_added_statement(self):
+        path = self.write("old.ts", HANDLER)
+        self.commit()
+        path.unlink()
+        changed = HANDLER.replace("handle(", "decode(").replace("items", "input")
+        changed = changed.replace(" > 15", " >= 15").replace("  try {", "  trace(input);\n  try {")
+        self.write("new.ts", changed)
+        rows = self.review("--max-complexity=1")["findings"]
+        rules = {r["rule"] for r in rows}
+        self.assertIn("boundary-change", rules)
+        self.assertNotIn("new-complexity", rules)
+        self.assertNotIn("guard-removed", rules)
+
+    def test_helper_arguments_forwarded_in_a_statement(self):
+        self.write("old.js", "export function decode(items) { if(items.length === 0) return 0; return parse(items); }")
+        self.commit()
+        self.write("old.js", "export function decode(items) { const val = process(items); return val; }")
+        self.write("helper.js", "export function process(input) { if(input.length === 0) return 0; return parse(input); }")
+        self.assertFalse(self.review()["findings"])
+        self.write("helper.js", "export function process(input) { if(input.length === 1) return 0; return parse(input); }")
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "threshold-change")
+        self.assertEqual(row["location"]["path"], "helper.js")
+        self.assertIn("input.length", row["after"])
+
+    def test_identical_guard_on_a_different_argument_does_not_excuse_removal(self):
+        self.write("old.js", "export function decode(x) { if (x === 0) return false; return parse(x); }")
+        self.commit()
+        self.write("old.js", "export function decode(x) { validate(y); return parse(x); }\n"
+                   "function validate(x) { if (x === 0) return false; return true; }")
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_moved_dead_function_and_its_unreachable_statement(self):
+        path = self.write("old.js", "function old(x){ return x; log(x); }")
+        self.commit()
+        path.unlink()
+        self.write("next.js", "// moved\nfunction next(v){ return v; log(v); }")
+        self.assertFalse(self.review("--all-files")["findings"])
+
+    def test_import_only_changes_do_not_introduce_a_clone(self):
+        for name in ["a.ts", "b.ts"]:
+            self.write(name, "import 'init';\n" + clone())
+        self.commit()
+        self.write("a.ts", "import 'other';\n" + clone())
+        self.assertFalse(self.review("--all-files")["findings"])
+
+    def test_directory_comparison_detects_changed_read_and_same_name_moves(self):
+        self.write("before/old.ts", "export function fee(value){ return calculate(value); }")
+        self.write("after/new.ts", "export function fee(value){ return calculate(0); }")
+        result = self.review("before", "after", "--fail-on-findings", code=1)
+        row, = result["findings"]
+        self.assertEqual(row["rule"], "lost-parameter")
+        self.assertIs(row["changed_file"], True)
+        self.assertEqual(row["evidence"][0]["location"]["path"], "old.ts")
+
+
+if __name__ == "__main__":
+    unittest.main()

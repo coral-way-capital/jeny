@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.9.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.10.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -12,6 +12,24 @@ with Jeny alone.
 Add `--ai` to ask a local **Inkling 2 Mini** model for a second opinion.
 Jeny can launch it for a single request and shut it down afterward. The model
 is optional and installed separately. AI notes never change a CI verdict.
+
+## Install on Linux x86-64
+
+Download the executable and checksum list from the [v0.10.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.10.0)
+into an empty directory. The archive on that page also includes the
+examples, source and tests.
+
+```sh
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.10.0
+name=jeny-0.10.0-linux-x86_64
+curl -fLO "$base/$name"
+curl -fLO "$base/SHA256SUMS"
+sha256sum --ignore-missing --check SHA256SUMS &&
+  install -Dm755 "$name" "$HOME/.local/bin/jeny"
+"$HOME/.local/bin/jeny" --version
+```
+
+The examples below assume `$HOME/.local/bin` is on `PATH`.
 
 ## Pick a cleanup and check it
 
@@ -52,11 +70,13 @@ Run `jeny review` anywhere inside a Git working tree. These examples assume
 | --- | --- |
 | `jeny review` | HEAD with local files, including staged and unstaged edits and non-ignored untracked files |
 | `jeny review --staged` | HEAD with the index, ignoring later edits on disk |
-| `jeny review --since main` | The local `main` commit with local files |
+| `jeny review --since main` | The merge base of `HEAD` and `main` with local files |
 | `jeny review --last` | The first parent of HEAD with HEAD, ignoring local edits |
 
 ```sh
 jeny review --explain
+jeny review --since main --function src/cart.ts:total
+jeny scan --changed-since main --path 'src/**' --top 3
 jeny review --staged --ai-preview --intent "Preserve cart discounts"
 jeny review --staged --ai --intent "Preserve cart discounts"
 jeny review --last --fail-on-findings --json
@@ -65,7 +85,23 @@ jeny review --last --fail-on-findings --json
 Jeny reads local Git objects and uses the repository root for paths. You
 need no second checkout, stash or saved Jeny snapshot. The report names
 the two versions, counts changed source files and lists them with `--explain`.
+Use `--exact-ref` to compare directly with the specified revision. Review
+focuses on changed code by default. Use `--all-files` to see indirect
+findings elsewhere. Each review finding includes `changed_file` in JSON.
 Read [Git review](COMMANDS.md#git-review) for scope, exclusions and CI behavior.
+
+## Read a report
+
+`scan`, `check`, `improve` and `metrics` show rule counts and five ranked
+items by default. `--top N` changes the text limit. `--explain` and
+`--functions` show full detail. JSON and exit codes cover all matching
+results, including those beyond the text limit.
+
+A complete scan shows a 0–100 health score and the points lost to
+function limits, duplication, other findings and dependency cycles.
+Review shows both snapshots. Use the same settings when comparing scores.
+The [score formula and filters](COMMANDS.md#summaries-and-health)
+explain the numbers and how to narrow the report.
 
 ## Try Jeny in a minute
 
@@ -169,7 +205,7 @@ Scan the whole project for the best coverage of references.
 | Unreferenced private functions and unreachable statements | Enabled | `--no-dead-code` |
 | Unused imports | Enabled for JavaScript, TypeScript and Rust | `--no-unused-imports` |
 
-A score equal to its maximum passes. Minimums must be positive. Numeric
+A metric equal to its maximum passes. Minimums must be positive. Numeric
 flags accept whole numbers through 1,000,000. Use `--no-duplicates` to skip
 both duplicate checks and reduce memory use.
 
@@ -244,6 +280,10 @@ The earlier location follows sorted file order. It makes no claim about
 authorship. The later copy is reported once per covered region. The index
 keeps up to 16 earlier locations per fingerprint. Highly repetitive source
 and overlapping groups can have additional copies outside the report.
+The counter measures retained copy regions. Tools such as jscpd can count
+different clone pairs or overlapping windows, use different thresholds
+and normalize other tokens. For a consistent trend, compare Jeny runs
+with the same options. Review matches clone content across line shifts.
 
 ### Private functions and unreachable statements
 
@@ -254,6 +294,9 @@ recursive helper or a cycle that has no other callers.
 - Web modules are checked separately. Ordinary scripts share a name
   index. Candidates include top-level unexported function declarations
   and simple assignments of functions or arrows to local variables.
+  Calls after semicolon-free arrow declarations, named imports in tests
+  and QA scripts, and free calls to shared script helpers count as evidence.
+  Unresolved dynamic uses can leave a helper uncertain in `prune`.
 - Rust candidates are private top-level functions. Jeny protects `main`,
   public, attributed, external and underscore-prefixed functions, and
   skips methods. Rust references are matched conservatively across files.
@@ -275,7 +318,8 @@ TypeScript type imports, simple CommonJS `require` bindings and grouped
 [Rust `use` declarations](https://doc.rust-lang.org/reference/items/use-declarations.html).
 Side-effect imports, globs, re-exports and dynamic imports create no
 candidates. Type references, JSX component tags and local exports count
-as uses. A Rust trait can enable a method without its name appearing at
+as uses. A re-export from the same module also counts when it exports
+the imported name, including through an alias. A Rust trait can enable a method without its name appearing at
 the call site. Jeny checks methods of scanned traits and skips common
 implicit extension traits. External traits and generated uses remain
 uncertain. Blood uses [qualified names](https://github.com/anomalyco/blood/blob/v0.0.24/skills/blood/references/language.md)
@@ -316,7 +360,11 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
 
 ```json
 {
-  "ignore": ["fixtures/", "packages/*/generated/**", "**/*.stories.tsx"],
+  "ignore": ["fixtures/", "packages/*/generated/**"],
+  "allowlist": [
+    { "rule": "dead-code", "path": "**/*.stories.tsx" },
+    { "rule": "silent-failure", "path": "src/**", "symbol": "readCache", "reason": "A miss is expected" }
+  ],
   "boundaries": [
     { "from": "src/domain", "to": "src/ui/**" }
   ]
@@ -328,14 +376,19 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   `*` stays within one component and a whole `**` matches zero or more.
 - `.jeny.json` is also recognized. Both JSON files, the line-based
   `.jenyignore` and repeatable `--exclude` patterns are combined. Use
-  `#` for comments in `.jenyignore`. The JSON files accept only the two
+  `#` for comments in `.jenyignore`. The JSON files accept only the three
   optional fields above. Use regular UTF-8 files up to 64 KiB each.
   Jeny rejects invalid JSON configuration before scanning.
+- `allowlist` entries specify a rule and a path or symbol. When both are
+  present, both must match. The reason is optional. For a single site,
+  put `// jeny-ignore-next-line silent-failure` immediately above the
+  flagged line. The file still contributes to other checks. Reports show
+  the count in `summary.suppressed`. Review flags new suppression comments.
 - `boundaries` lists forbidden internal dependencies. Here code under
   `src/domain` may not import files under `src/ui`. Paths in boundary
   pairs are rooted at the scan directory. See `jeny coupling --explain`.
 - Directory scans read configuration at the selected root only. A direct
-  file bypasses filters. Git comparisons use the repository root, combine
+  file bypasses directory configuration. Git comparisons use the repository root, combine
   exclusions across both snapshots and respect Git ignores when discovering
   untracked files. Ordinary directory scans use Jeny’s own patterns.
 - The walker skips symlinks, dependency and output folders including
@@ -371,17 +424,16 @@ with a musl development sysroot, Clang and `readelf`. If needed, set
 `usr/lib/x86_64-linux-musl/crt1.o` and `libc.a`.
 
 ```sh
-scripts/build-linux.sh
 scripts/package-linux.sh
-sha256sum --check dist/SHA256SUMS
+(cd dist && sha256sum --check SHA256SUMS)
 tests/isolation.sh
-python3 tests/local_ai.py
-python3 tests/git_review.py
-python3 tests/quality.py
-python3 tests/workflows.py
+python3 -m unittest discover -s tests -p '*.py'
 ```
 
-The package script builds, tests, and writes a local archive. The optional
+From a clean Git checkout, the package script runs `scripts/build-linux.sh`,
+then writes the executable, an archive of tracked release files and the
+checksum list to `dist/`. Use the build script alone to test an uncommitted
+change or work from the extracted archive. The optional
 Linux isolation test uses Bubblewrap on the host and runs Jeny with
 read-only inputs, an isolated network and no host tools. The optional Python
 tests simulate Inkling, Codex, Claude and Antigravity and exercise Git

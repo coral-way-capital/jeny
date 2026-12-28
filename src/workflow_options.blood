@@ -104,7 +104,7 @@ priv fn task_flags(opts: Options) -> Option<str> {
 
 priv fn extra_command(name: str, mut opts: Options) -> bool {
     match name {
-        "metrics" => { opts.functions = true; opts.command = .Scan },
+        "metrics" => { opts.metrics = true; opts.command = .Scan },
         "drift" => {
             opts.limits.min_lines = 1
             opts.limits.min_tokens = 8

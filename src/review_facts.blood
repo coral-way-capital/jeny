@@ -1,0 +1,64 @@
+namespace jeny
+
+// Scope-local bindings are normalized. A changed number or comparison can
+// still pair two moved functions, but the actual operands stay available to
+// the behavior checks. No source text is copied into the report.
+priv fn body_token(mut rev: Revision, t: Vec<Token>, i: u64) {
+    let token = t[i]
+    if token.text == ";" { return }
+    let name = if token.previous > 0 { "\u{0}local" } else { token.text.clone() }
+    rev.size += 1
+    rev.body = std.hash.wyhash(name, rev.body)
+    let shape = if comparison(name) { "\u{0}compare" } else if token.kind is .Literal { "\u{0}literal" } else { name.clone() }
+    rev.shape = std.hash.wyhash(shape, rev.shape)
+    rev.fragments.push(std.hash.wyhash(shape, 0))
+    if token.kind is .Markup {
+        for tag in component_names(token.text) { rev.calls.push(tag.clone()) }
+    } else if named_reference(t, i) && word(t, i + 1) == "(" {
+        record_arguments(mut rev, t, i)
+    }
+}
+
+priv fn operation_start(t: Vec<Token>, i: u64) -> u64 {
+    if i > 0 && before(t, i) == "}" {
+        let open = t[i - 1].mate
+        if open < i && before(t, open) == "try" { return open + 1 }
+    }
+    if i >= 3 && before(t, i) == "." && t[i - 2].text == ")" {
+        let call = t[i - 2].mate
+        if call > 0 && call < i { return call - 1 }
+    }
+    i
+}
+
+// Include the operation being handled, not just the fallback. Moving the
+// same try/catch should not mask a new empty catch around another call.
+priv fn catch_origin(t: Vec<Token>, i: u64) -> u64 {
+    let start = operation_start(t, i)
+    // A guard or return later in the try can change independently.
+    // Identify the operation being attempted, including the callee.
+    let stop = i
+    for k in start..i {
+        if t[k].text == "(" && paired(t, k) && t[k].mate < i {
+            stop = t[k].mate + 1
+            break
+        }
+    }
+    let signature: u64 = 0
+    for j in start..stop {
+        let token = t[j]
+        if token.text == ";" { continue }
+        if token.previous > 0 { signature = std.hash.wyhash("\u{0}local", signature) }
+        else { signature = std.hash.wyhash(token.text, signature) }
+    }
+    signature
+}
+
+priv fn review_sites(mut index: ReviewIndex, path: str, t: Vec<Token>) {
+    index.lines.insert(path.clone(), code_lines(t))
+    for i in 0..t.len() {
+        if t[i].text != "catch" || web_failure(t, i).is_empty() { continue }
+        let key = metric_name_id(path, t[i].line, "catch")
+        index.catches.push_entry(move key, catch_origin(t, i))
+    }
+}
