@@ -93,9 +93,10 @@ Read [Git review](COMMANDS.md#git-review) for scope, exclusions and CI behavior.
 ## Read a report
 
 `scan`, `check`, `improve` and `metrics` show rule counts and five ranked
-items by default. `--top N` changes the text limit. `--explain` and
-`--functions` show full detail. JSON and exit codes cover all matching
-results, including those beyond the text limit.
+items by default. `--top N` changes the text limit. For `scan`, `check` and
+`metrics`, `--explain` shows up to 20 entries per section by default. Add
+`--functions` for the complete listing. JSON and exit codes cover all
+matching results, including those beyond the text limit.
 
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.

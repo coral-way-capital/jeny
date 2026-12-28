@@ -54,6 +54,15 @@ class Incremental(unittest.TestCase):
         self.git("switch", "-q", "feature")
         return target
 
+    def test_explain_limits_changed_paths_only_in_text(self):
+        for n in range(6):
+            self.write(f"more{n}.ts", "export const n = 1;\n")
+        args = ("scan", "--changed-since", "main", "--explain", "--top", "2")
+        out = self.call(*args)
+        self.assertIn("4 more changed paths", out)
+        self.assertEqual(out.count("  added   "), 2)
+        self.assertEqual(len(self.data(*args)["git"]["changes"]), 6)
+
     def test_branch_uses_merge_base_unless_exact(self):
         target = self.split_branches()
         report = self.data("review", "--since", "main")["git"]

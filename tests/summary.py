@@ -67,11 +67,41 @@ class Summary(unittest.TestCase):
             self.assertIn("simplify-function" if cmd == "improve" else "complexity", out)
             self.assertIn("--explain", out)
             self.assertLess(len(self.cli(*args, "--top", "2")), len(out))
-            self.assertGreater(len(self.cli(*args, "--explain").splitlines()), 250)
+            explained = self.cli(*args, "--explain")
+            if cmd == "improve":
+                self.assertGreater(len(explained.splitlines()), 250)
+            else:
+                self.assertLess(len(explained.splitlines()), 200)
+                self.assertIn("232 more functions", explained)
+                self.assertIn("231 more findings", explained)
+                self.assertIn("--top N", explained)
+                self.assertIn("--json", explained)
+                short = self.cli(*args, "--explain", "--top=1")
+                self.assertIn("hardest", short)
+                self.assertNotIn("task0", short)
+                self.assertIn("250 more findings", short)
+                self.assertIn("251 findings", short)
+                self.assertEqual(self.data(*args, "--explain", "--top=1"),
+                                 self.data(*args, "--explain"))
             self.assertGreater(len(self.cli(*args, "--functions").splitlines()), 250)
             self.assertEqual(len(self.data(*args, "--top=1")["findings"]), 251)
         for cmd in ("scan", "metrics"):
             self.assertIn("hardest", self.cli(cmd, "--max-complexity=1", "--top=1"))
+
+    def test_explain_bounds_profiles_decisions_and_preserves_check_status(self):
+        self.many()
+        (self.root / "long.js").write_text(
+            "export function big(x) {\n" + "if (x) return x;\n" * 500 + "}\n")
+        out = self.cli("explain", "--top=2", "--no-duplicates")
+        self.assertIn("big", out)
+        self.assertIn("498 more", out)
+        self.assertNotIn("L500", out)
+        self.assertLess(len(out.splitlines()), 45)
+        full = self.cli("scan", "--explain", "--functions", "--no-duplicates")
+        self.assertIn("L500", full)
+        args = ("check", "--max-complexity=1", "--rule=complexity", "--explain", "--top=2")
+        self.assertIn("Quality check failed   252 findings", self.cli(*args, code=1))
+        self.assertEqual(252, len(self.data(*args, code=1)["findings"]))
 
     def test_metrics_show_clean_functions_and_bound_warnings(self):
         self.assertIn("simple", self.cli("metrics"))
@@ -82,6 +112,9 @@ class Summary(unittest.TestCase):
         for cmd in ("scan", "metrics", "improve"):
             self.assertLess(len(self.cli(cmd, code=2).splitlines()), 25)
             self.assertEqual(len(self.data(cmd, code=2)["warnings"]), 100)
+        out = self.cli("scan", "--explain", "--top=2", code=2)
+        self.assertIn("98 more warnings", out)
+        self.assertEqual(out.count("  warning   "), 2)
 
 
 if __name__ == "__main__":

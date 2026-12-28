@@ -203,8 +203,14 @@ counts by rule and up to five rows. `--top N` accepts 1 through 1000.
 Scan ranks silent failures first, then violations by their ratio to the
 limit. Metrics ranks functions by CC plus cognitive complexity, including
 functions within limits. With `--rule` it ranks matching findings.
-Improve uses its usual recommendation order. `--functions`, `--explain`
-and JSON retain full detail. The display limit never changes exit status.
+Improve uses its usual recommendation order.
+
+For `scan`, `check`, `metrics` and the `explain` shortcut, `--explain`
+defaults to 20 function profiles and 20 findings. Larger sections use the
+same rankings as the summary. The limit also applies to warnings, changed
+paths, decisions per metric and renames per copy. Use `--top N` to change
+it or `--functions --explain` without `--top` for all details. JSON retains
+all selected results. The display limit never changes exit status.
 
 Use `--rule` and `--path` with these commands or `review`, `prune`,
 `next` and `coupling`. Repeated rules match any listed rule. Repeated paths match
