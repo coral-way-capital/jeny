@@ -5,6 +5,33 @@ namespace jeny
 priv struct Filters {
     paths: Vec<str> = [],
     rules: Vec<str> = [],
+    prefixes: Vec<str> = [],
+    scan_prefix: str = "",
+}
+
+// Keep the scan-relative path as the primary name. Static scans can also
+// match the calling directory and the nearest checkout without running Git.
+priv fn add_path_prefix(mut filters: Filters, dir: str, root: str) {
+    let path = std.path.relative(dir, root)
+    if path == "." || path == ".." || path.starts_with("../") { return }
+    let prefix = display_prefix(path)
+    if !prefix.is_empty() && !filters.prefixes.contains(prefix) { filters.prefixes.push(move prefix) }
+}
+
+priv fn filter_roots(mut opts: Options, root: str) needs { std.sys.Fs } {
+    if opts.filters.paths.is_empty() || opts.command is .Review { return }
+    let .Ok(full) = try std.path.resolve(root) else { return }
+    if (try std.path.resolve(".")) is .Ok(cwd) { add_path_prefix(mut opts.filters, cwd, full) }
+    let dir = full.clone()
+    while !dir.is_empty() {
+        if (try std.sys.Fs.lstat(std.path.join(dir, ".git"))) is .Ok(_) {
+            add_path_prefix(mut opts.filters, dir, full)
+            break
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = move parent
+    }
 }
 
 priv fn add_filter(mut filters: Filters, name: str, value: str) -> bool {
@@ -34,6 +61,12 @@ priv fn visible_path(filters: Filters, path: str) -> bool {
     if filters.paths.is_empty() { return true }
     for pattern in filters.paths {
         if match_path_filter(path, pattern) { return true }
+        if !filters.scan_prefix.is_empty() && path.starts_with(filters.scan_prefix) {
+            if match_path_filter(path[filters.scan_prefix.len()..], pattern) { return true }
+        }
+        for prefix in filters.prefixes {
+            if match_path_filter("${prefix}${path}", pattern) { return true }
+        }
     }
     false
 }

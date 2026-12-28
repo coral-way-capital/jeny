@@ -63,15 +63,19 @@ priv fn changed_paths(mut info: GitInfo, mut child: std.sys.IoChild, target: Git
     }
 }
 
-priv fn incremental_scan(opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GitIssue } {
+priv fn incremental_scan(mut opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GitIssue } {
     let target = scan_target(opts.root)?
+    // Incremental snapshots already carry repository-relative paths.
+    opts.filters.scan_prefix = if target.single {
+        display_prefix(std.path.parent(target.prefix) ?? "")
+    } else { target.prefix.clone() }
     let pair = read_comparison(opts, target)?
     pair.after.report.git = .Some(move pair.info)
     move pair.after
 }
 
-priv fn incremental(opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
-    match try incremental_scan(opts) {
+priv fn incremental(mut opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match try incremental_scan(mut opts) {
         .Ok(result) => move result,
         .Err(issue) => {
             let report = empty_report(opts)

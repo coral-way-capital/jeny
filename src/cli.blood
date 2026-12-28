@@ -98,6 +98,7 @@ AI requires a local model. AI notes do not affect the static exit status.
 priv fn help_examples() -> str {
     r#"Examples
   jeny next demo --json
+  jeny next --path 'src/**' --rule simplify-function --limit 5
   jeny fix demo --agent codex --preview
   jeny next demo --agent antigravity --json
   jeny fix demo --agent agy --preview
@@ -277,8 +278,8 @@ priv fn report_flags(opts: Options) -> Option<str> {
     if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
         return .Some("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
     }
-    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling) {
-        return .Some("--rule and --path require scan, check, metrics, improve, prune, review or coupling.")
+    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling | .Next) {
+        return .Some("--rule and --path require scan, check, metrics, improve, prune, review, coupling or next.")
     }
     .None
 }

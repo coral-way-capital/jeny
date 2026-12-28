@@ -144,7 +144,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Un
         return 2
     }
     let .Ok(opts) = parsed else { return 2 }
-    run_scan(opts)?
+    run_scan(move opts)?
 }
 
 priv fn incomplete_ai() -> AiReport {
@@ -214,15 +214,16 @@ priv fn advisory_command(cmd: Command) -> bool {
     cmd is .Improve | .Review | .Prune | .Coupling | .Drift | .Hotspots | .Next
 }
 
-priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_scan(move opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.command is .Verify { return emit_batch(verify_task(opts), opts)? }
     if opts.git.incremental {
-        let scan = incremental(opts)
+        let scan = incremental(mut opts)
         return finish_command(mut scan, opts)?
     }
     if !(opts.git.mode is .Off) { return emit_outcome(git_review(opts), opts)? }
     let analysis = analyze_project(opts)
     if opts.command is .Fix { return emit_batch(fix_tasks(analysis, opts), opts)? }
+    filter_roots(mut opts, analysis.report.root)
     finish_command(mut analysis, opts)?
 }
 

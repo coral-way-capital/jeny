@@ -154,7 +154,7 @@ priv fn matching_task(a: Analysis, id: str) -> Option<Candidate> {
 }
 
 // Keep '..' intact since crossing a symlink can change its meaning.
-priv fn next_prefix(root: str) -> str {
+priv fn display_prefix(root: str) -> str {
     let prefix = ""
     if root.starts_with("/") { prefix.push("/") }
     for part in root.split("/") {
@@ -166,19 +166,29 @@ priv fn next_prefix(root: str) -> str {
 }
 
 // Discovery and project configuration already include the root in warnings.
-priv fn next_warnings(mut report: Report, first: u64) {
+priv fn display_warnings(mut report: Report, first: u64) {
     if first == report.warnings.len() { return }
-    let prefix = next_prefix(report.root)
+    let prefix = display_prefix(report.root)
     for i in first..report.warnings.len() {
         report.warnings[i].path = "${prefix}${report.warnings[i].path}"
     }
 }
 
-priv fn next_files(mut result: Outcome) {
-    if result.files.is_empty() { return }
-    let prefix = next_prefix(result.root)
-    for i in 0..result.files.len() {
-        result.files[i].path = "${prefix}${result.files[i].path}"
+priv fn display_paths(mut result: Outcome) {
+    let prefix = display_prefix(result.root)
+    if prefix.is_empty() { return }
+    for file in mut result.files { file.path = "${prefix}${file.path}" }
+    if result.command != "improve" { return }
+    for row in mut result.findings {
+        row.location.path = "${prefix}${row.location.path}"
+        for e in mut row.evidence { e.location.path = "${prefix}${e.location.path}" }
+    }
+    for f in mut result.source_findings {
+        f.location.path = "${prefix}${f.location.path}"
+        if f.original.clone() is .Some(loc) {
+            loc.path = "${prefix}${loc.path}"
+            f.original = .Some(move loc)
+        }
     }
 }
 
@@ -196,11 +206,24 @@ priv fn next_finding(mut item: Task, prefix: str) -> Insight {
     }
 }
 
+priv fn scoped_queue(mut result: Outcome, move queue: Vec<Candidate>, filters: Filters) -> Vec<Candidate> {
+    if !filtered(filters) { return move queue }
+    let count = queue.len()
+    let scoped: Vec<Candidate> = []
+    for c in move queue {
+        if visible_path(filters, c.task.location.path) && visible_rule(filters, c.task.rule) {
+            scoped.push(move c)
+        }
+    }
+    result.filtered_out = .Some(count - scoped.len())
+    scoped
+}
+
 priv fn next_tasks(a: Analysis, opts: Options) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let result = outcome(a.report, "next")
     result.tasks = .Some([])
     if !result.warnings.is_empty() { return result }
-    let queue = candidates(a)
+    let queue = scoped_queue(mut result, candidates(a), opts.filters)
     result.available = .Some(queue.len())
     let selected: Vec<Task> = []
     if opts.work.agent.is_empty() {
@@ -218,7 +241,7 @@ priv fn next_tasks(a: Analysis, opts: Options) -> Outcome needs { std.sys.Fs, st
         }
         for k in fit.picks { selected.push(queue[k].task.clone()) }
     }
-    let prefix = next_prefix(result.root)
+    let prefix = display_prefix(result.root)
     for i in 0..selected.len() { result.findings.push(next_finding(mut selected[i], prefix)) }
     result.tasks = .Some(move selected)
     result
@@ -228,6 +251,8 @@ priv fn show_tasks(mut text: str, result: Outcome) {
     let .Some(n) = result.available else { return }
     let .Some(tasks) = result.tasks else { return }
     text.push("\n${n} ranked tasks   ${tasks.len()} selected\n")
+    if result.filtered_out is .Some(excluded) { text.push("  ${excluded} outside scope\n") }
+    else if n > 0 { text.push("  Narrow the queue with --path PREFIX or --rule NAME.\n") }
     if result.skipped is .Some(count) { text.push("  ${result.agent}   ${count} skipped for input limits\n") }
     for item in tasks {
         text.push("\n  ${item.id}   ${item.rule}   ${show_location(item.location)}   ${printable(item.symbol)}\n")

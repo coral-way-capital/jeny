@@ -23,9 +23,15 @@ again. Task IDs, fix previews and verification still use scan-relative
 identities.
 
 The default limit is 1. Use `--limit N` for a larger queue. An empty array
-on exit 0 means the scan has no ranked tasks. Exit 2 means the scan was
+on exit 0 means the selection has no ranked tasks. Exit 2 means the scan was
 incomplete. Manual tasks sort after eligible edits and carry `manual_reason`.
 Review uncertain deletions, silent errors, tests and unnamed functions by hand.
+
+Use `jeny next --path 'src/**' --rule simplify-function --limit 5` to skip
+hotspots outside the current cleanup. Filters apply to the task's primary
+path and rule before the limit and provider selection. `available` counts
+matching tasks and `filtered_out` counts tasks outside the requested scope.
+Task IDs and evidence stay the same as in the unfiltered queue.
 
 For a provider-specific queue, run `jeny next --agent inkling --json`
 (or choose `codex`, `claude` or `antigravity`). This still works offline. It selects the
@@ -200,11 +206,14 @@ functions within limits. With `--rule` it ranks matching findings.
 Improve uses its usual recommendation order. `--functions`, `--explain`
 and JSON retain full detail. The display limit never changes exit status.
 
-Use `--rule` and `--path` with these commands or `review`, `prune` and
-`coupling`. Repeated rules match any listed rule. Repeated paths match
+Use `--rule` and `--path` with these commands or `review`, `prune`,
+`next` and `coupling`. Repeated rules match any listed rule. Repeated paths match
 any listed path. When using both, a result must satisfy each condition.
 Use the rule names emitted by the command, such as `new-dead-code` in
-review. A path can be a root-relative file, a directory prefix or a glob.
+review. A path can be a file, a directory prefix or a glob. Subdirectory
+scans accept paths relative to the scan root or the repository root.
+For example, `jeny improve src --path 'src/parsers/**'` and
+`jeny improve src --path 'parsers/**'` both select files in `src/parsers`.
 Quote globs to prevent shell expansion. A bare `*.ts` matches basenames.
 Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.
@@ -324,6 +333,10 @@ with no matching committed history is omitted. Renames, moved lines, shallow
 clones and substantial rewrites can truncate or distort this estimate.
 
 ## Improve · Find one change that addresses several issues
+
+Like `next`, `improve src` keeps `src/` in text and JSON locations, including
+supporting evidence and `source_findings`. Absolute inputs yield absolute
+paths. With `--changed-since`, paths remain relative to the Git root.
 
 ```sh
 ./bin/jeny improve demo --explain

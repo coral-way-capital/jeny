@@ -48,7 +48,9 @@ priv fn brief_advice(mut out: str, rows: Vec<Insight>, top: u64) {
     for i in 0..std.num.min(top, rows.len()) {
         let r = rows[i]
         let where = show_location(r.location)
-        short_line(mut out, "  ${i + 1}. ${r.rule}  ${where}  ${printable(r.symbol)}  ${printable(r.reason)}")
+        let label = "  ${i + 1}. ${r.rule}  ${where}"
+        if label.len() > 104 { out.push("${label}\n"); continue }
+        short_line(mut out, "${label}  ${printable(r.symbol)}  ${printable(r.reason)}")
     }
     more_rows(mut out, rows.len(), top)
 }

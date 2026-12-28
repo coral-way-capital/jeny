@@ -61,6 +61,31 @@ class Filters(unittest.TestCase):
         self.assertNotIn("delivery.rs", self.run_cli("improve", str(ROOT / "demo"), "--rule", "reuse-import"))
         self.assertFalse(self.data("improve", str(ROOT / "demo"), "--path", "other")["findings"])
 
+    def test_subdirectory_filters_accept_both_roots(self):
+        self.write("src/parsers/a.ts", "export function parse(x){if (x) return 1; return 0;}")
+        self.write("src/other/b.ts", "export function other(x){if (x) return 2; return 0;}")
+        for cmd in ("improve", "scan", "metrics"):
+            args = [cmd, "./src/", "--max-complexity=1"]
+            local = self.data(*args, "--path", "parsers/**")
+            self.assertEqual(local["scope"], {"in_scope": 1, "scanned_files": 2})
+            self.assertEqual(len(local["findings"]), 1)
+            for pattern in ("src/parsers/**", "src/parsers", "./src/parsers/a.ts", "s*/parsers/*.ts"):
+                with self.subTest(cmd=cmd, pattern=pattern):
+                    self.assertEqual(self.data(*args, "--path", pattern), local)
+        self.assertIn("1 in scope", self.run_cli("improve", "src", "--path", "src/parsers/**",
+                                                  "--rule", "simplify-function", "--max-complexity=1"))
+        self.assertEqual([m["path"] for m in self.data("coupling", self.root / "src",
+                                                      "--path", "src/parsers")["modules"]], ["parsers/a.ts"])
+        self.assertEqual(self.data("scan", "src/parsers/a.ts", "--path", "src/parsers/a.ts")
+                         ["summary"]["files"], 1)
+
+    def test_repo_relative_filter_from_nested_working_directory_without_git_on_path(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write("pkg/src/parsers/a.ts", self.a)
+        args = [APP, "prune", "src", "--path", "pkg/src/parsers/**", "--json"]
+        result = subprocess.run(args, cwd=self.root / "pkg", env={"PATH": ""}, capture_output=True, check=True)
+        self.assertEqual(len(json.loads(result.stdout)["findings"]), 2)
+
     def test_prune_coupling_and_review(self):
         data = self.data("prune", "--path", "qa", "--rule", "unused-import")
         self.assertEqual([(r["location"]["path"], r["rule"]) for r in data["findings"]],

@@ -105,6 +105,8 @@ priv struct Outcome {
     @std.Json(omit_empty: true)
     available: Option<u64> = .None,
     @std.Json(omit_empty: true)
+    filtered_out: Option<u64> = .None,
+    @std.Json(omit_empty: true)
     skipped: Option<u64> = .None,
     @std.Json(omit_empty: true)
     agent: str = "",
@@ -161,9 +163,9 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.findings = result.findings.len()
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
-    if opts.command is .Next { next_files(mut result) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
     filter_output(mut result, opts.filters)
+    if (opts.command is .Next | .Improve) && result.git.is_none() { display_paths(mut result) }
 }
 
 priv fn at_line(path: str, line: u64) -> Location {

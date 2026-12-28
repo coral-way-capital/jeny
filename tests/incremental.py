@@ -154,6 +154,15 @@ class Incremental(unittest.TestCase):
         self.assertTrue(all(row["location"]["path"] == "src/a.js" for row in data["findings"]))
         self.assertNotIn("old.js", json.dumps(data["source_findings"]))
 
+    def test_incremental_subdirectory_patterns_do_not_double_the_prefix(self):
+        self.write("src/jobs/run.ts", "export function run(x){if(x) return 1; return 0;}")
+        for cmd in ("scan", "metrics", "improve"):
+            options = [cmd, "src", "--changed-since", "HEAD", "--max-complexity=1"]
+            result = self.data(*options, "--path", "src/jobs/**")
+            self.assertEqual(result, self.data(*options, "--path", "jobs/**"))
+            self.assertEqual(result["findings"][0]["location"]["path"], "src/jobs/run.ts")
+            self.assertNotIn("src/src/", self.call(*options))
+
     def test_invalid_modes_and_histories(self):
         for args in [("review", "--exact-ref"), ("scan", "--changed-since", "--helpful"),
                      ("prune", "--changed-since", "main"), ("review", "--changed-since", "main"),
