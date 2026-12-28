@@ -108,12 +108,26 @@ priv fn show_measure(mut out: str, label: str, row: MeasuredFunction) {
     if row.over_limit { out.push("    Over limit   ${std.text.join(row.violations, ", ")}\n") }
 }
 
-priv fn show_selection(mut out: str, selection: Option<FunctionChange>) {
+priv fn helper_hint(mut out: str, helper: MeasuredFunction, limits: Limits) {
+    let name = printable(helper.symbol)
+    let loc = show_location(helper.location)
+    if helper.lines > limits.max_lines {
+        out.push("    Next, shorten ${name} at ${loc} from ${helper.lines} lines to at most ${limits.max_lines}.\n")
+    } else {
+        out.push("    Next, simplify ${name} at ${loc} (${std.text.join(helper.violations, ", ")}).\n")
+    }
+}
+
+priv fn show_selection(mut out: str, selection: Option<FunctionChange>, limits: Limits) {
     let .Some(row) = selection else { return }
     out.push("\nFunction metrics   ${printable(row.selector)}\n")
     show_measure(mut out, "Before", row.before)
     if row.after is .Some(next) { show_measure(mut out, "After", next) }
     else { out.push("  After   No unambiguous match.\n") }
     for helper in row.helpers { show_measure(mut out, "New helper", helper) }
-    if row.helper_over_limit { out.push("  Helper over limit. The split leaves work above the configured limits.\n") }
+    if !row.helper_over_limit { return }
+    out.push("  Helper over limit. The split leaves work above the configured limits.\n")
+    for helper in row.helpers {
+        if helper.over_limit { helper_hint(mut out, helper, limits) }
+    }
 }

@@ -537,8 +537,10 @@ complexity, cognitive complexity, code lines, nesting, parameters, peak
 live variables, effect groups and limit violations. `after` is null when
 no unique match survives. New directly called helpers are candidates for
 extraction. `helper_over_limit` warns when at least one exceeds a limit,
-even if the wrapper improved. Dynamic calls or ambiguous names can hide
-a helper. An existing violation moving to a helper alone need not fail CI.
+even if the wrapper improved. The text report names each helper still
+over a limit and gives the line target for long helpers. Dynamic calls or
+ambiguous names can hide a helper. An existing violation moving to a
+helper alone need not fail CI.
 
 ### What counts as a change
 

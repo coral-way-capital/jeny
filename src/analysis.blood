@@ -255,7 +255,7 @@ priv fn brief_report(result: Outcome, opts: Options) -> bool {
 priv fn show_results(mut out: str, result: Outcome, opts: Options, top: u64) {
     show_tasks(mut out, result)
     show_work(mut out, result)
-    show_selection(mut out, result.function_metrics)
+    show_selection(mut out, result.function_metrics, result.limits)
     show_hotspots(mut out, result)
     if result.command == "coupling" { show_coupling(mut out, result, opts) }
     else if brief_report(result, opts) { brief_advice(mut out, result.findings, opts.top) }
