@@ -133,9 +133,30 @@ class Summary(unittest.TestCase):
         for cmd in ("scan", "metrics", "improve"):
             self.assertLess(len(self.cli(cmd, code=2).splitlines()), 25)
             self.assertEqual(len(self.data(cmd, code=2)["warnings"]), 100)
-        out = self.cli("scan", "--explain", "--top=2", code=2)
-        self.assertIn("98 more warnings", out)
-        self.assertEqual(out.count("  warning   "), 2)
+        for cmd in ("scan", "coupling"):
+            out = self.cli(cmd, "--explain", "--top=2", code=2)
+            self.assertIn("98 more warnings", out)
+            self.assertEqual(out.count("  warning   "), 2)
+            self.assertEqual(len(self.data(cmd, "--top=2", code=2)["warnings"]), 100)
+        self.assertLess(len(self.cli("coupling", code=2).splitlines()), 20)
+
+    def test_explain_still_identifies_files_without_functions(self):
+        for i in range(30):
+            (self.root / f"const{i:02}.ts").write_text(f"export const v = {i};\n")
+        (self.root / "a.ts").rename(self.root / "z.ts")
+        args = ("scan", "--explain", "--top=2")
+        out = self.cli(*args)
+        self.assertIn("29 more files", out)
+        self.assertIn("simple", out)
+        self.assertEqual(out.count("No functions recognized"), 1)
+        (self.root / "z.ts").unlink()
+        out = self.cli(*args)
+        self.assertIn("28 more files", out)
+        self.assertEqual(out.count("No functions recognized"), 2)
+        self.assertEqual(len(self.data(*args)["files"]), 30)
+        limited = self.cli("coupling", "--functions", "--top=2")
+        self.assertIn("28 more files", limited)
+        self.assertNotIn("const02.ts", limited)
 
     def test_prune_top_limits_each_text_section_only(self):
         (self.root / "prune.ts").write_text("""

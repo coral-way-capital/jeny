@@ -263,21 +263,22 @@ priv fn show_results(mut out: str, result: Outcome, opts: Options, top: u64) {
     show_context(mut out, result, opts.explain, top)
 }
 
-priv fn prune_limit(opts: Options) -> u64 {
+priv fn outcome_limit(opts: Options) -> u64 {
     if opts.command is .Prune && opts.top_set { return opts.top }
+    if opts.command is .Coupling && (opts.top_set || (!opts.explain && !opts.functions)) { return opts.top }
     std.u64.MAX
 }
 
 priv fn show_outcome(result: Outcome, opts: Options) -> str {
     let explain = opts.explain
     let brief = brief_report(result, opts)
-    let top = prune_limit(opts)
+    let top = outcome_limit(opts)
     let out = "Jeny ${result.version}  |  ${result.command}  |  Read-only\n"
     show_root(mut out, result, explain)
     show_scope(mut out, result.scope)
     show_health(mut out, result.before_health, " before")
     show_health(mut out, result.health)
-    detailed_functions(mut out, result.files, result.summary.functions, top)
+    detailed_functions(mut out, result.files, top)
     show_warnings(mut out, result.warnings, brief, top)
     if !result.warnings.is_empty() && result.command != "improve" {
         out.push("Incomplete input. Withholding ${result.command} results.\n")

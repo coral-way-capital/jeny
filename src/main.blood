@@ -52,9 +52,27 @@ priv fn show_functions(mut out: str, file: FileReport, top: u64) {
     for f in file.functions { show_function(mut out, f, top) }
 }
 
-priv fn detailed_functions(mut out: str, files: Vec<FileReport>, count: u64, top: u64) {
-    if count <= top && files.len() <= top {
-        for file in files { show_functions(mut out, file, top) }
+// When profiles fit, give files with functions priority over empty ones.
+priv fn small_profiles(mut out: str, files: Vec<FileReport>, top: u64) {
+    let slots = top
+    if files.len() > top {
+        for file in files { if !file.functions.is_empty() { slots -= 1 } }
+    }
+    for file in files {
+        if file.functions.is_empty() {
+            if slots == 0 { continue }
+            slots -= 1
+        }
+        show_functions(mut out, file, top)
+    }
+    more_details(mut out, files.len(), top, "file")
+}
+
+priv fn detailed_functions(mut out: str, files: Vec<FileReport>, top: u64) {
+    let count: u64 = 0
+    for file in files { count += file.functions.len() }
+    if count <= top {
+        small_profiles(mut out, files, top)
         return
     }
     let order = ranked_functions(files)
@@ -129,7 +147,7 @@ priv fn scan_summary(report: Report, check: bool) -> str {
 }
 
 priv fn detailed_scan(mut out: str, report: Report, top: u64) {
-    detailed_functions(mut out, report.files, report.summary.functions, top)
+    detailed_functions(mut out, report.files, top)
     if report.findings.is_empty() { return }
     out.push("\nFindings\n")
     if report.findings.len() <= top {
