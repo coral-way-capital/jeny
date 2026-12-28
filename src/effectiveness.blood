@@ -133,6 +133,7 @@ priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis, aliases: Map<st
     }
     let left = module_graph(a)
     let right = module_graph(b)
+    score_review(mut out, a, b, left, right)
     let report = Effectiveness {}
     report.removed_dependencies = measure_work(mut report.before, a, b.facts, left, right, forward)
     report.added_dependencies = measure_work(mut report.after, b, a.facts, right, left, aliases)

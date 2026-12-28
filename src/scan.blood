@@ -109,11 +109,15 @@ priv fn can_link(facts: Facts, report: Report, lang: Language) -> bool {
     reuse_command(facts.command) && report.duplicates_enabled && report.checks.unused_imports && is_web(lang)
 }
 
+priv fn needs_graph(cmd: Command) -> bool {
+    cmd is .Coupling || scored(cmd) || comparing(cmd)
+}
+
 priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: Language, mut t: Vec<Token>, scopes: Vec<Scope>) {
     let checks = report.checks
     mark_bindings(mut t, scopes, lang)
     silent_failures(mut report, path, lang, t, scopes)
-    if corpus.facts.command is .Coupling || comparing(corpus.facts.command) {
+    if needs_graph(corpus.facts.command) {
         collect_dependencies(mut corpus.facts.links, path, t, scopes, lang)
     }
     if can_link(corpus.facts, report, lang) {

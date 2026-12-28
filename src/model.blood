@@ -51,6 +51,8 @@ priv struct Checks {
 priv enum Command { Scan, Check, Improve, Review, Prune, Coupling, Drift, Hotspots, Next, Verify, Fix }
 
 priv struct Options {
+    metrics: bool = false,
+    top: u64 = 5,
     filters: Filters = Filters {},
     work: TaskOptions = TaskOptions {},
     days: u64 = 0,
@@ -158,6 +160,10 @@ priv struct Summary {
 
 @derive(std.Json)
 priv struct Report {
+    @std.Json(omit_empty: true)
+    score: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    health: Option<Health> = .None,
     @std.Json(omit_empty: true)
     scope: Option<ScanScope> = .None,
     @std.Json(omit_empty: true)
