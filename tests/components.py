@@ -114,6 +114,31 @@ class Components(unittest.TestCase):
         self.assertNotIn("L2 ->", limited)
         self.assertIn("118 more", limited)
 
+    def test_literal_return_import_connects_large_groups_without_hiding_a_pair(self):
+        for i in range(362):
+            edges = f"import './node{(i + 1) % 362:03d}';\n"
+            if i == 1:
+                edges += "import './node000';\n"
+            self.write(f"node{i:03d}.ts", edges)
+        self.write("side.ts", "import './peer'; import './node000';")
+        self.write("peer.ts", "import './side';")
+        pair = {"side.ts", "peer.ts"}
+        self.write("node361.ts", "import './node000'; export const load = id => import('./' + id);")
+        separate = self.report("coupling")
+        self.assertEqual(sorted(len(f["members"]) for f in separate["findings"]), [2, 362])
+        for link in ("import(`./side`)", "import('./side', {with: {type: 'json'}})"):
+            self.write("node361.ts", f"import './node000'; export const load = () => {link};")
+            joined = self.report("coupling", "--path=side.ts")
+            group, = joined["findings"]
+            self.assertEqual(len(group["members"]), 364)
+            self.assertTrue(group["runtime_cycle"])
+            self.assertIn(pair, [set(p) for p in group["nested_cycles"]])
+            self.assertTrue(any(e["from"] == "node361.ts" and e["to"] == "side.ts"
+                                and e["dynamic"] for e in group["edges"]))
+            text = self.run_jeny("coupling")
+            self.assertLess(len(text.splitlines()), 20)
+            self.assertIn("peer.ts -> side.ts -> peer.ts", text)
+
     def test_shorter_path_at_a_later_branch(self):
         self.write("a.ts", "import './b'; import './c';")
         self.write("b.ts", "import './d';")

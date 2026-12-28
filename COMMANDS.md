@@ -317,8 +317,10 @@ includes up to five shortest representative cycles.
 One component can contain several loops. A one-way import between two
 components keeps them separate. Version 0.9 displayed a loop through the
 first vertex visited. Since 0.10, the representative is a shortest loop,
-which can involve different files on the same graph. Newly resolved literal
-imports can also connect groups. The `nested_cycles` field and `--explain`
+which can involve different files on the same graph. Version 0.10 also
+began resolving dynamic imports with a plain template literal or a
+second argument for import attributes. A newly resolved return path can
+join two groups. The `nested_cycles` field and `--explain`
 show additional self-imports, mutual pairs and examples of loops up to
 eight edges found during depth-first traversal. These examples do not
 increase the component count or the health penalty. The full edge list
