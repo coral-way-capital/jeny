@@ -51,6 +51,7 @@ priv struct Checks {
 priv enum Command { Scan, Check, Improve, Review, Prune, Coupling, Drift, Hotspots, Next, Verify, Fix }
 
 priv struct Options {
+    selector: str = "",
     metrics: bool = false,
     top: u64 = 5,
     filters: Filters = Filters {},

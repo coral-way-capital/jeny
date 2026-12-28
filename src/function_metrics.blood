@@ -1,0 +1,119 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct MeasuredFunction {
+    symbol: str,
+    location: Location,
+    complexity: u64,
+    cognitive: u64,
+    lines: u64,
+    depth: u64,
+    parameters: u64,
+    peak_live: u64,
+    effect_groups: u64,
+    over_limit: bool,
+    violations: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct FunctionChange {
+    selector: str,
+    before: MeasuredFunction,
+    after: Option<MeasuredFunction> = .None,
+    helpers: Vec<MeasuredFunction> = [],
+    helper_over_limit: bool = false,
+}
+
+priv fn function_option(mut opts: Options, value: str) -> bool {
+    if !(opts.command is .Review) || !opts.selector.is_empty() { return false }
+    let name = value.strip_prefix("./") ?? value.clone()
+    let .Ok(p) = try name.find(":") else { return false }
+    if p == 0 || p + 1 == name.len() { return false }
+    opts.selector = move name
+    true
+}
+
+priv fn matches_selector(rev: Revision, selector: str) -> bool {
+    if rev.name == "<module>" { return false }
+    let .Ok(symbol) = try selector.strip_prefix("${rev.location.path}:") else { return false }
+    rev.name == symbol || rev.name.ends_with(".${symbol}")
+}
+
+priv fn selected_revision(index: ReviewIndex, selector: str) -> Option<str> {
+    let selected = ""
+    for id in index.revisions.keys_view() {
+        let .Some(group) = index.revisions.get_view(id) else { continue }
+        if !matches_selector(group[0], selector) { continue }
+        if !selected.is_empty() || group.len() > 1 { return .None }
+        selected = id.clone()
+    }
+    if selected.is_empty() { return .None }
+    .Some(move selected)
+}
+
+// Use the same limits as scan even when the review groups a moved violation
+// with an existing one and therefore has no new finding for that metric.
+priv fn measurement(r: Revision, f: Function, limits: Limits) -> MeasuredFunction {
+    let report = Report { limits: limits.clone(), duplicates_enabled: false }
+    check_function(mut report, r.location.path, f)
+    let violations: Vec<str> = []
+    for row in report.findings { violations.push(row.rule.clone()) }
+    MeasuredFunction {
+        symbol: r.name.clone(), location: r.location.clone(),
+        complexity: f.complexity, cognitive: f.cognitive, lines: f.lines, depth: f.depth,
+        parameters: f.parameters, peak_live: f.variables.peak_live, effect_groups: effect_groups(f.effects),
+        over_limit: !violations.is_empty(), violations: move violations,
+    }
+}
+
+priv fn measured(a: Analysis, id: str) -> Option<MeasuredFunction> {
+    let .Some(group) = a.facts.review.revisions.get_view(id) else { return .None }
+    let rev = group[0]
+    for file in a.report.files {
+        if file.path == rev.location.path && rev.ordinal < file.functions.len() {
+            return .Some(measurement(rev, file.functions[rev.ordinal], a.report.limits))
+        }
+    }
+    .None
+}
+
+priv fn function_change(before: Analysis, after: Analysis, matches: RevisionMatches, selector: str) -> Option<FunctionChange> {
+    let .Some(id) = selected_revision(before.facts.review, selector) else { return .None }
+    let .Some(old) = measured(before, id) else { return .None }
+    let change = FunctionChange { selector: selector.clone(), before: old.clone() }
+    if matches.forward.get_view(id) is .Some(new) { change.after = measured(after, new) }
+    let helpers = matches.helpers.get_str(id) ?? []
+    for key in helpers {
+        let .Some(helper) = measured(after, key) else { continue }
+        if helper.over_limit { change.helper_over_limit = true }
+        change.helpers.push(helper.clone())
+    }
+    .Some(move change)
+}
+
+priv fn measure_selection(mut out: Outcome, a: Analysis, b: Analysis, matches: RevisionMatches, selector: str) {
+    if selector.is_empty() { return }
+    out.function_metrics = function_change(a, b, matches, selector)
+    if out.function_metrics.is_none() {
+        out.warnings.push(Notice {
+            path: selector.clone(),
+            message: "Expected one function in the baseline. Use a relative file path and qualify ambiguous names, e.g. src/cart.ts:Cart.total.",
+        })
+    }
+}
+
+priv fn show_measure(mut out: str, label: str, row: MeasuredFunction) {
+    out.push("  ${label}   ${show_location(row.location)}   ${printable(row.symbol)}\n")
+    out.push("    CC ${row.complexity}   Cog ${row.cognitive}   lines ${row.lines}   depth ${row.depth}   parameters ${row.parameters}\n")
+    if row.over_limit { out.push("    Over limit   ${std.text.join(row.violations, ", ")}\n") }
+}
+
+priv fn show_selection(mut out: str, selection: Option<FunctionChange>) {
+    let .Some(row) = selection else { return }
+    out.push("\nFunction metrics   ${printable(row.selector)}\n")
+    show_measure(mut out, "Before", row.before)
+    if row.after is .Some(next) { show_measure(mut out, "After", next) }
+    else { out.push("  After   No unambiguous match.\n") }
+    for helper in row.helpers { show_measure(mut out, "New helper", helper) }
+    if row.helper_over_limit { out.push("  Helper over limit. The split leaves work above the configured limits.\n") }
+}

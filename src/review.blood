@@ -75,11 +75,13 @@ priv fn review(before: Analysis, after: Analysis, opts: Options) -> Outcome {
         return result
     }
     let matches = revision_matches(before, after)
+    measure_selection(mut result, before, after, matches, opts.selector)
+    if !result.warnings.is_empty() { return result }
     let scope = review_scope(before, after)
     compare_revisions(mut result, left, right, matches)
     compare_tests(mut result, left, right)
     compare_findings(mut result, before, after, matches, scope)
-    compare_work(mut result, before, after)
+    compare_work(mut result, before, after, matches.paths)
     if opts.command is .Review {
         mark_scope(mut result.findings, scope, opts.all_files)
         mark_scope(mut result.unmatched, scope, opts.all_files)

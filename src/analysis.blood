@@ -87,6 +87,8 @@ priv struct Totals {
 @derive(std.Json)
 priv struct Outcome {
     @std.Json(omit_empty: true)
+    function_metrics: Option<FunctionChange> = .None,
+    @std.Json(omit_empty: true)
     score: Option<f64> = .None,
     @std.Json(omit_empty: true)
     health: Option<Health> = .None,
@@ -255,6 +257,7 @@ priv fn show_outcome(result: Outcome, opts: Options) -> str {
     }
     show_tasks(mut out, result)
     show_work(mut out, result)
+    show_selection(mut out, result.function_metrics)
     show_hotspots(mut out, result)
     show_modules(mut out, result, explain)
     if brief { brief_advice(mut out, result.findings, opts.top) }

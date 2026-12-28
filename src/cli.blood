@@ -25,6 +25,7 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
     text.push(workflow_help())
     text.push(r#"Reports
   --all-files                     Include indirect review findings outside changed hunks
+  --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
   --top N                         Show up to N text results in scan, check, metrics or improve (default 5)
   --explain                       Explain the evidence behind each result
@@ -161,6 +162,7 @@ priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
 }
 
 priv fn set_display(mut opts: Options, name: str, value: str) -> bool {
+    if name == "--function" { return function_option(mut opts, value) }
     if name == "--format" {
         if value != "text" && value != "json" { return false }
         opts.json = value == "json"

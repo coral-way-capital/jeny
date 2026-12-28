@@ -10,6 +10,7 @@ priv struct ReviewIndex {
 }
 
 priv struct Revision {
+    ordinal: u64 = 0,
     name: str,
     location: Location,
     signature: str = "",
@@ -152,6 +153,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
     for k in 0..scopes.len() {
         let name = enclosing_name(mut frames, t, mut cursor, scopes[k])
         let rev = function_revision(path, name, t, scopes[k])
+        rev.ordinal = k
         let id = metric_name_id(path, rev.location.line, scopes[k].name)
         let key = "${file}\u{0}${name}"
         index.identities.insert(move id, key.clone())
