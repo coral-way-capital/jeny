@@ -37,9 +37,10 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
     for id in helpers {
         let .Some(group) = right.revisions.get_view(id) else { continue }
         let helper = group[0]
+        let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
         for c in helper.conditions {
             let name = c.operand.clone()
-            if new.arguments.get_view(helper.name) is .Some(args) {
+            if new.arguments.get_view(callee) is .Some(args) {
                 name = forwarded_operand(c.operand, helper.inputs, args)
             }
             let target = c.clone()

@@ -55,6 +55,36 @@ class FunctionMetrics(unittest.TestCase):
         self.assertIn("Helper over limit", self.cli("review", "before", "after", *flags))
         self.assertFalse(self.review(*flags[:2])["function_metrics"]["helper_over_limit"])
 
+    def test_nested_helper_takes_precedence_over_same_name_elsewhere(self):
+        (self.root / "after/a.ts").write_text(
+            "export function calculate(x) {\n" +
+            BODY.replace("export function calculate", "function price") +
+            "return price(x);\n}\n")
+        (self.root / "after/b.ts").write_text("export function price(y){return y;}\n")
+        row = self.review("--function=a.ts:calculate", "--max-cognitive=1")["function_metrics"]
+        self.assertEqual([h["symbol"] for h in row["helpers"]], ["calculate.price"])
+        self.assertTrue(row["helper_over_limit"])
+
+    def test_git_selection_and_multiple_helpers(self):
+        tree = self.root / "before"
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1")
+        for args in (["init", "-qb", "main"], ["add", "a.ts"],
+                     ["-c", "user.name=Tests", "-c", "user.email=test@example.org",
+                      "commit", "-qm", "baseline"]):
+            subprocess.run(["git", *args], cwd=tree, env=env, check=True, timeout=10)
+        (tree / "a.ts").write_text(
+            "export function calculate(x) { return price(x) + fee(x); }\n" +
+            BODY.replace("calculate", "price") +
+            "function fee(x){return x/10;}\n")
+        p = subprocess.run([APP, "review", "--since", "main", "--function", "a.ts:calculate",
+                            "--max-cognitive", "1", "--json"], env=env,
+                           cwd=tree, capture_output=True, check=True, timeout=15)
+        report = json.loads(p.stdout)
+        row = report["function_metrics"]
+        self.assertEqual([h["symbol"] for h in row["helpers"]], ["price", "fee"])
+        self.assertEqual([h["over_limit"] for h in row["helpers"]], [True, False])
+        self.assertEqual(report["git"]["comparison"], "merge base")
+
     def test_no_selector_or_no_change(self):
         self.assertNotIn("function_metrics", self.review())
         row = self.review("--function=./a.ts:calculate")["function_metrics"]

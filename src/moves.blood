@@ -115,8 +115,10 @@ priv fn helper_calls(m: Map<str, str>, old: Revision, caller: Revision) -> Vec<s
     for name in old.calls { let _ = seen.insert_str_view(name) }
     for name in caller.calls {
         if !seen.insert_str_view(name) { continue }
-        let label = "${language_name(caller.family)}\u{0}${name}"
-        let id = m.get_str("${caller.location.path}\u{0}${label}") ?? m.get_str(label) ?? ""
+        let local = "${caller.location.path}\u{0}${language_name(caller.family)}\u{0}"
+        let nested = "${local}${caller.name}.${name}"
+        let global = "${language_name(caller.family)}\u{0}${name}"
+        let id = m.get_str(nested) ?? m.get_str("${local}${name}") ?? m.get_str(global) ?? ""
         if !id.is_empty() { helpers.push(move id) }
     }
     helpers

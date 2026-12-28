@@ -43,3 +43,24 @@ priv fn select_base(mut info: GitInfo, repo: GitRepo, selection: GitOptions) nee
     info.base_commit = common.text.trim()
     info.comparison = "merge base"
 }
+
+priv fn git_info(repo: GitRepo, selection: GitOptions) -> GitInfo needs { std.sys.Process } fails { GitIssue } {
+    let info = GitInfo { mode: "worktree", repository: repo.root.clone(), base: "HEAD", target: "working tree" }
+    if selection.mode is .Since {
+        info.mode = "since"
+        select_base(mut info, repo, selection)?
+        return info
+    }
+    if selection.mode is .Last {
+        info.mode = "last"
+        info.target = "HEAD"
+        info.target_commit = resolve_revision(repo, "HEAD", false)?
+        info.base = "HEAD^1"
+        info.base_commit = first_parent(repo, info.target_commit)?
+    } else {
+        if selection.mode is .Staged { info.mode = "staged"; info.target = "index" }
+        info.base_commit = resolve_revision(repo, "HEAD", true)?
+    }
+    if info.base_commit.is_empty() { info.base = "empty tree" }
+    info
+}
