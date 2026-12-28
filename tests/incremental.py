@@ -65,16 +65,51 @@ class Incremental(unittest.TestCase):
         self.assertEqual(exact["base_commit"], target)
         self.assertEqual({c["path"] for c in exact["changes"]}, {"src/feature.js", "upstream.ts"})
 
-    def test_stale_branch_notice_is_not_a_scan_failure(self):
+    def test_stale_branch_uses_the_upstream_merge_base_unless_exact(self):
         self.git("switch", "-qc", "feature")
         self.write("upstream.ts", "export const x = 'upstream';\n")
+        shared = self.commit()
+        self.git("switch", "-qc", "later")
+        self.write("later.ts", "export const later = true;\n")
         upstream = self.commit()
         self.git("update-ref", "refs/remotes/origin/main", upstream)
+        self.git("switch", "-q", "feature")
         self.write("src/feature.js", "export function version() { return 2; }")
-        self.assertIn("origin/main", self.data("review", "--since", "main")["git"]["base_warning"])
+        self.commit()
+        for args in (("review", "--since"), ("scan", "--changed-since")):
+            info = self.data(*args, "main")["git"]
+            self.assertIn("origin/main", info["base_warning"])
+            self.assertEqual(info["reference_commit"], self.base)
+            self.assertEqual(info["base_commit"], shared)
+            self.assertEqual(info["changes"], [{"path": "src/feature.js", "status": "added"}])
+            exact = self.data(*args, "main", "--exact-ref")["git"]
+            self.assertEqual(exact["base_commit"], self.base)
+            self.assertEqual(len(exact["changes"]), 2)
         self.assertIn("behind", self.call("review", "--since", "main"))
         self.assertNotIn("base_warning", self.data("review", "--since", "origin/main")["git"])
-        self.assertEqual(self.data("review", "--since", "origin/main")["git"]["base_commit"], upstream)
+        self.assertEqual(self.data("review", "--since", "origin/main")["git"]["base_commit"], shared)
+        self.assertEqual(self.data("review", "--since", self.base)["git"]["base_commit"], self.base)
+
+    def test_configured_tracking_branch_takes_precedence_and_divergence_is_preserved(self):
+        self.git("remote", "add", "mirror", ".")
+        self.git("switch", "-qc", "feature")
+        self.write("shared.ts", "export const x = 1;\n")
+        shared = self.commit()
+        self.git("update-ref", "refs/remotes/mirror/trunk", shared)
+        self.git("branch", "--set-upstream-to=mirror/trunk", "main")
+        self.write("local.ts", "export const y = 2;\n")
+        tip = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", tip)
+        info = self.data("review", "--since", "refs/heads/main")["git"]
+        self.assertEqual(info["base_commit"], shared)
+        self.assertIn("mirror/trunk", info["base_warning"])
+        self.git("switch", "-q", "main")
+        self.write("other.ts", "export const z = 3;\n")
+        self.commit()
+        self.git("switch", "-q", "feature")
+        diverged = self.data("review", "--since", "main")["git"]
+        self.assertEqual(diverged["base_commit"], self.base)
+        self.assertIn("diverged", diverged["base_warning"])
 
     def test_changed_scope_and_empty_result(self):
         for command in ("scan", "metrics", "improve"):

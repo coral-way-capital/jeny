@@ -392,9 +392,11 @@ Jeny never stages the fix, updates a ref, changes branches or makes a commit.
   `HEAD~3`. Jeny resolves the merge base with `HEAD` before comparing local
   edits. `git.reference_commit` identifies the requested revision and
   `git.base_commit` the comparison base. `git.comparison` reports the mode.
-  A stale or diverged local branch can produce `git.base_warning` using
-  locally available tracking refs. Jeny never fetches. Use `--exact-ref`
-  for a direct comparison or if the histories have no local common base.
+  If a named local branch is strictly behind its remote-tracking upstream,
+  Jeny uses the merge base with that upstream. Without a configured upstream,
+  Jeny checks `origin/<branch>`. Diverged branches keep the named revision.
+  `git.base_warning` explains the choice. Jeny never fetches. Use `--exact-ref`
+  for a direct comparison with the named revision, even when it is behind.
 - `--last` compares a merge commit with its first parent. Before the first
   commit, ordinary and staged review use an empty starting tree. Reviewing
   the first commit with `--last` also starts empty. A missing commit, shallow

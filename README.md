@@ -70,7 +70,7 @@ Run `jeny review` anywhere inside a Git working tree. These examples assume
 | --- | --- |
 | `jeny review` | HEAD with local files, including staged and unstaged edits and non-ignored untracked files |
 | `jeny review --staged` | HEAD with the index, ignoring later edits on disk |
-| `jeny review --since main` | The merge base of `HEAD` and `main` with local files |
+| `jeny review --since main` | Local files against the merge base of `HEAD` and `main`, using its upstream when `main` is behind |
 | `jeny review --last` | The first parent of HEAD with HEAD, ignoring local edits |
 
 ```sh
