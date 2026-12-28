@@ -1,6 +1,6 @@
 namespace jeny
 
-priv fn release_version() -> str { "0.11.0-rc.1" }
+priv fn release_version() -> str { "0.11.0" }
 
 priv fn banner() -> str { "Jeny ${release_version()}  |  Your favorite code janitor\n" }
 
