@@ -54,6 +54,7 @@ priv struct Options {
     selector: str = "",
     metrics: bool = false,
     top: u64 = 5,
+    top_set: bool = false,
     filters: Filters = Filters {},
     work: TaskOptions = TaskOptions {},
     days: u64 = 0,

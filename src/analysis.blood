@@ -65,6 +65,8 @@ priv struct Insight {
     @std.Json(omit_empty: true)
     cycle: Vec<str> = [],
     @std.Json(omit_empty: true)
+    nested_cycles: Vec<Vec<str>> = [],
+    @std.Json(omit_empty: true)
     type_only: Option<bool> = .None,
     @std.Json(omit_empty: true)
     runtime_cycle: Option<bool> = .None,
@@ -242,6 +244,17 @@ priv fn brief_report(result: Outcome, opts: Options) -> bool {
     result.command == "improve" && !opts.explain && !opts.functions
 }
 
+priv fn show_results(mut out: str, result: Outcome, opts: Options) {
+    show_tasks(mut out, result)
+    show_work(mut out, result)
+    show_selection(mut out, result.function_metrics)
+    show_hotspots(mut out, result)
+    if result.command == "coupling" { show_coupling(mut out, result, opts) }
+    else if brief_report(result, opts) { brief_advice(mut out, result.findings, opts.top) }
+    else if result.command != "next" { show_ranked(mut out, result, opts.explain) }
+    show_context(mut out, result, opts.explain)
+}
+
 priv fn show_outcome(result: Outcome, opts: Options) -> str {
     let explain = opts.explain
     let brief = brief_report(result, opts)
@@ -255,14 +268,7 @@ priv fn show_outcome(result: Outcome, opts: Options) -> str {
     if !result.warnings.is_empty() && result.command != "improve" {
         out.push("Incomplete input. Withholding ${result.command} results.\n")
     }
-    show_tasks(mut out, result)
-    show_work(mut out, result)
-    show_selection(mut out, result.function_metrics)
-    show_hotspots(mut out, result)
-    show_modules(mut out, result, explain)
-    if brief { brief_advice(mut out, result.findings, opts.top) }
-    else if result.command != "next" { show_ranked(mut out, result, explain) }
-    show_context(mut out, result, explain)
+    show_results(mut out, result, opts)
     if result.ai is .Some(ai) { out.push(show_ai(ai)) }
     let s = result.summary
     show_suppressed(mut out, s.suppressed)

@@ -126,7 +126,7 @@ needed to analyze your own project.
 | What contributes to complexity? | `explain [PATH]` | See which branches and nesting levels contributed to a function’s complexity. |
 | What issues are present? | `scan [PATH]` | The original four-file demo has five findings. |
 | What makes a function harder to follow? | `metrics [PATH]` | Counts decisions by kind, overlapping local variables and visible operations. |
-| Which files depend on each other? | `coupling [PATH]` | Lists internal edges, depth, cycles and configured boundary violations. |
+| Which files depend on each other? | `coupling [PATH]` | Summarizes cycles and boundary violations. Use `--top N` for modules or `--explain` for all imports. |
 | Where have two copies diverged? | `drift [PATH]` | Finds similar calculations with one different operator, method or value. |
 | Which complex functions change often? | `hotspots [PATH]` | Ranks functions by first-parent Git history, defaulting to 90 days. |
 | Should CI pass? | `check [PATH]` | Returns 1 if a complete scan finds any issue. |

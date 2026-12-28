@@ -27,7 +27,7 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --all-files                     Include indirect review findings outside changed hunks
   --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
-  --top N                         Text limit for scan, check, metrics and improve (1–1000, default 5)
+  --top N                         Text limit for scan, check, metrics, improve and coupling (1–1000)
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for findings, useful in CI
   --json                          Emit a machine-readable report
@@ -169,8 +169,9 @@ priv fn set_display(mut opts: Options, name: str, value: str) -> bool {
         return true
     }
     if name == "--top" {
+        opts.top_set = true
         opts.top = std.num.parse_u64(value) ?? 0
-        return scored(opts.command) && opts.top > 0 && opts.top <= 1000
+        return (scored(opts.command) || opts.command is .Coupling) && opts.top > 0 && opts.top <= 1000
     }
     set_measurement(mut opts, name, value)
 }

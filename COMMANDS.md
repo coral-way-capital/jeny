@@ -274,7 +274,13 @@ the following measurements.
 jeny hotspots --days 90 --limit 5 --json
 ```
 
-`coupling` lists internal file dependencies. Fan-in counts importing files
+`coupling` summarizes cycles and shows up to five components or boundary
+violations. Use `--top N` to change the limit and add N rows of the module
+table in path order. `--explain` lists all members, edges and module imports.
+With `--explain --top N`, Jeny shows compact components and limits both
+module rows and imports per module to N. JSON retains the full selection.
+
+Fan-in counts importing files
 and fan-out counts imported files. Depth is the longest outgoing chain
 after collapsing cycles. Each `dependency-cycle` reports a strongly
 connected component, all its `members` and internal `edges`, and a shortest
@@ -285,6 +291,17 @@ kind (`type-only` or `value`) and whether the import is dynamic. A literal
 cycle survives if all type imports are removed. Both can be false in a
 mixed group. `cycle_summary` counts groups and type-only groups and
 includes up to five shortest representative cycles.
+
+One component can contain several loops. A one-way import between two
+components keeps them separate. Version 0.9 displayed a loop through the
+first vertex visited. Since 0.10, the representative is a shortest loop,
+which can involve different files on the same graph. Newly resolved literal
+imports can also connect groups. The `nested_cycles` field and `--explain`
+show additional self-imports, mutual pairs and examples of loops up to
+eight edges found during depth-first traversal. These examples do not
+increase the component count or the health penalty. The full edge list
+includes connections beyond the examples.
+
 The [showcase config](showcase/jeny.json) also forbids a domain-to-UI
 import. See [configuration](README.md#ignore-folders-and-set-boundaries)
 for matching rules. Resolution covers simple relative and unambiguous
