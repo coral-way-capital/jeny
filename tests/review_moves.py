@@ -281,6 +281,29 @@ export function finish(job) { return job.catch(() => false); }
             self.write("wrapper.ts", wrapper.replace("allowed(values.length, values)", replacement))
             self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
+    def test_guard_in_a_flat_destructured_parameter_keeps_its_input_path(self):
+        self.write("a.ts", """export function run(items) {
+  if (items.limit === 0) return false;
+  if (items.batch.length > 10) return false;
+  return go(items);
+}""")
+        self.commit()
+        self.write("a.ts", "export function run(items){return allowed(prepare(), items)}")
+        helper = """export function allowed(task, {limit, batch: rows}: Options) {
+  if (limit === 0) return false;
+  if (rows.length > 10) return false;
+  return task();
+}"""
+        self.write("b.ts", helper)
+        self.assertFalse(self.review()["findings"])
+        self.write("b.ts", helper.replace("> 10", ">= 10"))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 3))
+        self.write("b.ts", helper.replace("batch:", "other:"))
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "guard-removed")
+        self.assertEqual(row["before"], "items.batch.length > 10")
+
     def test_duplicates_with_moving_imports_and_different_origins(self):
         self.write("d.ts", clone())
         self.write("z.ts", clone())
@@ -442,9 +465,10 @@ export function finish(job) { return job.catch(() => false); }
     def test_identical_guard_on_a_different_argument_does_not_excuse_removal(self):
         self.write("old.js", "export function decode(x) { if (x === 0) return false; return parse(x); }")
         self.commit()
-        self.write("old.js", "export function decode(x) { validate(y); return parse(x); }\n"
-                   "function validate(x) { if (x === 0) return false; return true; }")
-        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+        for arg in ("y", "1", "getOther(x)"):
+            self.write("old.js", "export function decode(x) { validate(" + arg + "); return parse(x); }\n"
+                       "function validate(x) { if (x === 0) return false; return true; }")
+            self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
     def test_moved_dead_function_and_its_unreachable_statement(self):
         path = self.write("old.js", "function old(x){ return x; log(x); }")

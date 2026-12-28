@@ -550,8 +550,9 @@ helper alone need not fail CI.
   identity. Review also checks unique file contents, function bodies,
   structural matches, names and shared token sequences for moves and
   renames. It checks newly called helpers for forwarded arguments, including
-  simple property paths, and preserved guards. Review can follow a
-  guard through up to four more new wrappers that directly delegate and
+  simple property paths and flat destructured object parameters, and
+  preserved guards. Review can follow a guard through up to four more
+  new wrappers that directly delegate and
   forward the checked input. For silent web handlers,
   review matches the attempted operation and fallback across files and
   counts each occurrence. Ambiguous changes can remain unmatched.

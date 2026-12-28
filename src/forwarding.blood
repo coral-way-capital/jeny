@@ -6,6 +6,47 @@ priv struct ForwardedCall {
     tokens: u64 = 0,
 }
 
+// Flat object parameters have a known path even though they are not
+// simple bindings for lost-parameter or local lifetime analysis.
+priv struct ParameterPath {
+    slot: u64,
+    name: str,
+    suffix: str = "",
+}
+
+priv fn object_parameters(mut paths: Vec<ParameterPath>, t: Vec<Token>, open: u64, slot: u64) -> bool {
+    let i = open + 1
+    while i < t[open].mate {
+        if !identifier_at(t, i) { return false }
+        let field = t[i].text
+        if word(t, i + 1) == ":" { i += 2 }
+        if !identifier_at(t, i) || !binding_end(word(t, i + 1)) { return false }
+        paths.push(ParameterPath { slot: slot, name: t[i].text.clone(), suffix: ".${field}" })
+        i += 2
+    }
+    true
+}
+
+priv fn parameter_paths(t: Vec<Token>, s: Scope) -> Vec<ParameterPath> {
+    if s.parameters == 0 || !paired(t, s.params_at) { return [] }
+    let paths: Vec<ParameterPath> = []
+    let end = t[s.params_at].mate
+    let i = s.params_at + 1
+    let slot: u64 = 0
+    while i < end {
+        if t[i].text == "{" {
+            if !object_parameters(mut paths, t, i, slot) { return [] }
+        } else if identifier_at(t, i) {
+            paths.push(ParameterPath { slot: slot, name: t[i].text.clone() })
+        } else { return [] }
+        let next = typed_param_end(t, i, end)
+        if next > end { return [] }
+        i = next + 1
+        slot += 1
+    }
+    paths
+}
+
 // A caller can pass a property as an entire helper parameter. Preserve
 // argument positions even when another argument is a complex expression.
 priv fn argument_path(t: Vec<Token>, first: u64, end: u64) -> str {
@@ -62,22 +103,31 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     rev.arguments.insert(name.clone(), move call)
 }
 
+priv fn project_path(names: Vec<str>, slot: u64, suffix: str) -> Option<str> {
+    if slot >= names.len() || names[slot].is_empty() { return .None }
+    .Some("${names[slot]}${suffix}")
+}
+
 // Resolve a renamed parameter by position, without changing the operand
 // printed as evidence. Preserve the suffix of simple paths such as xs.len.
-priv fn forwarded_path(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> Option<str> {
-    for i in 0..std.num.min(inputs.len(), names.len()) {
-        let name = inputs[i].name
-        if names[i].is_empty() { continue }
+priv fn forwarded_path(operand: str, helper: Revision, names: Vec<str>, keep_local: bool = false) -> Option<str> {
+    for i in 0..helper.inputs.len() {
+        let name = helper.inputs[i].name
         if operand == name || operand.starts_with("${name}.") {
-            return .Some("${names[i]}${operand[name.len()..]}")
+            return project_path(names, i, operand[name.len()..])
         }
     }
+    for path in helper.projections {
+        if operand != path.name && !operand.starts_with("${path.name}.") { continue }
+        return project_path(names, path.slot, "${path.suffix}${operand[path.name.len()..]}")
+    }
+    if keep_local { return .Some(operand.clone()) }
     .None
 }
 
-priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> str {
-    if inputs.len() != names.len() { return operand.clone() }
-    forwarded_path(operand, inputs, names) ?? operand.clone()
+priv fn forwarded_operand(operand: str, rev: Revision, names: Vec<str>) -> str {
+    if rev.inputs.len() != names.len() { return operand.clone() }
+    forwarded_path(operand, rev, names) ?? operand.clone()
 }
 
 // Follow short chains of new, unambiguous wrappers only when each step
@@ -96,7 +146,7 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     let .Some(callee) = right.revisions.get_view(key) else { return rows }
     let inner = helper_guards(key, right, names, depth - 1)
     for row in move inner {
-        let .Some(path) = forwarded_path(row.alias, callee[0].inputs, call.names) else { continue }
+        let .Some(path) = forwarded_path(row.alias, callee[0], call.names) else { continue }
         row.alias = path.clone()
         rows.push(move row)
     }
@@ -108,7 +158,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
     for param in old.inputs { names.push(param.name.clone()) }
     let targets = new.conditions.clone()
     for i in 0..targets.len() {
-        let name = forwarded_operand(targets[i].operand, new.inputs, names)
+        let name = forwarded_operand(targets[i].operand, new, names)
         targets[i].alias = move name
     }
     for id in helpers {
@@ -119,9 +169,10 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
-                name = forwarded_path(target.alias, helper.inputs, call.names) ?? target.alias.clone()
+                let .Some(mapped) = forwarded_path(target.alias, helper, call.names, target.helper == id) else { continue }
+                name = mapped.clone()
             }
-            target.alias = forwarded_operand(name, new.inputs, names)
+            target.alias = forwarded_operand(name, new, names)
             targets.push(move target)
         }
     }

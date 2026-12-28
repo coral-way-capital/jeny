@@ -25,6 +25,7 @@ priv struct Revision {
     fragments: Vec<u64> = [],
     conditions: Vec<Condition> = [],
     inputs: Vec<InputUse> = [],
+    projections: Vec<ParameterPath> = [],
     input_count: u64 = 0,
     result_shape: ReturnShape = ReturnShape {},
 }
@@ -160,6 +161,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         index.identities.insert(move id, key.clone())
         unique_key(mut index.identities, metric_name_id(path, 0, scopes[k].name), key)
         collect_inputs(mut rev, t, scopes[k], spans)
+        if is_web(lang) && rev.inputs.is_empty() { rev.projections = parameter_paths(t, scopes[k]) }
         inspect_range(mut rev, t, scopes, k, lang)
         index.revisions.push_entry(move key, move rev)
     }
