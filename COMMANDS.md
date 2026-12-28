@@ -271,7 +271,9 @@ the following measurements.
   separately. A setter such as `setTotal` can do something else at runtime.
   In the example, `saveOrder` crosses four effect categories.
 - `silent-failure` marks empty handlers and direct fallback values, including
-  simple `.catch` callbacks and ignored native `Err(_)` arms. The sample
+  simple `.catch` callbacks and ignored native `Err(_)` arms. Parentheses
+  around a fallback and a local assigned the fallback in a catch and then
+  immediately returned count the same as a direct return. The sample
   returns `null` on both bad input and an exception. Decide whether the
   caller needs a different recovery path.
 
@@ -534,8 +536,10 @@ a helper. An existing violation moving to a helper alone need not fail CI.
   have different filenames. Line movement and comments do not determine
   identity. Review also checks unique file contents, function bodies,
   structural matches, names and shared token sequences for moves and
-  renames. It checks newly called helpers for forwarded arguments and
-  preserved guards. Ambiguous changes can remain unmatched.
+  renames. It checks newly called helpers for forwarded arguments, including
+  simple property paths, and preserved guards. For silent web handlers,
+  review matches the attempted operation and fallback across files and
+  counts each occurrence. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust
   and Blood integer suffixes are supported. It checks the boundary

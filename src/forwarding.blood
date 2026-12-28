@@ -1,15 +1,37 @@
 namespace jeny
 
-// Keep the actual arguments for a simple call, including calls inside a
-// statement. Repeated calls need an unambiguous argument mapping.
+// A caller can pass a property as an entire helper parameter. Preserve
+// argument positions even when another argument is a complex expression.
+priv fn argument_path(t: Vec<Token>, first: u64, end: u64) -> str {
+    if first >= end || !identifier_at(t, first) { return "" }
+    let i = first + 1
+    while i < end {
+        if t[i].text != "." || !identifier_at(t, i + 1) { return "" }
+        i += 2
+    }
+    tokens_text(t, first, end)
+}
+
+priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let i = open + 1
+    while i < t[open].mate {
+        if t[i].text == "..." { return [] }
+        let start = i
+        while i < t[open].mate && t[i].text != "," { i = after_group(t, i) }
+        names.push(argument_path(t, start, i))
+        i += 1
+    }
+    names
+}
+
+// Repeated calls need an unambiguous argument mapping.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     let name = t[i].text
     rev.calls.push(name.clone())
     if !paired(t, i + 1) { return }
-    let shape = ReturnShape {}
-    call_arguments(mut shape, t, i, t[i + 1].mate + 1)
-    if rev.arguments.contains_str(name) || shape.args.is_empty() { shape.names.clear() }
-    rev.arguments.insert(name.clone(), move shape.names)
+    let args = if rev.arguments.contains_str(name) { [] } else { forwarded_arguments(t, i + 1) }
+    rev.arguments.insert(name.clone(), move args)
 }
 
 // Resolve a renamed parameter by position, without changing the operand

@@ -166,6 +166,71 @@ class ReviewMoves(unittest.TestCase):
         rows = [r for r in self.review()["findings"] if r["rule"] == "new-silent-failure"]
         self.assertEqual([r["location"]["line"] for r in rows], [2])
 
+    def test_moved_try_and_promise_catches_keep_their_fallback_and_operation(self):
+        self.write("route.ts", """export async function run(input) {
+  await fetch(input.url).catch(() => {});
+  await input.job.catch(() => false);
+  try { const data = JSON.parse(input.text); return data; } catch (err) { return null; }
+}""")
+        self.commit()
+        self.write("route.ts", """import { load, expire, finish } from './worker';
+export async function run(input) {
+  await expire(input.url);
+  await finish(input.job);
+  return load(input.text);
+}""")
+        worker = """export function load(text) {
+  try { return JSON.parse(text); } catch { return null }
+}
+export function expire(url) { return fetch(url).catch(() => { /* already gone */ }); }
+export function finish(job) { return job.catch(() => false); }
+"""
+        for extra in ([], ["--all-files"]):
+            self.write("worker.ts", worker)
+            self.assertFalse(self.review(*extra, "--rule", "new-silent-failure")["findings"])
+            self.write("worker.ts", worker.replace("return null", "return []") +
+                       "export function send(url){ return post(url).catch(() => {}); }\n"
+                       "export function again(url){ return fetch(url).catch(() => {}); }\n")
+            rows = self.review(*extra, "--rule", "new-silent-failure")["findings"]
+            self.assertEqual([r["location"]["line"] for r in rows], [2, 6, 7])
+
+    def test_extracted_catch_with_a_formerly_destructured_input(self):
+        self.write("a.ts", "export function f({raw}){try{return parse(raw)}catch{return []}}")
+        self.commit()
+        self.write("a.ts", "export function f({raw}){return read(raw)}\n"
+                   "function read(raw){try{return parse(raw)}catch{return []}}")
+        self.assertFalse(self.review("--rule", "new-silent-failure")["findings"])
+        self.write("a.ts", "export function f({raw}){return read(raw)}\n"
+                   "function read(raw){try{return parse('constant')}catch{return []}}")
+        self.assertEqual(len(self.review("--rule", "new-silent-failure")["findings"]), 1)
+
+    def test_two_same_line_catches_are_consumed_individually_after_extraction(self):
+        self.write("a.ts", "export function f(v){try{const x=parse(v)}catch{return null} "
+                   "try{const y=send(v)}catch{return null}}")
+        self.commit()
+        self.write("a.ts", "export function f(v){return g(v)}")
+        self.write("b.ts", "export function g(z){try{send(z)}catch{return null} "
+                   "try{parse(z)}catch{return null} try{post(z)}catch{return null}}")
+        row, = self.review("--rule", "new-silent-failure")["findings"]
+        self.assertEqual(row["location"]["path"], "b.ts")
+
+    def test_extracted_guard_on_a_forwarded_property(self):
+        self.write("a.ts", "export function run(items){if(items.length === 0) return false; return go(items)}")
+        self.commit()
+        self.write("a.ts", "export function run(items){return validate(items.length, prepare(items))}")
+        body = "export function validate(n, task){if(n === 0)return false;return task()}"
+        self.write("b.ts", body)
+        self.assertFalse(self.review()["findings"])
+        self.write("a.ts", "export function run(items){if(items.length !== 0) log(items); "
+                   "return validate(items.length, prepare(items))}")
+        self.assertFalse(self.review()["findings"])
+        self.write("a.ts", "export function run(items){return validate(items.length, prepare(items))}")
+        self.write("b.ts", body.replace("===", "<="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
+        self.write("a.ts", "export function run(items){return validate(other.length, prepare(items))}")
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
     def test_duplicates_with_moving_imports_and_different_origins(self):
         self.write("d.ts", clone())
         self.write("z.ts", clone())

@@ -35,6 +35,25 @@ class QualityTests(unittest.TestCase):
         self.run_cmd("git", "add", "-A")
         self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
 
+    def test_fallback_count_is_stable_when_extracted_in_the_same_file(self):
+        def failures(text):
+            self.write("parse.ts", text)
+            return self.report("scan", "--rule", "silent-failure")["findings"]
+
+        moved = "try { return JSON.parse(raw); } catch { return []; }"
+        for old in (moved, moved.replace("[]", "([])"),
+                    "let items; try {items = JSON.parse(raw)} catch {items = [];} return items;"):
+            before = failures("export function list(raw) { if (!raw) return []; " + old + " }")
+            after = failures("export function list(raw) { if (!raw) return []; return parse(raw); }\n"
+                             "function parse(raw) { " + moved + " }")
+            self.assertEqual([f["function"] for f in before], ["list"])
+            self.assertEqual([f["function"] for f in after], ["parse"])
+            self.assertEqual(before[0]["reason"], after[0]["reason"])
+        self.assertEqual(len(failures("function parse(raw){" + moved + "}\n"
+                                      "function other(raw){" + moved + "}")), 2)
+        self.assertFalse(failures("function f(){let a; try{work()}catch{a=[]} return recover(a)}"))
+        self.assertFalse(failures("function f(){try{work()}catch{log(); return []}}"))
+
     def test_ignore_configuration_stacks_and_prunes_subtrees(self):
         self.write("jeny.json", json.dumps({"ignore":["cache/","./packages/*/generated/**","**/*.spec.ts"]}))
         self.write(".jeny.json", '{"ignore":["lib/**/mocks","legacy/**/*.js"]}')
