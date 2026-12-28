@@ -64,19 +64,46 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
 
 // Resolve a renamed parameter by position, without changing the operand
 // printed as evidence. Preserve the suffix of simple paths such as xs.len.
-priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>, call: bool = false) -> str {
-    if !call && inputs.len() != names.len() { return operand.clone() }
+priv fn forwarded_path(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> Option<str> {
     for i in 0..std.num.min(inputs.len(), names.len()) {
         let name = inputs[i].name
         if names[i].is_empty() { continue }
         if operand == name || operand.starts_with("${name}.") {
-            return "${names[i]}${operand[name.len()..]}"
+            return .Some("${names[i]}${operand[name.len()..]}")
         }
     }
-    operand.clone()
+    .None
 }
 
-priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>) -> Vec<Condition> {
+priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> str {
+    if inputs.len() != names.len() { return operand.clone() }
+    forwarded_path(operand, inputs, names) ?? operand.clone()
+}
+
+// Follow short chains of new, unambiguous wrappers only when each step
+// forwards the operand. The depth bound also stops recursive wrappers.
+priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: u64 = 4) -> Vec<Condition> {
+    let .Some(group) = right.revisions.get_view(id) else { return [] }
+    let r = group[0]
+    let rows = r.conditions.clone()
+    for row in mut rows {
+        row.helper = id.clone()
+        row.alias = row.operand.clone()
+    }
+    if !rows.is_empty() || !r.result_shape.direct || depth == 0 { return rows }
+    let .Some(call) = r.arguments.get_view(r.result_shape.call) else { return rows }
+    let key = helper_id(names, r, r.result_shape.call)
+    let .Some(callee) = right.revisions.get_view(key) else { return rows }
+    let inner = helper_guards(key, right, names, depth - 1)
+    for row in move inner {
+        let .Some(path) = forwarded_path(row.alias, callee[0].inputs, call.names) else { continue }
+        row.alias = path.clone()
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
     let names: Vec<str> = []
     for param in old.inputs { names.push(param.name.clone()) }
     let targets = new.conditions.clone()
@@ -88,14 +115,13 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
         let .Some(group) = right.revisions.get_view(id) else { continue }
         let helper = group[0]
         let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
-        for c in helper.conditions {
-            let name = c.operand.clone()
+        let guards = helper_guards(id, right, by_name)
+        for target in move guards {
+            let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
-                name = forwarded_operand(c.operand, helper.inputs, call.names, true)
+                name = forwarded_path(target.alias, helper.inputs, call.names) ?? target.alias.clone()
             }
-            let target = c.clone()
             target.alias = forwarded_operand(name, new.inputs, names)
-            target.helper = id.clone()
             targets.push(move target)
         }
     }

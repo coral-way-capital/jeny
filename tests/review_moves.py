@@ -264,6 +264,23 @@ export function finish(job) { return job.catch(() => false); }
         self.write("a.ts", wrapper.replace(": allowed(items.length)", ": allowed(other.length)"))
         self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
+    def test_guard_follows_a_new_wrapper_to_the_defining_helper(self):
+        self.write("route.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")
+        self.commit()
+        self.write("route.ts", "export function run(items){return handle(items)}")
+        wrapper = "export function handle(values){return allowed(values.length, values)}"
+        guard = "export function allowed(n, rows){if (n === 0) return false; return go(rows)}"
+        self.write("wrapper.ts", wrapper)
+        self.write("guard.ts", guard)
+        self.assertFalse(self.review("--all-files")["findings"])
+        self.write("guard.ts", guard.replace("===", "!=="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "guard.ts"))
+        self.write("guard.ts", guard)
+        for replacement in ("allowed(other.length, values)", "allowed(1, values)", "handle(values)"):
+            self.write("wrapper.ts", wrapper.replace("allowed(values.length, values)", replacement))
+            self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
     def test_duplicates_with_moving_imports_and_different_origins(self):
         self.write("d.ts", clone())
         self.write("z.ts", clone())

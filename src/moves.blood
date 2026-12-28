@@ -6,6 +6,7 @@ priv struct RevisionMatches {
     forward: Map<str, str> = Map.new(),
     backward: Map<str, str> = Map.new(),
     helpers: Map<str, Vec<str>> = Map.new(),
+    helper_names: Map<str, str> = Map.new(),
     delegations: Map<str, Vec<DelegatedCopy>> = Map.new(),
     origins: Map<str, str> = Map.new(),
     paths: Map<str, str> = Map.new(),
@@ -110,16 +111,20 @@ priv fn helper_index(b: ReviewIndex, paired: Map<str, str>) -> Map<str, str> {
     by_name
 }
 
+priv fn helper_id(m: Map<str, str>, caller: Revision, name: str) -> str {
+    let local = "${caller.location.path}\u{0}${language_name(caller.family)}\u{0}"
+    let nested = "${local}${caller.name}.${name}"
+    let global = "${language_name(caller.family)}\u{0}${name}"
+    m.get_str(nested) ?? m.get_str("${local}${name}") ?? m.get_str(global) ?? ""
+}
+
 priv fn helper_calls(m: Map<str, str>, old: Revision, caller: Revision) -> Vec<str> {
     let helpers: Vec<str> = []
     let seen: Set<str> = Set.new()
     for name in old.calls { let _ = seen.insert_str_view(name) }
     for name in caller.calls {
         if !seen.insert_str_view(name) { continue }
-        let local = "${caller.location.path}\u{0}${language_name(caller.family)}\u{0}"
-        let nested = "${local}${caller.name}.${name}"
-        let global = "${language_name(caller.family)}\u{0}${name}"
-        let id = m.get_str(nested) ?? m.get_str("${local}${name}") ?? m.get_str(global) ?? ""
+        let id = helper_id(m, caller, name)
         if !id.is_empty() { helpers.push(move id) }
     }
     helpers
@@ -165,6 +170,7 @@ priv fn pair_helpers(mut m: RevisionMatches, a: Analysis, b: Analysis) {
         helper_origins(mut m, prev, old[0], new[0], b, found)
         m.helpers.insert(prev.clone(), move found)
     }
+    m.helper_names = move names
 }
 
 priv fn revision_matches(a: Analysis, b: Analysis) -> RevisionMatches {
