@@ -1,0 +1,95 @@
+namespace jeny
+
+@derive(Copy, std.Json)
+priv struct ScanScope {
+    scanned_files: u64,
+    in_scope: u64,
+}
+
+priv struct GitTarget {
+    repo: GitRepo,
+    prefix: str,
+    single: bool,
+}
+
+priv fn git_prefix(repo: GitRepo, dir: str) -> str needs { std.sys.Process } fails { GitIssue } {
+    let local = repo.clone()
+    local.root = dir.clone()
+    let folder = git_run(local, ["rev-parse", "--show-prefix"], 65536)?
+    if folder.code != 0 { fail git_issue("Cannot resolve the Git subdirectory.") }
+    folder.text.strip_suffix("\n") ?? folder.text.clone()
+}
+
+priv fn scan_target(path: str) -> GitTarget needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GitIssue } {
+    let .Some(kind) = local_kind(path)? else { fail git_issue("The requested scan path does not exist.") }
+    if !(kind is .File | .Dir) { fail git_issue("Expected a regular file or directory.") }
+    let single = kind is .File
+    let dir = if single { std.path.parent(path) ?? "." } else { path.clone() }
+    if dir.is_empty() { dir = "." }
+    let repo = git_at(dir)?
+    let prefix = git_prefix(repo, dir)?
+    if single { prefix.push(std.path.file_name(path) ?? path.clone()) }
+    GitTarget { repo: move repo, prefix: move prefix, single: single }
+}
+
+priv fn in_target(target: GitTarget, path: str) -> bool {
+    if target.single { return path == target.prefix }
+    path.starts_with(target.prefix)
+}
+
+// Compare normalized source bytes, avoiding clean filters, external diff drivers
+// and a second analysis of the baseline. The target retains cross-file context.
+priv fn changed_status(mut child: std.sys.IoChild, old: GitTree, current: Facts, path: str) -> str fails { GitIssue } {
+    let .Some(id) = old.files.get_view(path) else { return "added" }
+    let prior = git_source(batch_blob(mut child, id, 4194304)?)
+    if generated_header(prior) { return if current.snapshots.contains(path) { "added" } else { "" } }
+    let .Some(digest) = current.snapshots.get_view(path) else { return "deleted" }
+    if digest == std.hash.blake3(prior) { return "" }
+    "modified"
+}
+
+priv fn changed_paths(mut info: GitInfo, mut child: std.sys.IoChild, target: GitTarget, old: GitTree, current: Facts) fails { GitIssue } {
+    let paths = old.files.keys()
+    for path in current.snapshots.keys_view() {
+        if !old.files.contains(path) { paths.push(path.clone()) }
+    }
+    paths.sort()
+    for path in paths {
+        if !in_target(target, path) || git_excluded(path, current.config.ignore) { continue }
+        let status = changed_status(mut child, old, current, path)?
+        if !status.is_empty() {
+            info.changes.push(GitChange { path: path.clone(), status: move status })
+        }
+    }
+}
+
+priv fn incremental_scan(opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { GitIssue } {
+    let target = scan_target(opts.root)?
+    let pair = read_comparison(opts, target)?
+    pair.after.report.git = .Some(move pair.info)
+    move pair.after
+}
+
+priv fn incremental(opts: Options) -> Analysis needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match try incremental_scan(opts) {
+        .Ok(result) => move result,
+        .Err(issue) => {
+            let report = empty_report(opts)
+            warn(mut report, opts.root, issue.message)
+            report.summary.warnings = 1
+            Analysis { report: move report, facts: Facts { command: opts.command } }
+        },
+    }
+}
+
+priv fn show_scope(mut out: str, scope: Option<ScanScope>) {
+    if scope is .Some(s) { out.push("${s.in_scope} in scope   ${s.scanned_files} scanned\n") }
+}
+
+priv fn incremental_pair(mut child: std.sys.IoChild, target: GitTarget, old: GitTree, move snapshot: Analysis, move info: GitInfo) -> GitPair needs { std.sys.Process } fails { GitIssue } {
+    changed_paths(mut info, mut child, target, old, snapshot.facts)?
+    finish_batch(mut child)?
+    let report = Report { limits: snapshot.report.limits.clone(), duplicates_enabled: false }
+    let empty = Analysis { report: move report, facts: Facts {} }
+    GitPair { info: move info, before: move empty, after: move snapshot }
+}

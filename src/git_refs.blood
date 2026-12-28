@@ -12,6 +12,12 @@ priv struct GitInfo {
     base_commit: str = "",
     @std.Json(omit_empty: true)
     target_commit: str = "",
+    @std.Json(omit_empty: true)
+    comparison: str = "",
+    @std.Json(omit_empty: true)
+    reference_commit: str = "",
+    @std.Json(omit_empty: true)
+    base_warning: str = "",
     changes: Vec<GitChange> = [],
 }
 
@@ -67,8 +73,7 @@ priv fn git_info(repo: GitRepo, selection: GitOptions) -> GitInfo needs { std.sy
     let info = GitInfo { mode: "worktree", repository: repo.root.clone(), base: "HEAD", target: "working tree" }
     if selection.mode is .Since {
         info.mode = "since"
-        info.base = selection.revision.clone()
-        info.base_commit = resolve_revision(repo, selection.revision, false)?
+        select_base(mut info, repo, selection)?
         return info
     }
     if selection.mode is .Last {

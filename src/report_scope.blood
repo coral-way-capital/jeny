@@ -1,0 +1,96 @@
+namespace jeny
+
+priv struct ReportView {
+    incremental: bool = false,
+    changed: Set<str> = Set.new(),
+}
+
+priv fn report_view(report: Report) -> ReportView {
+    let view = ReportView {}
+    if report.git is .Some(info) {
+        view.incremental = true
+        for change in info.changes {
+            let _ = view.changed.insert_str_view(change.path)
+        }
+    }
+    view
+}
+
+priv fn in_view(view: ReportView, path: str) -> bool {
+    !view.incremental || view.changed.contains_str(path)
+}
+
+priv fn recount_file(mut summary: Summary, file: FileReport) {
+    summary.files += 1
+    summary.code_lines += file.code_lines
+    summary.functions += file.functions.len()
+    for f in file.functions {
+        summary.max_complexity = std.num.max(summary.max_complexity, f.complexity)
+        summary.max_cognitive = std.num.max(summary.max_cognitive, f.cognitive)
+    }
+}
+
+priv fn recount_finding(mut summary: Summary, f: Finding) {
+    summary.findings += 1
+    match f.rule {
+        "dead-code" => summary.dead_functions += 1,
+        "unreachable" => summary.unreachable_statements += 1,
+        "unused-import" => summary.unused_imports += 1,
+        "renamed-duplicate" => { summary.renamed_blocks += 1; summary.duplicated_blocks += 1 },
+        "duplicate" => summary.duplicated_blocks += 1,
+        _ => {},
+    }
+}
+
+// Keep the corresponding token spans in step with the finding. A clone can
+// start in a changed path and end in a lexicographically later context file.
+priv fn reverse_copy(mut row: Finding) {
+    let .Some(other) = row.original.clone() else { return }
+    row.original = .Some(row.location.clone())
+    row.location = other.clone()
+    for r in mut row.renames {
+        let name = r.original.clone()
+        r.original = r.replacement.clone()
+        r.replacement = move name
+    }
+}
+
+priv fn include_finding(view: ReportView, mut row: Finding, mut pairs: Vec<Region>, index: u64) -> bool {
+    if in_view(view, row.location.path) { return true }
+    let .Some(other) = row.original else { return false }
+    if !in_view(view, other.path) { return false }
+    reverse_copy(mut row)
+    if index < pairs.len() {
+        let prev = pairs[index].earlier
+        pairs[index].earlier = pairs[index].later
+        pairs[index].later = prev
+    }
+    true
+}
+
+priv fn narrow_findings(mut report: Report, mut pairs: Vec<Region>, view: ReportView) {
+    let rows = std.mem.take(mut report.findings)
+    let copies = std.mem.take(mut pairs)
+    let start = rows.len() - copies.len()
+    for i in 0..rows.len() {
+        let k = if i < start { copies.len() } else { i - start }
+        if !include_finding(view, mut rows[i], mut copies, k) { continue }
+        if k < copies.len() { pairs.push(copies[k]) }
+        recount_finding(mut report.summary, rows[i])
+        report.findings.push(rows[i].clone())
+    }
+}
+
+priv fn narrow_source(mut a: Analysis) {
+    let view = report_view(a.report)
+    if !view.incremental { return }
+    let files = std.mem.take(mut a.report.files)
+    a.report.summary = Summary { warnings: a.report.warnings.len() }
+    for file in files {
+        if !in_view(view, file.path) { continue }
+        recount_file(mut a.report.summary, file)
+        a.report.files.push(file.clone())
+    }
+    a.report.scope = .Some(ScanScope { scanned_files: files.len(), in_scope: a.report.files.len() })
+    narrow_findings(mut a.report, mut a.facts.reuse.pairs, view)
+}

@@ -73,7 +73,9 @@ Only static checks run by default. No patch is applied to the working tree.
 
 Git review or verify (choose one, omit both paths)
   --staged                        Compare HEAD with the staged index only
-  --since REV                     Compare REV with the working tree
+  --since REV                     Compare the merge base of HEAD and REV with local files
+  --exact-ref                     Use REV directly with --since or --changed-since
+  --changed-since REV             Limit scan, check, improve or metrics to changed paths
   --last                          Compare the first parent of HEAD with HEAD
 Working tree reviews include non-ignored untracked files.
 
@@ -161,7 +163,8 @@ priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
 priv fn set_measurement(mut opts: Options, name: str, value: str) -> bool {
     if name == "--days" || name == "--limit" { return set_count(mut opts, name, value) }
     if task_value(mut opts.work, name, value) { return true }
-    if name == "--since" { return since_revision(mut opts.git, value) }
+    if name == "--changed-since" { opts.git.incremental = true }
+    if name == "--since" || name == "--changed-since" { return since_revision(mut opts.git, value) }
     if ai_value_option(name) { return set_ai_option(mut opts.ai, name, value) }
     set_limit(mut opts.limits, name, value)
 }
@@ -187,6 +190,7 @@ priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) ->
     match arg {
         "--preview" => opts.work.preview = true,
         "--patch" => opts.work.patch = true,
+        "--exact-ref" => opts.git.exact = true,
         "--staged" => return git_choice(mut opts.git, .Staged),
         "--last" => return git_choice(mut opts.git, .Last),
         "--ai" | "--ai=local" => enable_ai(mut opts.ai, args, mut i, arg == "--ai"),

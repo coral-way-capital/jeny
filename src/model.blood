@@ -157,6 +157,10 @@ priv struct Summary {
 @derive(std.Json)
 priv struct Report {
     @std.Json(omit_empty: true)
+    scope: Option<ScanScope> = .None,
+    @std.Json(omit_empty: true)
+    git: Option<GitInfo> = .None,
+    @std.Json(omit_empty: true)
     ai: Option<AiReport> = .None,
     root: str = ".",
     version: str = "0.9.0",

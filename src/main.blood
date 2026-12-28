@@ -103,6 +103,8 @@ priv fn render(report: Report, show_all: bool, check: bool) -> str {
     let s = report.summary
     let out = "Jeny 0.9.0  |  Your favorite code janitor\n"
     out.push("${s.files} files   ${s.code_lines} code lines   ${s.functions} functions   max CC ${s.max_complexity}   max Cog ${s.max_cognitive}\n")
+    if report.git is .Some(info) { show_git(mut out, info, report.explain) }
+    show_scope(mut out, report.scope)
     if show_all {
         for file in report.files { show_functions(mut out, file) }
     }
@@ -211,6 +213,11 @@ priv fn advisory_command(cmd: Command) -> bool {
 
 priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.command is .Verify { return emit_batch(verify_task(opts), opts)? }
+    if opts.git.incremental {
+        let scan = incremental(opts)
+        narrow_source(mut scan)
+        return finish_command(mut scan, opts)?
+    }
     if !(opts.git.mode is .Off) { return emit_outcome(git_review(opts), opts)? }
     let analysis = analyze_project(opts)
     if opts.command is .Fix { return emit_batch(fix_tasks(analysis, opts), opts)? }

@@ -71,6 +71,8 @@ priv struct Totals {
 @derive(std.Json)
 priv struct Outcome {
     @std.Json(omit_empty: true)
+    scope: Option<ScanScope> = .None,
+    @std.Json(omit_empty: true)
     tasks: Option<Vec<Task>> = .None,
     @std.Json(omit_empty: true)
     available: Option<u64> = .None,
@@ -118,7 +120,7 @@ priv fn outcome(report: Report, name: str) -> Outcome {
         version: report.version.clone(), command: name.clone(), root: report.root.clone(),
         limits: report.limits.clone(), checks: report.checks, duplicates_enabled: report.duplicates_enabled,
         summary: Totals { files: report.summary.files, functions: report.summary.functions },
-        warnings: report.warnings.clone(),
+        warnings: report.warnings.clone(), scope: report.scope, git: report.git.clone(),
     }
 }
 
@@ -207,6 +209,7 @@ priv fn show_root(mut out: str, result: Outcome, explain: bool) {
 priv fn show_outcome(result: Outcome, explain: bool) -> str {
     let out = "Jeny ${result.version}  |  ${result.command}  |  Read-only\n"
     show_root(mut out, result, explain)
+    show_scope(mut out, result.scope)
     for file in result.files { show_functions(mut out, file) }
     for w in result.warnings {
         out.push("  warning   ${printable(w.path)}  ${printable(w.message)}\n")
