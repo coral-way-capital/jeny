@@ -244,8 +244,9 @@ priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys
         let before = analyze_project(original)
         return reviewed(before, analysis, opts)
     }
-    let result = if opts.command is .Prune { prune(mut analysis) } else { improve(analysis) }
+    let result = if opts.command is .Prune { prune(mut analysis, filtered(opts.filters)) } else { improve(analysis) }
     filter_advice(mut result, analysis, opts.filters)
+    if !opts.explain { result.kept.clear() }
     if wants_ai(opts.ai) {
         let notes = if result.warnings.is_empty() {
             local_notes(advice_packet(analysis, result, opts.ai), opts)

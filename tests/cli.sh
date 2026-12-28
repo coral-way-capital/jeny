@@ -259,8 +259,13 @@ contains 'test "historical fee" -> retired_rate'
 contains 'rates_test.blood:3'
 contains 'handling_fee -> current_rate'
 expect_status 1 prune demo-after --json --fail-on-findings
-contains '"kept":1'
+contains '"kept":2'
+contains '"rule":"unreachable"'
 excludes_text '"rule":"keep"'
+excludes_text '"rule":"test-only"'
+expect_status 0 prune demo-after --rule test-only --json --fail-on-findings
+contains '"kept":1'
+contains '"findings":[]'
 expect_status 0 prune demo --no-dead-code --no-unused-imports --json --fail-on-findings
 contains '"findings":[]'
 expect_status 0 prune demo --no-unused-imports --json
@@ -303,8 +308,8 @@ contains '"focus":"reuse-import'
 expect_status 1 check demo --ai-preview --json
 contains '"command":"check"'
 expect_status 0 prune demo-after --ai-preview --json
-contains 'Only reachable from'
-contains '"path":"rates_test.blood"'
+contains '"focus":"unreachable'
+excludes_text '"path":"rates_test.blood"'
 expect_status 0 explain demo --ai-preview --json
 contains '"command":"explain"'
 expect_status 0 scan examples --ai-preview --json

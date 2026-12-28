@@ -596,7 +596,7 @@ handling_fee          -> current_rate
 | Classification | What the evidence supports |
 | --- | --- |
 | `unreferenced` | No observed entry point reaches this private helper. A closed cycle alone does not make it reachable. Check callers outside the scan. |
-| `test-only` | Follow the test path and check whether the behavior is still required. |
+| `test-only` | Tests still need this helper. Jeny keeps it and shows the test path with `--explain`. |
 | `keep` | A production reference reaches the helper. Use `--explain` to see the path, including callbacks. |
 | `unknown` | A possible string lookup, dynamic access or ambiguous definition makes removal advice unreliable. |
 | `unused-import` | The binding appears unused. Verify module side effects before removing an import. |
@@ -606,7 +606,8 @@ Public functions and protected entry points are excluded from private
 removal candidates. The graph tracks production, test and uncertain
 references separately. It stores one shortest path per origin, showing at
 most the last 32 references in a long chain. Private definitions in recognized
-test files are excluded from the shortlist.
+test files are excluded from the shortlist. Both `keep` and `test-only`
+count toward `summary.kept`. Neither triggers `--fail-on-findings`.
 
 Jeny recognizes Blood test blocks, Rust test attributes and `cfg(test)`
 regions, common `test` and `it` calls and test filename conventions. Ordinary

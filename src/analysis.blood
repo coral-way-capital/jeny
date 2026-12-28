@@ -220,7 +220,7 @@ priv fn show_context(mut out: str, result: Outcome, explain: bool) {
         for row in result.uncertain { show_insight(mut out, row, explain) }
     }
     if !result.kept.is_empty() {
-        out.push("\nReachable from production\n")
+        out.push("\nKept helpers\n")
         for row in result.kept { show_insight(mut out, row, true) }
     }
 }
@@ -275,7 +275,7 @@ priv fn show_outcome(result: Outcome, opts: Options) -> str {
     let s = result.summary
     show_suppressed(mut out, s.suppressed)
     if result.command == "prune" && result.warnings.is_empty() && result.checks.dead_code {
-        out.push("\n${s.kept} reachable from production   ${s.uncertain} uncertain\n")
+        out.push("\n${s.kept} kept for production or tests   ${s.uncertain} uncertain\n")
     }
     out.push("\n${counted(s.files, "file")}   ${counted(s.functions, "function")}   ${counted(s.findings, "finding")}   ${counted(s.warnings, "warning")}\n")
     out
