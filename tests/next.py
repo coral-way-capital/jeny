@@ -107,6 +107,8 @@ class NextTests(unittest.TestCase):
         self.assertIn("--path", self.cli(*args))
         self.assertIn("--rule", self.cli(*args))
         full = self.data(*args, "--limit", "10")
+        self.assertIn("--path", full["scope_hint"])
+        self.assertIn("--rule", full["scope_hint"])
         self.assertEqual([t["rule"] for t in full["tasks"]], ["simplify-function", "unused-import"])
         for extra in ([], ["--agent", "inkling"]):
             for scope in (["--path", "src/b.ts"], ["--rule", "unused-import"],
@@ -115,6 +117,7 @@ class NextTests(unittest.TestCase):
                     result = self.data(*args, *scope, *extra)
                     self.assertEqual(result["available"], 1)
                     self.assertEqual(result["filtered_out"], 1)
+                    self.assertNotIn("scope_hint", result)
                     self.assertEqual(result["tasks"], full["tasks"][1:])
                     self.assert_selected(result)
         none = self.data(*args, "--rule", "unused-import", "--path", "src/a.ts", "--fail-on-findings")

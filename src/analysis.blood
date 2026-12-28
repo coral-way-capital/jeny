@@ -107,6 +107,8 @@ priv struct Outcome {
     @std.Json(omit_empty: true)
     filtered_out: Option<u64> = .None,
     @std.Json(omit_empty: true)
+    scope_hint: str = "",
+    @std.Json(omit_empty: true)
     skipped: Option<u64> = .None,
     @std.Json(omit_empty: true)
     agent: str = "",

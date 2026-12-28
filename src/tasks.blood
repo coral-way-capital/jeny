@@ -207,7 +207,10 @@ priv fn next_finding(mut item: Task, prefix: str) -> Insight {
 }
 
 priv fn scoped_queue(mut result: Outcome, move queue: Vec<Candidate>, filters: Filters) -> Vec<Candidate> {
-    if !filtered(filters) { return move queue }
+    if !filtered(filters) {
+        if !queue.is_empty() { result.scope_hint = "Narrow the queue with --path PREFIX or --rule NAME." }
+        return move queue
+    }
     let count = queue.len()
     let scoped: Vec<Candidate> = []
     for c in move queue {
@@ -252,7 +255,7 @@ priv fn show_tasks(mut text: str, result: Outcome) {
     let .Some(tasks) = result.tasks else { return }
     text.push("\n${n} ranked tasks   ${tasks.len()} selected\n")
     if result.filtered_out is .Some(excluded) { text.push("  ${excluded} outside scope\n") }
-    else if n > 0 { text.push("  Narrow the queue with --path PREFIX or --rule NAME.\n") }
+    else if !result.scope_hint.is_empty() { text.push("  ${result.scope_hint}\n") }
     if result.skipped is .Some(count) { text.push("  ${result.agent}   ${count} skipped for input limits\n") }
     for item in tasks {
         text.push("\n  ${item.id}   ${item.rule}   ${show_location(item.location)}   ${printable(item.symbol)}\n")

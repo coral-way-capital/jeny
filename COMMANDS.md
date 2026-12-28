@@ -31,13 +31,14 @@ Use `jeny next --path 'src/**' --rule simplify-function --limit 5` to skip
 hotspots outside the current cleanup. Filters apply to the task's primary
 path and rule before the limit and provider selection. `available` counts
 matching tasks and `filtered_out` counts tasks outside the requested scope.
-Task IDs and evidence stay the same as in the unfiltered queue.
+An unfiltered queue with tasks includes a `scope_hint` in JSON. Task IDs
+and evidence stay the same when you narrow the queue.
 
 For a provider-specific queue, run `jeny next --agent inkling --json`
 (or choose `codex`, `claude` or `antigravity`). This still works offline. It selects the
 same eligible tasks as `fix --agent inkling --preview` with the same
 options. It skips manual tasks and selects at most one per file. `available`
-counts all ranked tasks and `skipped` counts ranges passed over because of
+counts all ranked tasks in scope and `skipped` counts ranges passed over because of
 input limits. Requests are limited to 10,000 serialized bytes for Inkling
 and 32,768 for the CLI adapters. A pinned ID that exceeds the limit returns
 an incomplete result and never selects a substitute.
