@@ -173,7 +173,7 @@ priv struct Report {
     @std.Json(omit_empty: true)
     ai: Option<AiReport> = .None,
     root: str = ".",
-    version: str = "0.9.0",
+    version: str = "0.10.0",
     limits: Limits,
     duplicates_enabled: bool,
     checks: Checks = Checks {},

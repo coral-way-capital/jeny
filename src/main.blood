@@ -1,6 +1,6 @@
 namespace jeny
 
-priv fn release_version() -> str { "0.9.0" }
+priv fn release_version() -> str { "0.10.0" }
 
 // Preserve printable Unicode in the terminal without interpreting control bytes.
 priv fn printable(s: str) -> str {
@@ -101,7 +101,7 @@ priv fn scan_summary(report: Report, check: bool) -> str {
 
 priv fn render(report: Report, show_all: bool, check: bool, top: u64 = 5, profiles: bool = false) -> str {
     let s = report.summary
-    let out = "Jeny 0.9.0  |  Your favorite code janitor\n"
+    let out = "Jeny 0.10.0  |  Your favorite code janitor\n"
     out.push("${s.files} files   ${s.code_lines} code lines   ${s.functions} functions   max CC ${s.max_complexity}   max Cog ${s.max_cognitive}\n")
     if report.git is .Some(info) { show_git(mut out, info, report.explain) }
     show_scope(mut out, report.scope)
@@ -135,7 +135,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Un
         return 0
     }
     if args[0] == "--version" || args[0] == "-V" {
-        std.sys.Stdio.write_out("jeny 0.9.0\n")?
+        std.sys.Stdio.write_out("jeny 0.10.0\n")?
         return 0
     }
     let parsed = parse_options(args)

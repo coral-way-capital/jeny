@@ -1,7 +1,7 @@
 namespace jeny
 
 priv fn help_text() -> str {
-    let text = r#"Jeny 0.9.0  |  Your favorite code janitor
+    let text = r#"Jeny 0.10.0  |  Your favorite code janitor
 
   jeny scan  [PATH] [OPTIONS]      Inspect a directory or file without edits
   jeny check [PATH] [OPTIONS]      Exit 1 if the scan finds issues
@@ -27,12 +27,13 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --all-files                     Include indirect review findings outside changed hunks
   --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
-  --top N                         Show up to N text results in scan, check, metrics or improve (default 5)
+  --top N                         Text limit for scan, check, metrics and improve (1–1000, default 5)
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for findings, useful in CI
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --changed-since REV             Limit scan, check, improve or metrics to changed paths
   --rule NAME                     Show a rule (repeatable)
   --path PREFIX|GLOB              Limit displayed paths without hiding context (repeatable)
   --no-duplicates                 Skip clone detection (always skipped by prune)
@@ -80,7 +81,6 @@ Git review or verify (choose one, omit both paths)
   --staged                        Compare HEAD with the staged index only
   --since REV                     Compare the merge base of HEAD and REV with local files
   --exact-ref                     Use REV directly with --since or --changed-since
-  --changed-since REV             Limit scan, check, improve or metrics to changed paths
   --last                          Compare the first parent of HEAD with HEAD
 Working tree reviews include non-ignored untracked files.
 
