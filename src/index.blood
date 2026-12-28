@@ -65,6 +65,10 @@ priv fn find_duplicates(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>) -
     collect_copies(pool, cfg, mut findings, mut pairs)
 }
 
+priv fn remember_copy(mut pairs: Vec<Region>, command: Command, pair: Region) {
+    if command is .Review || reuse_command(command) { pairs.push(pair) }
+}
+
 priv fn collect_copies(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>, mut pairs: Vec<Region>) -> u64 {
     let win = window(cfg)
     let exact = Index {}
@@ -82,7 +86,7 @@ priv fn collect_copies(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>, mu
             let .Some(raw) = best.pair else { continue }
             let pair = trim_declaration(pool, raw, cfg)
             if add_duplicate(mut findings, pool, pair, cfg.min_tokens) { changed += 1 }
-            remember_copy(mut pairs, pool, pair)
+            remember_copy(mut pairs, pool.facts.command, pair)
             used = pair.later.pos + pair.length
         }
     }

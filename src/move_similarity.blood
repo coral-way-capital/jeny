@@ -4,17 +4,21 @@ namespace jeny
 // body. Require a majority of the eight-token windows on both sides, and
 // count only windows unique to one candidate. Small or ambiguous functions
 // stay unmatched. No pairwise cross-product is needed.
-@overflow(wrap)
 priv fn body_windows(r: Revision, minimum: u64 = 16) -> Vec<u64> {
+    if r.size < minimum || r.name.starts_with("<") { return [] }
+    fragment_windows(r.fragments, 8)
+}
+
+@overflow(wrap)
+priv fn fragment_windows(tokens: Vec<u64>, width: u64) -> Vec<u64> {
     let windows: Vec<u64> = []
-    if r.size < minimum || r.name.starts_with("<") { return windows }
     let factor: u64 = 1
-    for _ in 0..8 { factor *= 1000003 }
+    for _ in 0..width { factor *= 1000003 }
     let value: u64 = 0
-    for i in 0..r.size {
-        value = value * 1000003 + r.fragments[i]
-        if i >= 8 { value -= r.fragments[i - 8] * factor }
-        if i >= 7 { windows.push(value) }
+    for i in 0..tokens.len() {
+        value = value * 1000003 + tokens[i]
+        if i >= width { value -= tokens[i - width] * factor }
+        if i + 1 >= width { windows.push(value) }
     }
     windows
 }

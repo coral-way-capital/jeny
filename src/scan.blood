@@ -254,7 +254,9 @@ priv fn finish_analysis(mut report: Report, mut corpus: Corpus, opts: Options) {
         let before_count = report.findings.len()
         let pairs: Vec<Region> = []
         report.summary.renamed_blocks = collect_copies(corpus, opts.limits, mut report.findings, mut pairs)
-        corpus.facts.reuse.pairs = move pairs
+        if opts.command is .Review {
+            corpus.facts.review.copies = copy_contents(corpus, pairs, opts.limits)
+        } else { corpus.facts.reuse.pairs = move pairs }
         report.summary.duplicated_blocks = report.findings.len() - before_count
     }
     report.summary.findings = report.findings.len()

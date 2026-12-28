@@ -6,6 +6,7 @@ priv struct ReviewIndex {
     identities: Map<str, str> = Map.new(),
     lines: Map<str, Vec<CodeLine>> = Map.new(),
     catches: Map<str, Vec<u64>> = Map.new(),
+    copies: Vec<CopyContent> = [],
     cases: Map<str, Vec<TestCase>> = Map.new(),
 }
 

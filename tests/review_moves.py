@@ -255,6 +255,63 @@ export function finish(job) { return job.catch(() => false); }
         row, = self.review("--fail-on-findings", code=1)["findings"]
         self.assertEqual(row["rule"], "new-duplicate")
 
+    def test_shared_helper_preserves_split_exact_and_renamed_clone_families(self):
+        for renamed in (False, True):
+            with self.subTest(renamed=renamed):
+                def source(name, extracted):
+                    arg = name + "Input" if renamed else "input"
+                    middle = f"shared({arg});\n" if extracted else clone(101, arg)
+                    return (f"export function {name}({arg}) {{\n" + clone(1, arg)
+                            + middle + clone(201, arg) + "}\n")
+
+                for name in ("a", "b", "c"):
+                    self.write(name + ".ts", source(name, False))
+                self.commit()
+                for name in ("a", "b"):
+                    self.write(name + ".ts", source(name, True))
+                helper = ("export function shared(input) {\n" + clone(101, "input") + "}\n")
+                path = self.write("shared.ts", helper)
+                rules = ("--rule", "new-duplicate", "--rule", "new-renamed-duplicate")
+                for flags in ((), ("--all-files",)):
+                    self.assertFalse(self.review(*rules, *flags)["findings"])
+                self.write("z.ts", source("z", True))
+                row, = self.review(*rules, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], "z.ts")
+                path.unlink()
+                (self.repo / "z.ts").unlink()
+
+    def test_trimmed_copy_survives_a_shift_but_a_new_tail_is_still_reported(self):
+        whole = "export function run(value) {\n" + clone() + "}\n"
+        for name in ("a", "b"):
+            self.write(name + ".ts", whole)
+        self.commit()
+        shifted = whole.replace("{\n", "{\n  trace();\n")
+        self.write("b.ts", shifted)
+        self.assertFalse(self.review("--all-files")["findings"])
+        for name, text in (("a", whole), ("b", shifted)):
+            self.write(name + ".ts", text.replace("}\n", clone(500) + "}\n"))
+        row, = self.review("--all-files", "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-duplicate")
+
+    def test_short_delegations_back_to_the_original_body(self):
+        args = ("--min-tokens=8", "--min-lines=1", "--rule", "new-renamed-duplicate",
+                "--rule", "new-duplicate", "--all-files")
+        for name in ("a", "b"):
+            self.write(name + ".ts", f"export function {name}({name}) {{\n"
+                       + clone(1, name) + "}\n")
+        self.commit()
+
+        def delegate(name):
+            self.write(name + ".ts", f"export function {name}({name}) {{\n  return shared({name});\n}}\n")
+
+        delegate("a")
+        delegate("b")
+        self.write("lib.ts", "export function shared(value) {\n" + clone() + "}\n")
+        self.assertFalse(self.review(*args)["findings"])
+        delegate("z")
+        row, = self.review(*args)["findings"]
+        self.assertEqual(row["location"]["path"], "z.ts")
+
     def test_renamed_binding_clone_survives_file_rename_and_offsets(self):
         self.write("p.ts", "export function f(x) {\n" + clone(1, "x") + "}\n")
         self.write("q.ts", "export function g(y) {\n" + clone(1, "y") + "}\n")

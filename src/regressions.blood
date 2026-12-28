@@ -57,6 +57,7 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
     let counts: Map<str, u64> = Map.new()
     let old = finding_keys(a, matches, false)
     let new = finding_keys(b, matches, true)
+    let windows = remaining_windows(a.facts.review, b.facts.review)
     for i in 0..old.len() {
         let key = old[i].clone()
         previous.push_entry(move key, i)
@@ -75,6 +76,7 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
                 continue
             }
         }
+        if preserved_copy(mut windows, b, i, matches) { continue }
         out.findings.push(new_finding(b.facts.review, f, scope))
     }
 }

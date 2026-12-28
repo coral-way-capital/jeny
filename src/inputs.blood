@@ -9,6 +9,7 @@ priv struct InputUse {
 
 priv struct ReturnShape {
     call: str = "",
+    direct: bool = false,
     args: Vec<str> = [],
     names: Vec<str> = [],
     line: u64 = 0,
@@ -53,6 +54,8 @@ priv fn last_return(t: Vec<Token>, s: Scope) -> u64 {
 priv fn direct_result(t: Vec<Token>, s: Scope) -> ReturnShape {
     let shape = ReturnShape {}
     let start = last_return(t, s)
+    // last_return points at the first token or just past a return.
+    shape.direct = start <= s.first + 1
     let stop = s.limit
     if start < stop && before(t, stop) == ";" { stop -= 1 }
     if word(t, start) == "await" { start += 1 }
@@ -77,6 +80,7 @@ priv fn input_use(t: Vec<Token>, span: BindingSpan, s: Scope, i: u64) -> InputUs
 }
 
 priv fn collect_inputs(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    rev.result_shape = direct_result(t, s)
     if s.parameters == 0 || s.params_at >= t.len() { return }
     let limit = if paired(t, s.params_at) { t[s.params_at].mate } else { s.params_at + 1 }
     let items: Vec<InputUse> = []
@@ -87,7 +91,6 @@ priv fn collect_inputs(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<Bi
     // Destructuring and nested defaults can make position ambiguous.
     if items.len() != s.parameters { return }
     rev.inputs = move items
-    rev.result_shape = direct_result(t, s)
 }
 
 priv fn replaced_slot(old: Revision, new: Revision, slot: u64) -> Option<u64> {

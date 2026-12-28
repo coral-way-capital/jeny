@@ -555,9 +555,12 @@ a helper. An existing violation moving to a helper alone need not fail CI.
   a small set of JS and TypeScript matcher changes such as `toEqual` to
   `toBeDefined`. A rename can appear as a missing test. Check the evidence.
 - Jeny compares new violations and increases above a configured limit.
-  Clone comparisons use normalized token content and occurrence counts,
-  so a shifted copy stays recognizable. A different block between the same
-  paths can be new. See [duplicate blocks](README.md#duplicate-blocks)
+  Clone comparisons reserve unchanged copies first. After a split, review
+  can match at least two thirds of a block to unused token sequences from
+  earlier copies. A new contiguous stretch as long as the token minimum
+  still counts. Two short wrappers can also delegate to the same new
+  helper when its normalized body matches both former implementations.
+  See [duplicate blocks](README.md#duplicate-blocks)
   for grouping and counting. Cycle identity uses component membership
   across recognized file renames. A different closing line alone has no
   effect. New suppression comments, including `// jeny-ignore-next-line`,

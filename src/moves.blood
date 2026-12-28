@@ -6,6 +6,7 @@ priv struct RevisionMatches {
     forward: Map<str, str> = Map.new(),
     backward: Map<str, str> = Map.new(),
     helpers: Map<str, Vec<str>> = Map.new(),
+    delegations: Map<str, Vec<DelegatedCopy>> = Map.new(),
     origins: Map<str, str> = Map.new(),
     paths: Map<str, str> = Map.new(),
 }
@@ -160,6 +161,7 @@ priv fn pair_helpers(mut m: RevisionMatches, a: Analysis, b: Analysis) {
         if new[0].calls.is_empty() || same_content(new[0].location.path, a.facts, b.facts) { continue }
         let found = helper_calls(names, old[0], new[0])
         if found.is_empty() { continue }
+        record_delegation(mut m.delegations, old[0], new[0], b.facts.review, found, a.report.limits)
         helper_origins(mut m.origins, prev, old[0], b.facts.review, found)
         m.helpers.insert(prev.clone(), move found)
     }
