@@ -1,8 +1,8 @@
 namespace jeny
 
 priv fn help_text() -> str {
-    let text = r#"Jeny 0.10.0  |  Your favorite code janitor
-
+    let text = banner()
+    text.push(r#"
   jeny scan  [PATH] [OPTIONS]      Inspect a directory or file without edits
   jeny check [PATH] [OPTIONS]      Exit 1 if the scan finds issues
   jeny explain [PATH] [OPTIONS]    Explain a scan, with optional local AI notes
@@ -21,7 +21,7 @@ priv fn help_text() -> str {
 TypeScript, JavaScript, Rust and Blood are built in.
 PATH defaults to the current directory. Ordinary scans require only Jeny.
 
-"#
+"#)
     text.push(workflow_help())
     text.push(r#"Reports
   --all-files                     Include indirect review findings outside changed hunks
