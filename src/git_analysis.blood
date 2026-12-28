@@ -46,6 +46,8 @@ priv fn git_ignores(mut child: std.sys.IoChild, root: str, tree: GitTree, mut pa
 priv fn git_patterns(mut child: std.sys.IoChild, root: str, opts: Options, old: GitTree, new: GitTree) -> ProjectConfig needs { std.sys.Fs } fails { GitIssue } {
     let skip = ProjectConfig { ignore: opts.excludes.clone() }
     git_ignores(mut child, root, old, mut skip)?
+    // The target decides which exceptions still apply. Keep path exclusions from both.
+    skip.allowlist.clear()
     git_ignores(mut child, root, new, mut skip)?
     skip
 }

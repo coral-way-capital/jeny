@@ -12,6 +12,13 @@ priv fn line_comment(mut r: Reader, s: str) {
     skip_line(mut r, s)
     if !r.watch_directives { return }
     let text = s[first..r.pos].trim()
+    if text.starts_with("jeny-ignore-next-line ") {
+        let words = std.text.split_whitespace(text)
+        if words.len() > 1 && valid_rule(words[1]) {
+            r.result.directives.push(Directive { line: r.line, name: "jeny-ignore-next-line ${words[1]}" })
+        }
+        return
+    }
     for name in ["@ts-ignore", "@ts-nocheck", "@ts-expect-error", "eslint-disable-next-line",
         "eslint-disable-line", "eslint-disable", "biome-ignore", "deno-lint-ignore"] {
         if !text.starts_with(name) { continue }

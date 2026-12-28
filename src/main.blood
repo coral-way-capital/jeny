@@ -118,6 +118,7 @@ priv fn render(report: Report, show_all: bool, check: bool) -> str {
     }
     if report.ai is .Some(ai) { out.push(show_ai(ai)) }
     if !report.duplicates_enabled { out.push("\nDuplicate detection disabled.\n") }
+    show_suppressed(mut out, report.summary.suppressed)
     out.push(scan_summary(report, check))
     out
 }
@@ -156,6 +157,7 @@ priv fn incomplete_ai() -> AiReport {
 
 priv fn reviewed(before: Analysis, after: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
     let result = review(before, after, opts)
+    filter_advice(mut result, after, opts.filters)
     if wants_ai(opts.ai) {
         let notes = if result.warnings.is_empty() {
             local_notes(review_packet(before, after, result, opts.ai), opts)
@@ -189,7 +191,11 @@ priv fn git_review(opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env,
 priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
     if opts.command is .Next { return next_tasks(analysis, opts) }
     if opts.command is .Hotspots { return hotspots(analysis, opts) }
-    if opts.command is .Coupling { return coupling(analysis) }
+    if opts.command is .Coupling {
+        let graph = coupling(analysis)
+        filter_advice(mut graph, analysis, opts.filters)
+        return graph
+    }
     if opts.command is .Drift { return drift(analysis) }
     if opts.command is .Review {
         let original = opts.clone()
@@ -198,6 +204,7 @@ priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys
         return reviewed(before, analysis, opts)
     }
     let result = if opts.command is .Prune { prune(mut analysis) } else { improve(analysis) }
+    filter_advice(mut result, analysis, opts.filters)
     if wants_ai(opts.ai) {
         let notes = if result.warnings.is_empty() {
             local_notes(advice_packet(analysis, result, opts.ai), opts)
@@ -215,7 +222,6 @@ priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
     if opts.command is .Verify { return emit_batch(verify_task(opts), opts)? }
     if opts.git.incremental {
         let scan = incremental(opts)
-        narrow_source(mut scan)
         return finish_command(mut scan, opts)?
     }
     if !(opts.git.mode is .Off) { return emit_outcome(git_review(opts), opts)? }
@@ -225,6 +231,7 @@ priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
 }
 
 priv fn finish_command(mut analysis: Analysis, opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    narrow_source(mut analysis, opts)
     if advisory_command(opts.command) {
         let result = advice(mut analysis, opts)
         complete(mut result, mut analysis.report, opts)

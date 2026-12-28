@@ -1,0 +1,135 @@
+namespace jeny
+
+// Filters are applied to results, never to the inputs of reachability,
+// dependency resolution or clone detection. Values within an axis are ORed.
+priv struct Filters {
+    paths: Vec<str> = [],
+    rules: Vec<str> = [],
+}
+
+priv fn add_filter(mut filters: Filters, name: str, value: str) -> bool {
+    if name == "--rule" {
+        if !valid_rule(value) { return false }
+        filters.rules.push(value.clone())
+    } else {
+        let path = pattern_text(value)
+        if !valid_pattern(path) || path.starts_with("-") { return false }
+        filters.paths.push(move path)
+    }
+    true
+}
+
+priv fn filtered(filters: Filters) -> bool {
+    !filters.paths.is_empty() || !filters.rules.is_empty()
+}
+
+priv fn match_path_filter(path: str, pattern: str) -> bool {
+    if !pattern.contains("*") { return path == pattern || path.starts_with("${pattern}/") }
+    if pattern.contains("/") { return glob_path(pattern, path) }
+    let last = std.path.file_name(path) ?? path.clone()
+    segment_match(pattern, last)
+}
+
+priv fn visible_path(filters: Filters, path: str) -> bool {
+    if filters.paths.is_empty() { return true }
+    for pattern in filters.paths {
+        if match_path_filter(path, pattern) { return true }
+    }
+    false
+}
+
+priv fn visible_rule(filters: Filters, rule: str) -> bool {
+    filters.rules.is_empty() || filters.rules.contains(rule)
+}
+
+priv fn keep_row(filters: Filters, row: Insight) -> bool {
+    if !visible_rule(filters, row.rule) { return false }
+    if visible_path(filters, row.location.path) { return true }
+    if row.rule == "boundary-violation" && visible_path(filters, row.symbol) { return true }
+    for e in row.evidence {
+        if visible_path(filters, e.location.path) { return true }
+    }
+    false
+}
+
+priv fn narrower(rows: Vec<Insight>, filters: Filters) -> Vec<Insight> {
+    let kept: Vec<Insight> = []
+    for row in rows {
+        if keep_row(filters, row) { kept.push(row.clone()) }
+    }
+    kept
+}
+
+priv fn filter_context(mut result: Outcome, filters: Filters) {
+    result.uncertain = narrower(result.uncertain, filters)
+    result.unmatched = narrower(result.unmatched, filters)
+    if !result.kept.is_empty() {
+        result.kept = narrower(result.kept, filters)
+        result.summary.kept = result.kept.len()
+    }
+    if result.modules is .Some(modules) {
+        let selected: Vec<ModuleReport> = []
+        for m in modules {
+            if visible_path(filters, m.path) { selected.push(m.clone()) }
+        }
+        result.modules = .Some(move selected)
+    }
+}
+
+priv fn filter_advice(mut result: Outcome, a: Analysis, filters: Filters) {
+    if !filtered(filters) && !has_exceptions(a.facts) { return }
+    let rows = std.mem.take(mut result.findings)
+    for row in rows {
+        if !keep_row(filters, row) { continue }
+        if excepted(a.facts, row.rule, row.location, row.symbol) {
+            result.summary.suppressed += 1
+            continue
+        }
+        result.findings.push(row.clone())
+    }
+    if filtered(filters) { filter_context(mut result, filters) }
+}
+
+// A filtered improve report must never leave addresses pointing at the old
+// source array. Preserve source order even when ranking reorders the rows.
+priv fn remap_sources(mut result: Outcome) {
+    let source = std.mem.take(mut result.source_findings)
+    let wanted: Set<u64> = Set.new()
+    for row in result.findings {
+        for id in row.addresses { let _ = wanted.insert(id) }
+    }
+    let index = Vec.filled<u64>(source.len(), 0)
+    for i in 0..source.len() {
+        if !wanted.contains(i) { continue }
+        index[i] = result.source_findings.len()
+        result.source_findings.push(source[i].clone())
+    }
+    for row in mut result.findings {
+        for i in 0..row.addresses.len() { row.addresses[i] = index[row.addresses[i]] }
+    }
+}
+
+priv fn selected_files(files: Vec<FileReport>, filters: Filters) -> Vec<FileReport> {
+    let selected: Vec<FileReport> = []
+    for file in files {
+        if visible_path(filters, file.path) { selected.push(file.clone()) }
+    }
+    selected
+}
+
+priv fn filter_output(mut result: Outcome, filters: Filters) {
+    if !filtered(filters) { return }
+    if result.command == "improve" { remap_sources(mut result) }
+    if !filters.paths.is_empty() && !result.files.is_empty() {
+        result.files = selected_files(result.files, filters)
+    }
+}
+
+priv fn hidden_task(a: Analysis, row: Insight) -> bool {
+    if !has_exceptions(a.facts) { return false }
+    if excepted(a.facts, row.rule, row.location, row.symbol) { return true }
+    for i in row.addresses {
+        if hidden_source(a.facts, a.report.findings[i]) { return true }
+    }
+    false
+}

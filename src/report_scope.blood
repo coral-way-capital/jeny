@@ -1,12 +1,14 @@
 namespace jeny
 
 priv struct ReportView {
+    filters: Filters = Filters {},
     incremental: bool = false,
     changed: Set<str> = Set.new(),
 }
 
-priv fn report_view(report: Report) -> ReportView {
-    let view = ReportView {}
+priv fn report_view(report: Report, opts: Options) -> ReportView {
+    let view = ReportView { filters: opts.filters.clone() }
+    if opts.command is .Improve { view.filters.rules.clear() }
     if report.git is .Some(info) {
         view.incremental = true
         for change in info.changes {
@@ -17,7 +19,7 @@ priv fn report_view(report: Report) -> ReportView {
 }
 
 priv fn in_view(view: ReportView, path: str) -> bool {
-    !view.incremental || view.changed.contains_str(path)
+    (!view.incremental || view.changed.contains_str(path)) && visible_path(view.filters, path)
 }
 
 priv fn recount_file(mut summary: Summary, file: FileReport) {
@@ -56,6 +58,7 @@ priv fn reverse_copy(mut row: Finding) {
 }
 
 priv fn include_finding(view: ReportView, mut row: Finding, mut pairs: Vec<Region>, index: u64) -> bool {
+    if !visible_rule(view.filters, row.rule) { return false }
     if in_view(view, row.location.path) { return true }
     let .Some(other) = row.original else { return false }
     if !in_view(view, other.path) { return false }
@@ -68,22 +71,27 @@ priv fn include_finding(view: ReportView, mut row: Finding, mut pairs: Vec<Regio
     true
 }
 
-priv fn narrow_findings(mut report: Report, mut pairs: Vec<Region>, view: ReportView) {
+priv fn narrow_findings(mut report: Report, mut facts: Facts, view: ReportView) {
     let rows = std.mem.take(mut report.findings)
-    let copies = std.mem.take(mut pairs)
+    let copies = std.mem.take(mut facts.reuse.pairs)
     let start = rows.len() - copies.len()
     for i in 0..rows.len() {
         let k = if i < start { copies.len() } else { i - start }
         if !include_finding(view, mut rows[i], mut copies, k) { continue }
-        if k < copies.len() { pairs.push(copies[k]) }
+        if has_exceptions(facts) && hidden_source(facts, rows[i]) {
+            report.summary.suppressed += 1
+            continue
+        }
+        if k < copies.len() { facts.reuse.pairs.push(copies[k]) }
         recount_finding(mut report.summary, rows[i])
         report.findings.push(rows[i].clone())
     }
 }
 
-priv fn narrow_source(mut a: Analysis) {
-    let view = report_view(a.report)
-    if !view.incremental { return }
+priv fn narrow_source(mut a: Analysis, opts: Options) {
+    if !(opts.command is .Scan | .Check | .Improve) { return }
+    let view = report_view(a.report, opts)
+    if !view.incremental && !filtered(view.filters) && !has_exceptions(a.facts) { return }
     let files = std.mem.take(mut a.report.files)
     a.report.summary = Summary { warnings: a.report.warnings.len() }
     for file in files {
@@ -91,6 +99,8 @@ priv fn narrow_source(mut a: Analysis) {
         recount_file(mut a.report.summary, file)
         a.report.files.push(file.clone())
     }
-    a.report.scope = .Some(ScanScope { scanned_files: files.len(), in_scope: a.report.files.len() })
-    narrow_findings(mut a.report, mut a.facts.reuse.pairs, view)
+    if view.incremental || !view.filters.paths.is_empty() {
+        a.report.scope = .Some(ScanScope { scanned_files: files.len(), in_scope: a.report.files.len() })
+    }
+    narrow_findings(mut a.report, mut a.facts, view)
 }

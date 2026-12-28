@@ -51,6 +51,7 @@ priv struct Checks {
 priv enum Command { Scan, Check, Improve, Review, Prune, Coupling, Drift, Hotspots, Next, Verify, Fix }
 
 priv struct Options {
+    filters: Filters = Filters {},
     work: TaskOptions = TaskOptions {},
     days: u64 = 0,
     limit: u64 = 0,
@@ -151,6 +152,7 @@ priv struct Summary {
     renamed_blocks: u64 = 0,
     duplicated_blocks: u64 = 0,
     findings: u64 = 0,
+    suppressed: u64 = 0,
     warnings: u64 = 0,
 }
 

@@ -30,6 +30,8 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --rule NAME                     Show a rule (repeatable)
+  --path PREFIX|GLOB              Limit displayed paths without hiding context (repeatable)
   --no-duplicates                 Skip clone detection (always skipped by prune)
   --exact-only                    Match duplicates without variable renaming
   --no-dead-code                  Skip private function and unreachable checks
@@ -146,6 +148,7 @@ priv fn assign_extra_limit(mut limits: Limits, name: str, n: u64) -> bool {
 
 priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
     if value.is_empty() { return false }
+    if name == "--rule" || name == "--path" { return add_filter(mut opts.filters, name, value) }
     if name == "--exclude" {
         let pattern = pattern_text(value)
         if !valid_pattern(pattern) { return false }
@@ -256,15 +259,23 @@ priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
     finish_options(move opts, path_seen)
 }
 
+priv fn report_flags(opts: Options) -> Option<str> {
+    if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
+        return .Some("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
+    }
+    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling) {
+        return .Some("--rule and --path require scan, check, metrics, improve, prune, review or coupling.")
+    }
+    .None
+}
+
 priv fn finish_options(move opts: Options, path_seen: bool) -> Result<Options, str> {
     if task_ai(mut opts) is .Some(issue) { return .Err(issue.clone()) }
     if select_review(mut opts, path_seen) is .Some(issue) { return .Err(issue.clone()) }
     if counts_valid(mut opts) is .Some(issue) { return .Err(issue.clone()) }
     if task_flags(opts) is .Some(issue) { return .Err(issue.clone()) }
+    if report_flags(opts) is .Some(issue) { return .Err(issue.clone()) }
     if opts.work.timeout == 0 { opts.work.timeout = 240 }
-    if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
-        return .Err("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
-    }
     if opts.command is .Prune | .Coupling | .Drift | .Hotspots { opts.duplicates = false }
     .Ok(move opts)
 }

@@ -134,6 +134,7 @@ priv fn candidates(a: Analysis) -> Vec<Candidate> {
     let result: Vec<Candidate> = []
     let seen: Map<str,u64> = Map.new()
     for row in plan.findings {
+        if hidden_task(a, row) { continue }
         let c = make_candidate(a, files, row)
         let n = seen.get_str(c.task.id) ?? 0
         seen.insert(c.task.id.clone(), n + 1)

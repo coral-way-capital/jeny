@@ -11,6 +11,7 @@ priv struct Facts {
     drift: DriftIndex = DriftIndex {},
     links: ImportTable = ImportTable {},
     config: ProjectConfig = ProjectConfig {},
+    ignored_lines: Map<str, str> = Map.new(),
     git: Option<GitSources> = .None,
     command: Command = .Scan,
     capture: bool = false,
@@ -62,6 +63,7 @@ priv struct Totals {
     files: u64,
     functions: u64,
     findings: u64 = 0,
+    suppressed: u64 = 0,
     warnings: u64 = 0,
     kept: u64 = 0,
     unmatched: u64 = 0,
@@ -119,7 +121,7 @@ priv fn outcome(report: Report, name: str) -> Outcome {
     Outcome {
         version: report.version.clone(), command: name.clone(), root: report.root.clone(),
         limits: report.limits.clone(), checks: report.checks, duplicates_enabled: report.duplicates_enabled,
-        summary: Totals { files: report.summary.files, functions: report.summary.functions },
+        summary: Totals { files: report.summary.files, functions: report.summary.functions, suppressed: report.summary.suppressed },
         warnings: report.warnings.clone(), scope: report.scope, git: report.git.clone(),
     }
 }
@@ -131,6 +133,7 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
+    filter_output(mut result, opts.filters)
 }
 
 priv fn at_line(path: str, line: u64) -> Location {
@@ -221,10 +224,11 @@ priv fn show_outcome(result: Outcome, explain: bool) -> str {
     show_work(mut out, result)
     show_hotspots(mut out, result)
     show_modules(mut out, result, explain)
-    show_ranked(mut out, result, explain)
+    if result.command != "next" { show_ranked(mut out, result, explain) }
     show_context(mut out, result, explain)
     if result.ai is .Some(ai) { out.push(show_ai(ai)) }
     let s = result.summary
+    show_suppressed(mut out, s.suppressed)
     if result.command == "prune" && result.warnings.is_empty() && result.checks.dead_code {
         out.push("\n${s.kept} reachable from production   ${s.uncertain} uncertain\n")
     }

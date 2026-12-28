@@ -112,7 +112,7 @@ priv fn can_link(facts: Facts, report: Report, lang: Language) -> bool {
 priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: Language, mut t: Vec<Token>, scopes: Vec<Scope>) {
     let checks = report.checks
     mark_bindings(mut t, scopes, lang)
-    silent_failures(mut report, path, lang, t)
+    silent_failures(mut report, path, lang, t, scopes)
     if corpus.facts.command is .Coupling || comparing(corpus.facts.command) {
         collect_dependencies(mut corpus.facts.links, path, t, scopes, lang)
     }
@@ -129,7 +129,7 @@ priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: L
 
 priv fn scan_tokens(path: str, source: str, lang: Language, reviewing: bool) -> Lexed {
     let jsx = lang is .JavaScript || std.text.ascii_lower_str(path).ends_with(".tsx")
-    lex_source(source, lang, jsx, reviewing && is_web(lang))
+    lex_source(source, lang, jsx, (reviewing && is_web(lang)) || source.contains("jeny-ignore-next-line"))
 }
 
 priv fn extra_facts(mut facts: Facts, path: str, x: Lexed, scopes: Vec<Scope>, lang: Language, limits: Limits) -> Vec<BindingSpan> {
@@ -155,6 +155,7 @@ priv fn analyze(mut report: Report, mut corpus: Corpus, path: str, lang: Languag
     let x = scan_tokens(path, source, lang, reviewing)
     if corpus.facts.rank_edits { corpus.facts.token_digests.insert(path.clone(), token_digest(x)) }
     if reviewing { record_directives(mut report, path, x.directives) }
+    collect_exceptions(mut corpus.facts, path, x.directives)
     if x.incomplete {
         warn(mut report, path, "Unbalanced delimiters or unfinished literal. Metrics may be partial.")
     }
