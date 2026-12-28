@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.10.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.11.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.10.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.10.0)
+Download the executable and checksum list from the [v0.11.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.11.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.10.0
-name=jeny-0.10.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.11.0
+name=jeny-0.11.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -70,7 +70,7 @@ Run `jeny review` anywhere inside a Git working tree. These examples assume
 | --- | --- |
 | `jeny review` | HEAD with local files, including staged and unstaged edits and non-ignored untracked files |
 | `jeny review --staged` | HEAD with the index, ignoring later edits on disk |
-| `jeny review --since main` | The merge base of `HEAD` and `main` with local files |
+| `jeny review --since main` | Local files against the merge base of `HEAD` and `main`, using its upstream when `main` is behind |
 | `jeny review --last` | The first parent of HEAD with HEAD, ignoring local edits |
 
 ```sh
@@ -93,12 +93,14 @@ Read [Git review](COMMANDS.md#git-review) for scope, exclusions and CI behavior.
 ## Read a report
 
 `scan`, `check`, `improve` and `metrics` show rule counts and five ranked
-items by default. `--top N` changes the text limit. `--explain` and
-`--functions` show full detail. JSON and exit codes cover all matching
-results, including those beyond the text limit.
+items by default. `--top N` changes the text limit. For `scan`, `check` and
+`metrics`, `--explain` shows up to 20 entries per section by default. Add
+`--functions` for the complete listing. JSON and exit codes cover all
+matching results, including those beyond the text limit.
 
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.
+Penalty saturation shows how close each component is to its cap.
 Review shows both snapshots. Use the same settings when comparing scores.
 The [score formula and filters](COMMANDS.md#summaries-and-health)
 explain the numbers and how to narrow the report.
@@ -126,7 +128,7 @@ needed to analyze your own project.
 | What contributes to complexity? | `explain [PATH]` | See which branches and nesting levels contributed to a function’s complexity. |
 | What issues are present? | `scan [PATH]` | The original four-file demo has five findings. |
 | What makes a function harder to follow? | `metrics [PATH]` | Counts decisions by kind, overlapping local variables and visible operations. |
-| Which files depend on each other? | `coupling [PATH]` | Lists internal edges, depth, cycles and configured boundary violations. |
+| Which files depend on each other? | `coupling [PATH]` | Summarizes cycles and boundary violations. Use `--top N` for modules or `--explain` for all imports. |
 | Where have two copies diverged? | `drift [PATH]` | Finds similar calculations with one different operator, method or value. |
 | Which complex functions change often? | `hotspots [PATH]` | Ranks functions by first-parent Git history, defaulting to 90 days. |
 | Should CI pass? | `check [PATH]` | Returns 1 if a complete scan finds any issue. |

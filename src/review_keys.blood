@@ -32,7 +32,7 @@ priv fn comparison_key(a: Analysis, i: u64, matches: RevisionMatches, after: boo
     if !(a.facts.command is .Review) { return issue_identity(index, f) }
     if f.original is .Some(_) {
         // The scanner appends one finding per retained region at the end.
-        let pairs = a.facts.reuse.pairs
+        let pairs = index.copies
         let remaining = a.report.findings.len() - i
         if remaining <= pairs.len() { return "copy\u{0}${pairs[pairs.len() - remaining].signature}" }
     }

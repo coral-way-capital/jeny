@@ -54,6 +54,15 @@ class Incremental(unittest.TestCase):
         self.git("switch", "-q", "feature")
         return target
 
+    def test_explain_limits_changed_paths_only_in_text(self):
+        for n in range(6):
+            self.write(f"more{n}.ts", "export const n = 1;\n")
+        args = ("scan", "--changed-since", "main", "--explain", "--top", "2")
+        out = self.call(*args)
+        self.assertIn("4 more changed paths", out)
+        self.assertEqual(out.count("  added   "), 2)
+        self.assertEqual(len(self.data(*args)["git"]["changes"]), 6)
+
     def test_branch_uses_merge_base_unless_exact(self):
         target = self.split_branches()
         report = self.data("review", "--since", "main")["git"]
@@ -65,16 +74,51 @@ class Incremental(unittest.TestCase):
         self.assertEqual(exact["base_commit"], target)
         self.assertEqual({c["path"] for c in exact["changes"]}, {"src/feature.js", "upstream.ts"})
 
-    def test_stale_branch_notice_is_not_a_scan_failure(self):
+    def test_stale_branch_uses_the_upstream_merge_base_unless_exact(self):
         self.git("switch", "-qc", "feature")
         self.write("upstream.ts", "export const x = 'upstream';\n")
+        shared = self.commit()
+        self.git("switch", "-qc", "later")
+        self.write("later.ts", "export const later = true;\n")
         upstream = self.commit()
         self.git("update-ref", "refs/remotes/origin/main", upstream)
+        self.git("switch", "-q", "feature")
         self.write("src/feature.js", "export function version() { return 2; }")
-        self.assertIn("origin/main", self.data("review", "--since", "main")["git"]["base_warning"])
+        self.commit()
+        for args in (("review", "--since"), ("scan", "--changed-since")):
+            info = self.data(*args, "main")["git"]
+            self.assertIn("origin/main", info["base_warning"])
+            self.assertEqual(info["reference_commit"], self.base)
+            self.assertEqual(info["base_commit"], shared)
+            self.assertEqual(info["changes"], [{"path": "src/feature.js", "status": "added"}])
+            exact = self.data(*args, "main", "--exact-ref")["git"]
+            self.assertEqual(exact["base_commit"], self.base)
+            self.assertEqual(len(exact["changes"]), 2)
         self.assertIn("behind", self.call("review", "--since", "main"))
         self.assertNotIn("base_warning", self.data("review", "--since", "origin/main")["git"])
-        self.assertEqual(self.data("review", "--since", "origin/main")["git"]["base_commit"], upstream)
+        self.assertEqual(self.data("review", "--since", "origin/main")["git"]["base_commit"], shared)
+        self.assertEqual(self.data("review", "--since", self.base)["git"]["base_commit"], self.base)
+
+    def test_configured_tracking_branch_takes_precedence_and_divergence_is_preserved(self):
+        self.git("remote", "add", "mirror", ".")
+        self.git("switch", "-qc", "feature")
+        self.write("shared.ts", "export const x = 1;\n")
+        shared = self.commit()
+        self.git("update-ref", "refs/remotes/mirror/trunk", shared)
+        self.git("branch", "--set-upstream-to=mirror/trunk", "main")
+        self.write("local.ts", "export const y = 2;\n")
+        tip = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", tip)
+        info = self.data("review", "--since", "refs/heads/main")["git"]
+        self.assertEqual(info["base_commit"], shared)
+        self.assertIn("mirror/trunk", info["base_warning"])
+        self.git("switch", "-q", "main")
+        self.write("other.ts", "export const z = 3;\n")
+        self.commit()
+        self.git("switch", "-q", "feature")
+        diverged = self.data("review", "--since", "main")["git"]
+        self.assertEqual(diverged["base_commit"], self.base)
+        self.assertIn("diverged", diverged["base_warning"])
 
     def test_changed_scope_and_empty_result(self):
         for command in ("scan", "metrics", "improve"):
@@ -118,6 +162,15 @@ class Incremental(unittest.TestCase):
         self.assertTrue(data["findings"])
         self.assertTrue(all(row["location"]["path"] == "src/a.js" for row in data["findings"]))
         self.assertNotIn("old.js", json.dumps(data["source_findings"]))
+
+    def test_incremental_subdirectory_patterns_do_not_double_the_prefix(self):
+        self.write("src/jobs/run.ts", "export function run(x){if(x) return 1; return 0;}")
+        for cmd in ("scan", "metrics", "improve"):
+            options = [cmd, "src", "--changed-since", "HEAD", "--max-complexity=1"]
+            result = self.data(*options, "--path", "src/jobs/**")
+            self.assertEqual(result, self.data(*options, "--path", "jobs/**"))
+            self.assertEqual(result["findings"][0]["location"]["path"], "src/jobs/run.ts")
+            self.assertNotIn("src/src/", self.call(*options))
 
     def test_invalid_modes_and_histories(self):
         for args in [("review", "--exact-ref"), ("scan", "--changed-since", "--helpful"),

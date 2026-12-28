@@ -65,6 +65,8 @@ priv struct Insight {
     @std.Json(omit_empty: true)
     cycle: Vec<str> = [],
     @std.Json(omit_empty: true)
+    nested_cycles: Vec<Vec<str>> = [],
+    @std.Json(omit_empty: true)
     type_only: Option<bool> = .None,
     @std.Json(omit_empty: true)
     runtime_cycle: Option<bool> = .None,
@@ -102,6 +104,10 @@ priv struct Outcome {
     tasks: Option<Vec<Task>> = .None,
     @std.Json(omit_empty: true)
     available: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    filtered_out: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    scope_hint: str = "",
     @std.Json(omit_empty: true)
     skipped: Option<u64> = .None,
     @std.Json(omit_empty: true)
@@ -159,9 +165,9 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.findings = result.findings.len()
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
-    if opts.command is .Next { next_files(mut result) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
     filter_output(mut result, opts.filters)
+    if (opts.command is .Next | .Improve) && result.git.is_none() { display_paths(mut result) }
 }
 
 priv fn at_line(path: str, line: u64) -> Location {
@@ -204,7 +210,12 @@ priv fn show_insight(mut out: str, row: Insight, explain: bool) {
     }
 }
 
-priv fn show_context(mut out: str, result: Outcome, explain: bool) {
+priv fn context_rows(mut out: str, rows: Vec<Insight>, explain: bool, top: u64) {
+    for i in 0..std.num.min(top, rows.len()) { show_insight(mut out, rows[i], explain) }
+    more_details(mut out, rows.len(), top, "row")
+}
+
+priv fn show_context(mut out: str, result: Outcome, explain: bool, top: u64) {
     if !result.unmatched.is_empty() {
         out.push("\n${result.unmatched.len()} unmatched functions or groups. No behavior comparison for these items.\n")
         if explain {
@@ -213,20 +224,21 @@ priv fn show_context(mut out: str, result: Outcome, explain: bool) {
     }
     if !result.uncertain.is_empty() {
         out.push("\nUncertain callers\n")
-        for row in result.uncertain { show_insight(mut out, row, explain) }
+        context_rows(mut out, result.uncertain, explain, top)
     }
     if !result.kept.is_empty() {
-        out.push("\nReachable from production\n")
-        for row in result.kept { show_insight(mut out, row, true) }
+        out.push("\nKept helpers\n")
+        context_rows(mut out, result.kept, true, top)
     }
 }
 
-priv fn show_ranked(mut out: str, result: Outcome, explain: bool) {
-    for i in 0..result.findings.len() {
+priv fn show_ranked(mut out: str, result: Outcome, explain: bool, top: u64 = std.u64.MAX) {
+    for i in 0..std.num.min(top, result.findings.len()) {
         out.push("\n")
         if result.command == "improve" { out.push("${i + 1}.") }
         show_insight(mut out, result.findings[i], explain)
     }
+    more_details(mut out, result.findings.len(), top, "finding")
 }
 
 priv fn show_root(mut out: str, result: Outcome, explain: bool) {
@@ -242,32 +254,43 @@ priv fn brief_report(result: Outcome, opts: Options) -> bool {
     result.command == "improve" && !opts.explain && !opts.functions
 }
 
+priv fn show_results(mut out: str, result: Outcome, opts: Options, top: u64) {
+    show_tasks(mut out, result)
+    show_work(mut out, result)
+    show_selection(mut out, result.function_metrics, result.limits)
+    show_hotspots(mut out, result)
+    if result.command == "coupling" { show_coupling(mut out, result, opts) }
+    else if brief_report(result, opts) { brief_advice(mut out, result.findings, opts.top) }
+    else if result.command != "next" { show_ranked(mut out, result, opts.explain, top) }
+    show_context(mut out, result, opts.explain, top)
+}
+
+priv fn outcome_limit(opts: Options) -> u64 {
+    if opts.command is .Prune && opts.top_set { return opts.top }
+    if opts.command is .Coupling && (opts.top_set || (!opts.explain && !opts.functions)) { return opts.top }
+    std.u64.MAX
+}
+
 priv fn show_outcome(result: Outcome, opts: Options) -> str {
     let explain = opts.explain
     let brief = brief_report(result, opts)
+    let top = outcome_limit(opts)
     let out = "Jeny ${result.version}  |  ${result.command}  |  Read-only\n"
     show_root(mut out, result, explain)
     show_scope(mut out, result.scope)
     show_health(mut out, result.before_health, " before")
     show_health(mut out, result.health)
-    for file in result.files { show_functions(mut out, file) }
-    show_warnings(mut out, result.warnings, brief)
+    detailed_functions(mut out, result.files, top)
+    show_warnings(mut out, result.warnings, brief, top)
     if !result.warnings.is_empty() && result.command != "improve" {
         out.push("Incomplete input. Withholding ${result.command} results.\n")
     }
-    show_tasks(mut out, result)
-    show_work(mut out, result)
-    show_selection(mut out, result.function_metrics)
-    show_hotspots(mut out, result)
-    show_modules(mut out, result, explain)
-    if brief { brief_advice(mut out, result.findings, opts.top) }
-    else if result.command != "next" { show_ranked(mut out, result, explain) }
-    show_context(mut out, result, explain)
+    show_results(mut out, result, opts, top)
     if result.ai is .Some(ai) { out.push(show_ai(ai)) }
     let s = result.summary
     show_suppressed(mut out, s.suppressed)
     if result.command == "prune" && result.warnings.is_empty() && result.checks.dead_code {
-        out.push("\n${s.kept} reachable from production   ${s.uncertain} uncertain\n")
+        out.push("\n${s.kept} kept for production or tests   ${s.uncertain} uncertain\n")
     }
     out.push("\n${counted(s.files, "file")}   ${counted(s.functions, "function")}   ${counted(s.findings, "finding")}   ${counted(s.warnings, "warning")}\n")
     out

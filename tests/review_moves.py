@@ -166,6 +166,144 @@ class ReviewMoves(unittest.TestCase):
         rows = [r for r in self.review()["findings"] if r["rule"] == "new-silent-failure"]
         self.assertEqual([r["location"]["line"] for r in rows], [2])
 
+    def test_moved_try_and_promise_catches_keep_their_fallback_and_operation(self):
+        self.write("route.ts", """export async function run(input) {
+  await fetch(input.url).catch(() => {});
+  await input.job.catch(() => false);
+  try { const data = JSON.parse(input.text); return data; } catch (err) { return null; }
+}""")
+        self.commit()
+        self.write("route.ts", """import { load, expire, finish } from './worker';
+export async function run(input) {
+  await expire(input.url);
+  await finish(input.job);
+  return load(input.text);
+}""")
+        worker = """export function load(text) {
+  try { return JSON.parse(text); } catch { return null }
+}
+export function expire(url) { return fetch(url).catch(() => { /* already gone */ }); }
+export function finish(job) { return job.catch(() => false); }
+"""
+        for extra in ([], ["--all-files"]):
+            self.write("worker.ts", worker)
+            self.assertFalse(self.review(*extra, "--rule", "new-silent-failure")["findings"])
+            self.write("worker.ts", worker.replace("return null", "return []") +
+                       "export function send(url){ return post(url).catch(() => {}); }\n"
+                       "export function again(url){ return fetch(url).catch(() => {}); }\n")
+            rows = self.review(*extra, "--rule", "new-silent-failure")["findings"]
+            self.assertEqual([r["location"]["line"] for r in rows], [2, 6, 7])
+
+    def test_extracted_catch_with_a_formerly_destructured_input(self):
+        self.write("a.ts", "export function f({raw}){try{return parse(raw)}catch{return []}}")
+        self.commit()
+        self.write("a.ts", "export function f({raw}){return read(raw)}\n"
+                   "function read(raw){try{return parse(raw)}catch{return []}}")
+        self.assertFalse(self.review("--rule", "new-silent-failure")["findings"])
+        self.write("a.ts", "export function f({raw}){return read(raw)}\n"
+                   "function read(raw){try{return parse('constant')}catch{return []}}")
+        self.assertEqual(len(self.review("--rule", "new-silent-failure")["findings"]), 1)
+
+    def test_promise_move_keeps_the_chain_and_distinguishes_new_operations(self):
+        self.write("a.ts", """export function run(input) {
+  return fetch(input.url, {method: 'GET', headers: input.headers}).then(parse).catch(() => {});
+}""")
+        self.commit()
+        self.write("a.ts", "export function run(input) { return read(input.url, input.headers); }")
+        body = """export function read(url, headers) {
+  return fetch(url, {method: 'GET', headers}).then(parse).catch(() => {});
+}"""
+        self.write("b.ts", body)
+        self.assertFalse(self.review("--rule=new-silent-failure")["findings"])
+        for text in (body.replace("fetch(", "post("), body.replace("GET", "PUT"),
+                     body.replace("headers}", "body: headers}"), body.replace("then(parse)", "then(show)")):
+            self.write("b.ts", text)
+            row, = self.review("--rule=new-silent-failure", "--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["location"]["path"], "b.ts")
+
+    def test_two_same_line_catches_are_consumed_individually_after_extraction(self):
+        self.write("a.ts", "export function f(v){try{const x=parse(v)}catch{return null} "
+                   "try{const y=send(v)}catch{return null}}")
+        self.commit()
+        self.write("a.ts", "export function f(v){return g(v)}")
+        self.write("b.ts", "export function g(z){try{send(z)}catch{return null} "
+                   "try{parse(z)}catch{return null} try{post(z)}catch{return null}}")
+        row, = self.review("--rule", "new-silent-failure")["findings"]
+        self.assertEqual(row["location"]["path"], "b.ts")
+
+    def test_extracted_guard_on_a_forwarded_property(self):
+        self.write("a.ts", "export function run(items){if(items.length === 0) return false; return go(items)}")
+        self.commit()
+        self.write("a.ts", "export function run(items){return validate(items.length, prepare(items))}")
+        body = "export function validate(n, task){if(n === 0)return false;return task()}"
+        self.write("b.ts", body)
+        self.assertFalse(self.review()["findings"])
+        self.write("a.ts", "export function run(items){if(items.length !== 0) log(items); "
+                   "return validate(items.length, prepare(items))}")
+        self.assertFalse(self.review()["findings"])
+        self.write("a.ts", "export function run(items){return validate(items.length, prepare(items))}")
+        self.write("b.ts", body.replace("===", "<="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
+        self.write("a.ts", "export function run(items){return validate(other.length, prepare(items))}")
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_repeated_calls_forward_only_arguments_that_agree(self):
+        self.write("a.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")
+        self.commit()
+        wrapper = ("export function run(items){return fast ? allowed(items.length, fast()) "
+                   ": allowed(items.length)}")
+        self.write("a.ts", wrapper)
+        helper = "export function allowed(n, options = {}){if(n === 0)return false;return go(options)}"
+        self.write("b.ts", helper)
+        self.assertFalse(self.review()["findings"])
+        self.write("b.ts", helper.replace("===", "!=="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
+        self.write("b.ts", helper)
+        self.write("a.ts", wrapper.replace(": allowed(items.length)", ": allowed(other.length)"))
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_guard_follows_a_new_wrapper_to_the_defining_helper(self):
+        self.write("route.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")
+        self.commit()
+        self.write("route.ts", "export function run(items){return handle(items)}")
+        wrapper = "export function handle(values){return allowed(values.length, values)}"
+        guard = "export function allowed(n, rows){if (n === 0) return false; return go(rows)}"
+        self.write("wrapper.ts", wrapper)
+        self.write("guard.ts", guard)
+        self.assertFalse(self.review("--all-files")["findings"])
+        self.write("guard.ts", guard.replace("===", "!=="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "guard.ts"))
+        self.write("guard.ts", guard)
+        for replacement in ("allowed(other.length, values)", "allowed(1, values)", "handle(values)"):
+            self.write("wrapper.ts", wrapper.replace("allowed(values.length, values)", replacement))
+            self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_guard_in_a_flat_destructured_parameter_keeps_its_input_path(self):
+        self.write("a.ts", """export function run(items) {
+  if (items.limit === 0) return false;
+  if (items.batch.length > 10) return false;
+  return go(items);
+}""")
+        self.commit()
+        self.write("a.ts", "export function run(items){return allowed(prepare(), items)}")
+        helper = """export function allowed(task, {limit, batch: rows}: Options) {
+  if (limit === 0) return false;
+  if (rows.length > 10) return false;
+  return task();
+}"""
+        self.write("b.ts", helper)
+        self.assertFalse(self.review()["findings"])
+        self.write("b.ts", helper.replace("> 10", ">= 10"))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 3))
+        self.write("b.ts", helper.replace("batch:", "other:"))
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "guard-removed")
+        self.assertEqual(row["before"], "items.batch.length > 10")
+
     def test_duplicates_with_moving_imports_and_different_origins(self):
         self.write("d.ts", clone())
         self.write("z.ts", clone())
@@ -189,6 +327,93 @@ class ReviewMoves(unittest.TestCase):
             self.write(path, clone(50))
         row, = self.review("--fail-on-findings", code=1)["findings"]
         self.assertEqual(row["rule"], "new-duplicate")
+
+    def test_shared_helper_preserves_split_exact_and_renamed_clone_families(self):
+        for renamed in (False, True):
+            with self.subTest(renamed=renamed):
+                def source(name, extracted):
+                    arg = name + "Input" if renamed else "input"
+                    middle = f"shared({arg});\n" if extracted else clone(101, arg)
+                    return (f"export function {name}({arg}) {{\n" + clone(1, arg)
+                            + middle + clone(201, arg) + "}\n")
+
+                for name in ("a", "b", "c"):
+                    self.write(name + ".ts", source(name, False))
+                self.commit()
+                for name in ("a", "b"):
+                    self.write(name + ".ts", source(name, True))
+                helper = ("export function shared(input) {\n" + clone(101, "input") + "}\n")
+                path = self.write("shared.ts", helper)
+                rules = ("--rule", "new-duplicate", "--rule", "new-renamed-duplicate")
+                for flags in ((), ("--all-files",)):
+                    self.assertFalse(self.review(*rules, *flags)["findings"])
+                self.write("z.ts", source("z", True))
+                row, = self.review(*rules, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], "z.ts")
+                path.unlink()
+                (self.repo / "z.ts").unlink()
+
+    def test_trimmed_copy_survives_a_shift_but_a_new_tail_is_still_reported(self):
+        whole = "export function run(value) {\n" + clone() + "}\n"
+        for name in ("a", "b"):
+            self.write(name + ".ts", whole)
+        self.commit()
+        shifted = whole.replace("{\n", "{\n  trace();\n")
+        self.write("b.ts", shifted)
+        self.assertFalse(self.review("--all-files")["findings"])
+        for name, text in (("a", whole), ("b", shifted)):
+            self.write(name + ".ts", text.replace("}\n", clone(500) + "}\n"))
+        row, = self.review("--all-files", "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-duplicate")
+
+    def test_short_delegations_back_to_the_original_body(self):
+        args = ("--min-tokens=8", "--min-lines=1", "--rule", "new-renamed-duplicate",
+                "--rule", "new-duplicate", "--all-files")
+        for name in ("a", "b"):
+            self.write(name + ".ts", f"export function {name}({name}) {{\n"
+                       + clone(1, name) + "}\n")
+        self.commit()
+
+        def delegate(name):
+            self.write(name + ".ts", f"export function {name}({name}) {{\n  return shared({name});\n}}\n")
+
+        delegate("a")
+        delegate("b")
+        self.write("lib.ts", "export function shared(value) {\n" + clone() + "}\n")
+        self.assertFalse(self.review(*args)["findings"])
+        delegate("z")
+        row, = self.review(*args)["findings"]
+        self.assertEqual(row["location"]["path"], "z.ts")
+
+    def test_partial_extraction_and_an_independent_new_copy_in_either_order(self):
+        def prefix(name, call):
+            return "".join(f"  {call}({name}, {i});\n" for i in range(10))
+
+        def route(name, body):
+            tail = "".join(f"  finish({name}, {i});\n" for i in range(5))
+            self.write(name + ".ts", f"export async function {name}({name}) {{\n"
+                       + body + tail + "}\n")
+
+        for name in ("m", "n"):
+            route(name, prefix(name, "load"))
+        self.commit()
+        for name in ("m", "n"):
+            route(name, f"  const result = await go({name});\n  if (!result) return null;\n")
+        helper = "export async function go(y) {\n" + prefix("y", "load") + "  return true;\n}\n"
+        self.write("go.ts", helper)
+        flags = ("--since=main", "--rule=new-renamed-duplicate", "--rule=new-duplicate")
+        self.assertFalse(self.review(*flags)["findings"])
+        for pair in ("ab", "xy"):
+            for name in pair:
+                route(name, prefix(name, "other"))
+            for extra in ((), ("--all-files",)):
+                row, = self.review(*flags, *extra, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], pair[1] + ".ts")
+            for name in pair:
+                (self.repo / (name + ".ts")).unlink()
+        self.write("go.ts", helper.replace("load(", "unrelated("))
+        row, = self.review(*flags)["findings"]
+        self.assertEqual(row["location"]["path"], "n.ts")
 
     def test_renamed_binding_clone_survives_file_rename_and_offsets(self):
         self.write("p.ts", "export function f(x) {\n" + clone(1, "x") + "}\n")
@@ -240,9 +465,10 @@ class ReviewMoves(unittest.TestCase):
     def test_identical_guard_on_a_different_argument_does_not_excuse_removal(self):
         self.write("old.js", "export function decode(x) { if (x === 0) return false; return parse(x); }")
         self.commit()
-        self.write("old.js", "export function decode(x) { validate(y); return parse(x); }\n"
-                   "function validate(x) { if (x === 0) return false; return true; }")
-        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+        for arg in ("y", "1", "getOther(x)"):
+            self.write("old.js", "export function decode(x) { validate(" + arg + "); return parse(x); }\n"
+                       "function validate(x) { if (x === 0) return false; return true; }")
+            self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
     def test_moved_dead_function_and_its_unreachable_statement(self):
         path = self.write("old.js", "function old(x){ return x; log(x); }")

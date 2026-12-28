@@ -135,7 +135,7 @@ priv fn read_comparison(opts: Options, target: GitTarget) -> GitPair needs { std
     GitPair { info: move info, before: move a, after: move b }
 }
 
-priv fn show_git(mut out: str, info: GitInfo, explain: bool) {
+priv fn show_git(mut out: str, info: GitInfo, explain: bool, top: u64 = std.u64.MAX) {
     out.push("Git   ${printable(info.base)}  ->  ${info.target}\n")
     if !info.comparison.is_empty() {
         out.push("${info.comparison}   ${info.base_commit}\n")
@@ -145,5 +145,9 @@ priv fn show_git(mut out: str, info: GitInfo, explain: bool) {
     if info.changes.is_empty() { out.push("No supported source changes.\n"); return }
     out.push("${counted(info.changes.len(), "changed source file")}\n")
     if !explain { return }
-    for item in info.changes { out.push("  ${item.status}   ${printable(item.path)}\n") }
+    for i in 0..std.num.min(top, info.changes.len()) {
+        let item = info.changes[i]
+        out.push("  ${item.status}   ${printable(item.path)}\n")
+    }
+    more_details(mut out, info.changes.len(), top, "changed path")
 }

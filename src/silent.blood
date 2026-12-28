@@ -7,6 +7,14 @@ priv fn fallback(t: Vec<Token>, first: u64, last: u64) -> str {
     let end = last
     if start < end && before(t, end) == ";" { end -= 1 }
     if start < end && word(t, start) == "return" { start += 1 }
+    while start + 2 < end && word(t, start) == "(" && t[start].mate == end - 1 {
+        start += 1
+        end -= 1
+    }
+    sentinel(t, start, end)
+}
+
+priv fn sentinel(t: Vec<Token>, start: u64, end: u64) -> str {
     if start == end { return "empty handler" }
     if start + 1 == end {
         match word(t, start) {
@@ -16,6 +24,17 @@ priv fn fallback(t: Vec<Token>, first: u64, last: u64) -> str {
     }
     if start + 2 == end && paired(t, start) { return "empty ${t[start].text}${t[start + 1].text} fallback" }
     ""
+}
+
+// A local assigned a sentinel and returned immediately after the catch
+// is equivalent to returning it directly from an extracted helper.
+priv fn assigned_fallback(t: Vec<Token>, open: u64) -> str {
+    let first = open + 1
+    let end = t[open].mate
+    if first + 2 >= end || t[first].previous == 0 || word(t, first + 1) != "=" { return "" }
+    if word(t, end + 1) != "return" || word(t, end + 2) != t[first].text { return "" }
+    if word(t, end + 3) != ";" && word(t, end + 3) != "}" { return "" }
+    fallback(t, first + 2, end)
 }
 
 priv fn fallback_expression(t: Vec<Token>, start: u64, end: u64) -> str {
@@ -28,7 +47,8 @@ priv fn web_failure(t: Vec<Token>, i: u64) -> str {
     let open = i + 1
     let end = if word(t, open) == "(" { after_group(t, open) } else { open }
     if before(t, i) != "." && before(t, i) != "?." {
-        if word(t, end) != "{" { return "" }
+        if word(t, end) != "{" || !paired(t, end) { return "" }
+        if word(t, end + 2) == "=" { return assigned_fallback(t, end) }
         return fallback_expression(t, end, t.len())
     }
     if !paired(t, open) { return "" }

@@ -1,0 +1,61 @@
+namespace jeny
+
+// A closed path can start at any member. Avoid repeating the representative
+// when a traversal reaches it from a different starting point.
+priv fn same_cycle(path: Vec<str>, cycle: Vec<str>) -> bool {
+    if cycle.len() != path.len() { return false }
+    let n = path.len() - 1
+    for start in 0..n {
+        if cycle[start] != path[0] { continue }
+        for i in 1..n {
+            if cycle[(start + i) % n] != path[i] { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn nested_path(g: ModuleGraph, stack: Vec<WalkFrame>, from: u64, to: u64, position: u64) -> Vec<str> {
+    let a = g.nodes[from].path
+    if from == to { return [a.clone(), a.clone()] }
+    if from < to && g.seen.contains("${to}/${from}") {
+        return [a.clone(), g.nodes[to].path.clone(), a.clone()]
+    }
+    // A back edge to an active ancestor closes a real directed cycle.
+    // Bound its length so a dense graph cannot require quadratic output.
+    if position >= stack.len() || stack[position].id != to { return [] }
+    let size = stack.len() - position
+    if size < 3 || size > 8 { return [] }
+    let path: Vec<str> = []
+    for i in position..stack.len() { path.push(g.nodes[stack[i].id].path.clone()) }
+    path.push(g.nodes[to].path.clone())
+    path
+}
+
+// Keep every mutual pair and self-import, plus short examples from a
+// single depth-first traversal. Parallel imports share one graph arc.
+priv fn nested_cycles(mut row: Insight, g: ModuleGraph, c: Components, id: u64) {
+    let root = c.members[id][0]
+    let stack: Vec<WalkFrame> = [WalkFrame { id: root }]
+    let seen: Map<u64, u64> = Map.new()
+    seen.insert(root, 0)
+    while !stack.is_empty() {
+        let k = stack.len() - 1
+        let frame = stack[k]
+        let edges = g.nodes[frame.id].edges
+        if frame.next == edges.len() {
+            let _ = stack.pop() ?? frame
+            continue
+        }
+        let to = edges[frame.next].target
+        stack[k].next += 1
+        if c.owner[to] != id { continue }
+        let position = seen.get(to) ?? std.u64.MAX
+        let path = nested_path(g, stack, frame.id, to, position)
+        if !path.is_empty() && !same_cycle(path, row.cycle) { row.nested_cycles.push(move path) }
+        if position != std.u64.MAX { continue }
+        seen.insert(to, stack.len())
+        stack.push(WalkFrame { id: to })
+    }
+    row.nested_cycles.sort_by { a, b => by_cycle_length(a, b) }
+}

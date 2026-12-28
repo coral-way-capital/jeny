@@ -52,7 +52,6 @@ priv struct Region {
     earlier: Anchor,
     later: Anchor,
     length: u64,
-    signature: u64 = 0,
 }
 
 priv fn occupied(u: Unit, start: u64, n: u64) -> u64 {

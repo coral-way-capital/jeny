@@ -1,8 +1,8 @@
 namespace jeny
 
 priv fn help_text() -> str {
-    let text = r#"Jeny 0.10.0  |  Your favorite code janitor
-
+    let text = banner()
+    text.push(r#"
   jeny scan  [PATH] [OPTIONS]      Inspect a directory or file without edits
   jeny check [PATH] [OPTIONS]      Exit 1 if the scan finds issues
   jeny explain [PATH] [OPTIONS]    Explain a scan, with optional local AI notes
@@ -21,13 +21,13 @@ priv fn help_text() -> str {
 TypeScript, JavaScript, Rust and Blood are built in.
 PATH defaults to the current directory. Ordinary scans require only Jeny.
 
-"#
+"#)
     text.push(workflow_help())
     text.push(r#"Reports
   --all-files                     Include indirect review findings outside changed hunks
   --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
-  --top N                         Text limit for scan, check, metrics and improve (1–1000, default 5)
+  --top N                         Text limit for scan, check, metrics, improve, prune and coupling (1–1000)
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for findings, useful in CI
   --json                          Emit a machine-readable report
@@ -98,6 +98,7 @@ AI requires a local model. AI notes do not affect the static exit status.
 priv fn help_examples() -> str {
     r#"Examples
   jeny next demo --json
+  jeny next --path 'src/**' --rule simplify-function --limit 5
   jeny fix demo --agent codex --preview
   jeny next demo --agent antigravity --json
   jeny fix demo --agent agy --preview
@@ -169,8 +170,9 @@ priv fn set_display(mut opts: Options, name: str, value: str) -> bool {
         return true
     }
     if name == "--top" {
+        opts.top_set = true
         opts.top = std.num.parse_u64(value) ?? 0
-        return scored(opts.command) && opts.top > 0 && opts.top <= 1000
+        return (scored(opts.command) || opts.command is .Coupling | .Prune) && opts.top > 0 && opts.top <= 1000
     }
     set_measurement(mut opts, name, value)
 }
@@ -276,8 +278,8 @@ priv fn report_flags(opts: Options) -> Option<str> {
     if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
         return .Some("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
     }
-    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling) {
-        return .Some("--rule and --path require scan, check, metrics, improve, prune, review or coupling.")
+    if filtered(opts.filters) && !(opts.command is .Scan | .Check | .Improve | .Review | .Prune | .Coupling | .Next) {
+        return .Some("--rule and --path require scan, check, metrics, improve, prune, review, coupling or next.")
     }
     .None
 }

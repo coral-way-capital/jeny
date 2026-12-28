@@ -95,16 +95,18 @@ test "prune follows each origin through a private cycle and records its entry" {
     assert used.kept[0].evidence[0].detail == "f -> b"
     assert used.kept[0].evidence[2].role == "test"
     let tested = cleanup(.TypeScript, "${pair}it('b', () => a());")
-    assert tested.findings[1].rule == "test-only"
-    assert tested.findings[1].evidence.len() == 2
+    assert tested.summary.kept == 2 && tested.findings.is_empty()
+    assert tested.kept[1].rule == "test-only"
+    assert tested.kept[1].evidence.len() == 2
 }
 
 test "prune test origins cross files within a Blood namespace" {
     let original = "namespace rates\npriv fn old(){ lower() } priv fn lower(){} pub fn api(){}"
     let hist = "namespace rates\ntest \"historic fee\" { old() }"
     let out = cleanup(.Blood, original, hist)
-    assert out.findings.len() == 2 && out.findings[0].rule == "test-only"
-    assert out.findings[0].evidence[0].location.path == "second"
+    assert out.findings.is_empty() && out.kept.len() == 2
+    assert out.kept[0].rule == "test-only"
+    assert out.kept[0].evidence[0].location.path == "second"
     let unrelated = cleanup(.Blood, original, "namespace shop\ntest \"old\" { old() }")
     assert unrelated.findings[0].rule == "unreferenced"
 }
@@ -123,9 +125,9 @@ test "private callbacks, unresolved calls and dynamic registrations get distinct
 test "Rust test modules and callback references preserve provenance" {
     let rust = "fn rate() {} fn live(){} pub fn run(){let cb = live;} #[cfg(test)] mod tests { #[test] fn history(){super::rate()} }"
     let out = cleanup(.Rust, rust)
-    assert out.summary.kept == 1
-    assert out.findings.len() == 1 && out.findings[0].rule == "test-only"
-    assert out.findings[0].evidence[0].detail == "test history -> rate"
+    assert out.summary.kept == 2 && out.findings.is_empty()
+    assert out.kept[0].rule == "test-only"
+    assert out.kept[0].evidence[0].detail == "test history -> rate"
 }
 
 test "incomplete scans withhold candidates and ambiguous definitions are uncertain" {

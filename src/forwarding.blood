@@ -1,51 +1,178 @@
 namespace jeny
 
-// Keep the actual arguments for a simple call, including calls inside a
-// statement. Repeated calls need an unambiguous argument mapping.
+priv struct ForwardedCall {
+    names: Vec<str> = [],
+    line: u64 = 0,
+    tokens: u64 = 0,
+}
+
+// Flat object parameters have a known path even though they are not
+// simple bindings for lost-parameter or local lifetime analysis.
+priv struct ParameterPath {
+    slot: u64,
+    name: str,
+    suffix: str = "",
+}
+
+priv fn object_parameters(mut paths: Vec<ParameterPath>, t: Vec<Token>, open: u64, slot: u64) -> bool {
+    let i = open + 1
+    while i < t[open].mate {
+        if !identifier_at(t, i) { return false }
+        let field = t[i].text
+        if word(t, i + 1) == ":" { i += 2 }
+        if !identifier_at(t, i) || !binding_end(word(t, i + 1)) { return false }
+        paths.push(ParameterPath { slot: slot, name: t[i].text.clone(), suffix: ".${field}" })
+        i += 2
+    }
+    true
+}
+
+priv fn parameter_paths(t: Vec<Token>, s: Scope) -> Vec<ParameterPath> {
+    if s.parameters == 0 || !paired(t, s.params_at) { return [] }
+    let paths: Vec<ParameterPath> = []
+    let end = t[s.params_at].mate
+    let i = s.params_at + 1
+    let slot: u64 = 0
+    while i < end {
+        if t[i].text == "{" {
+            if !object_parameters(mut paths, t, i, slot) { return [] }
+        } else if identifier_at(t, i) {
+            paths.push(ParameterPath { slot: slot, name: t[i].text.clone() })
+        } else { return [] }
+        let next = typed_param_end(t, i, end)
+        if next > end { return [] }
+        i = next + 1
+        slot += 1
+    }
+    paths
+}
+
+// A caller can pass a property as an entire helper parameter. Preserve
+// argument positions even when another argument is a complex expression.
+priv fn argument_path(t: Vec<Token>, first: u64, end: u64) -> str {
+    if first >= end || !identifier_at(t, first) { return "" }
+    let i = first + 1
+    while i < end {
+        if t[i].text != "." || !identifier_at(t, i + 1) { return "" }
+        i += 2
+    }
+    tokens_text(t, first, end)
+}
+
+priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let i = open + 1
+    while i < t[open].mate {
+        if t[i].text == "..." { return [] }
+        let start = i
+        while i < t[open].mate && t[i].text != "," { i = after_group(t, i) }
+        names.push(argument_path(t, start, i))
+        i += 1
+    }
+    names
+}
+
+// Account for a simple assignment or return around an extracted call.
+priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
+    let start = i
+    let end = t[i + 1].mate + 1
+    if before(t, start) == "await" { start -= 1 }
+    if before(t, start) == "return" { start -= 1 }
+    else if start >= 3 && before(t, start) == "=" && t[start - 2].previous == std.u32.MAX {
+        start -= 3
+    }
+    if word(t, end) == ";" { end += 1 }
+    end - start
+}
+
+// On repeated calls only positions with the same value path are
+// unambiguous. There is no single call site for clone matching.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     let name = t[i].text
     rev.calls.push(name.clone())
     if !paired(t, i + 1) { return }
-    let shape = ReturnShape {}
-    call_arguments(mut shape, t, i, t[i + 1].mate + 1)
-    if rev.arguments.contains_str(name) || shape.args.is_empty() { shape.names.clear() }
-    rev.arguments.insert(name.clone(), move shape.names)
+    let call = ForwardedCall { names: forwarded_arguments(t, i + 1) }
+    if rev.arguments.get_view(name) is .Some(prior) {
+        for k in 0..call.names.len() {
+            if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
+        }
+    } else {
+        call.line = t[i].line
+        call.tokens = invocation_size(t, i)
+    }
+    rev.arguments.insert(name.clone(), move call)
+}
+
+priv fn project_path(names: Vec<str>, slot: u64, suffix: str) -> Option<str> {
+    if slot >= names.len() || names[slot].is_empty() { return .None }
+    .Some("${names[slot]}${suffix}")
 }
 
 // Resolve a renamed parameter by position, without changing the operand
 // printed as evidence. Preserve the suffix of simple paths such as xs.len.
-priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> str {
-    if inputs.len() != names.len() { return operand.clone() }
-    for i in 0..inputs.len() {
-        let name = inputs[i].name
-        if names[i].is_empty() { continue }
+priv fn forwarded_path(operand: str, helper: Revision, names: Vec<str>, keep_local: bool = false) -> Option<str> {
+    for i in 0..helper.inputs.len() {
+        let name = helper.inputs[i].name
         if operand == name || operand.starts_with("${name}.") {
-            return "${names[i]}${operand[name.len()..]}"
+            return project_path(names, i, operand[name.len()..])
         }
     }
-    operand.clone()
+    for path in helper.projections {
+        if operand != path.name && !operand.starts_with("${path.name}.") { continue }
+        return project_path(names, path.slot, "${path.suffix}${operand[path.name.len()..]}")
+    }
+    if keep_local { return .Some(operand.clone()) }
+    .None
 }
 
-priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>) -> Vec<Condition> {
+priv fn forwarded_operand(operand: str, rev: Revision, names: Vec<str>) -> str {
+    if rev.inputs.len() != names.len() { return operand.clone() }
+    forwarded_path(operand, rev, names) ?? operand.clone()
+}
+
+// Follow short chains of new, unambiguous wrappers only when each step
+// forwards the operand. The depth bound also stops recursive wrappers.
+priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: u64 = 4) -> Vec<Condition> {
+    let .Some(group) = right.revisions.get_view(id) else { return [] }
+    let r = group[0]
+    let rows = r.conditions.clone()
+    for row in mut rows {
+        row.helper = id.clone()
+        row.alias = row.operand.clone()
+    }
+    if !rows.is_empty() || !r.result_shape.direct || depth == 0 { return rows }
+    let .Some(call) = r.arguments.get_view(r.result_shape.call) else { return rows }
+    let key = helper_id(names, r, r.result_shape.call)
+    let .Some(callee) = right.revisions.get_view(key) else { return rows }
+    let inner = helper_guards(key, right, names, depth - 1)
+    for row in move inner {
+        let .Some(path) = forwarded_path(row.alias, callee[0], call.names) else { continue }
+        row.alias = path.clone()
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
     let names: Vec<str> = []
     for param in old.inputs { names.push(param.name.clone()) }
     let targets = new.conditions.clone()
     for i in 0..targets.len() {
-        let name = forwarded_operand(targets[i].operand, new.inputs, names)
+        let name = forwarded_operand(targets[i].operand, new, names)
         targets[i].alias = move name
     }
     for id in helpers {
         let .Some(group) = right.revisions.get_view(id) else { continue }
         let helper = group[0]
         let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
-        for c in helper.conditions {
-            let name = c.operand.clone()
-            if new.arguments.get_view(callee) is .Some(args) {
-                name = forwarded_operand(c.operand, helper.inputs, args)
+        let guards = helper_guards(id, right, by_name)
+        for target in move guards {
+            let name = target.alias.clone()
+            if new.arguments.get_view(callee) is .Some(call) {
+                let .Some(mapped) = forwarded_path(target.alias, helper, call.names, target.helper == id) else { continue }
+                name = mapped.clone()
             }
-            let target = c.clone()
-            target.alias = forwarded_operand(name, new.inputs, names)
-            target.helper = id.clone()
+            target.alias = forwarded_operand(name, new, names)
             targets.push(move target)
         }
     }

@@ -1,4 +1,4 @@
-# Using Jeny 0.10.0
+# Using Jeny 0.11.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -23,15 +23,22 @@ again. Task IDs, fix previews and verification still use scan-relative
 identities.
 
 The default limit is 1. Use `--limit N` for a larger queue. An empty array
-on exit 0 means the scan has no ranked tasks. Exit 2 means the scan was
+on exit 0 means the selection has no ranked tasks. Exit 2 means the scan was
 incomplete. Manual tasks sort after eligible edits and carry `manual_reason`.
 Review uncertain deletions, silent errors, tests and unnamed functions by hand.
+
+Use `jeny next --path 'src/**' --rule simplify-function --limit 5` to skip
+hotspots outside the current cleanup. Filters apply to the task's primary
+path and rule before the limit and provider selection. `available` counts
+matching tasks and `filtered_out` counts tasks outside the requested scope.
+An unfiltered queue with tasks includes a `scope_hint` in JSON. Task IDs
+and evidence stay the same when you narrow the queue.
 
 For a provider-specific queue, run `jeny next --agent inkling --json`
 (or choose `codex`, `claude` or `antigravity`). This still works offline. It selects the
 same eligible tasks as `fix --agent inkling --preview` with the same
 options. It skips manual tasks and selects at most one per file. `available`
-counts all ranked tasks and `skipped` counts ranges passed over because of
+counts all ranked tasks in scope and `skipped` counts ranges passed over because of
 input limits. Requests are limited to 10,000 serialized bytes for Inkling
 and 32,768 for the CLI adapters. A pinned ID that exceeds the limit returns
 an incomplete result and never selects a substitute.
@@ -197,14 +204,23 @@ counts by rule and up to five rows. `--top N` accepts 1 through 1000.
 Scan ranks silent failures first, then violations by their ratio to the
 limit. Metrics ranks functions by CC plus cognitive complexity, including
 functions within limits. With `--rule` it ranks matching findings.
-Improve uses its usual recommendation order. `--functions`, `--explain`
-and JSON retain full detail. The display limit never changes exit status.
+Improve uses its usual recommendation order.
 
-Use `--rule` and `--path` with these commands or `review`, `prune` and
-`coupling`. Repeated rules match any listed rule. Repeated paths match
+For `scan`, `check`, `metrics` and the `explain` shortcut, `--explain`
+defaults to 20 function profiles and 20 findings. Larger sections use the
+same rankings as the summary. The limit also applies to warnings, changed
+paths, decisions per metric and renames per copy. Use `--top N` to change
+it or `--functions --explain` without `--top` for all details. JSON retains
+all selected results. The display limit never changes exit status.
+
+Use `--rule` and `--path` with these commands or `review`, `prune`,
+`next` and `coupling`. Repeated rules match any listed rule. Repeated paths match
 any listed path. When using both, a result must satisfy each condition.
 Use the rule names emitted by the command, such as `new-dead-code` in
-review. A path can be a root-relative file, a directory prefix or a glob.
+review. A path can be a file, a directory prefix or a glob. Subdirectory
+scans accept paths relative to the scan root or the repository root.
+For example, `jeny improve src --path 'src/parsers/**'` and
+`jeny improve src --path 'parsers/**'` both select files in `src/parsers`.
 Quote globs to prevent shell expansion. A bare `*.ts` matches basenames.
 Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.
@@ -232,7 +248,12 @@ A zero count costs zero points.
 | `cycles` | Cyclic dependency components, including type-only groups | 15 | 3 |
 
 `score` is numeric. `health` records `code_lines` and each component's
-`count` and `penalty`. Review adds `before_score` and `before_health`.
+`count`, `penalty` and `max_penalty`. The `saturation_percent` is the
+percentage of the maximum penalty already charged. At 90% or more,
+`near_saturation` is true and text reports mark the component as near
+its cap. At that point a small reduction in findings has little effect
+on the score. Compare the counts as well as the penalties.
+Review adds `before_score` and `before_health`.
 These describe complete snapshots before report filters or changed-file
 selection. Exclusions, disabled checks, thresholds and rule exceptions
 can affect comparisons. Suppressed scan findings and suppression notices
@@ -262,7 +283,9 @@ the following measurements.
   separately. A setter such as `setTotal` can do something else at runtime.
   In the example, `saveOrder` crosses four effect categories.
 - `silent-failure` marks empty handlers and direct fallback values, including
-  simple `.catch` callbacks and ignored native `Err(_)` arms. The sample
+  simple `.catch` callbacks and ignored native `Err(_)` arms. Parentheses
+  around a fallback and a local assigned the fallback in a catch and then
+  immediately returned count the same as a direct return. The sample
   returns `null` on both bad input and an exception. Decide whether the
   caller needs a different recovery path.
 
@@ -274,7 +297,13 @@ the following measurements.
 jeny hotspots --days 90 --limit 5 --json
 ```
 
-`coupling` lists internal file dependencies. Fan-in counts importing files
+`coupling` summarizes cycles and shows up to five components or boundary
+violations. Use `--top N` to change the limit and add N rows of the module
+table in path order. `--explain` lists all members, edges and module imports.
+With `--explain --top N`, Jeny shows compact components and limits both
+module rows and imports per module to N. JSON retains the full selection.
+
+Fan-in counts importing files
 and fan-out counts imported files. Depth is the longest outgoing chain
 after collapsing cycles. Each `dependency-cycle` reports a strongly
 connected component, all its `members` and internal `edges`, and a shortest
@@ -285,6 +314,19 @@ kind (`type-only` or `value`) and whether the import is dynamic. A literal
 cycle survives if all type imports are removed. Both can be false in a
 mixed group. `cycle_summary` counts groups and type-only groups and
 includes up to five shortest representative cycles.
+
+One component can contain several loops. A one-way import between two
+components keeps them separate. Version 0.9 displayed a loop through the
+first vertex visited. Since 0.10, the representative is a shortest loop,
+which can involve different files on the same graph. Version 0.10 also
+began resolving dynamic imports with a plain template literal or a
+second argument for import attributes. A newly resolved return path can
+join two groups. The `nested_cycles` field and `--explain`
+show additional self-imports, mutual pairs and examples of loops up to
+eight edges found during depth-first traversal. These examples do not
+increase the component count or the health penalty. The full edge list
+includes connections beyond the examples.
+
 The [showcase config](showcase/jeny.json) also forbids a domain-to-UI
 import. See [configuration](README.md#ignore-folders-and-set-boundaries)
 for matching rules. Resolution covers simple relative and unambiguous
@@ -307,6 +349,10 @@ with no matching committed history is omitted. Renames, moved lines, shallow
 clones and substantial rewrites can truncate or distort this estimate.
 
 ## Improve · Find one change that addresses several issues
+
+Like `next`, `improve src` keeps `src/` in text and JSON locations, including
+supporting evidence and `source_findings`. Absolute inputs yield absolute
+paths. With `--changed-since`, paths remain relative to the Git root.
 
 ```sh
 ./bin/jeny improve demo --explain
@@ -392,9 +438,11 @@ Jeny never stages the fix, updates a ref, changes branches or makes a commit.
   `HEAD~3`. Jeny resolves the merge base with `HEAD` before comparing local
   edits. `git.reference_commit` identifies the requested revision and
   `git.base_commit` the comparison base. `git.comparison` reports the mode.
-  A stale or diverged local branch can produce `git.base_warning` using
-  locally available tracking refs. Jeny never fetches. Use `--exact-ref`
-  for a direct comparison or if the histories have no local common base.
+  If a named local branch is strictly behind its remote-tracking upstream,
+  Jeny uses the merge base with that upstream. Without a configured upstream,
+  Jeny checks `origin/<branch>`. Diverged branches keep the named revision.
+  `git.base_warning` explains the choice. Jeny never fetches. Use `--exact-ref`
+  for a direct comparison with the named revision, even when it is behind.
 - `--last` compares a merge commit with its first parent. Before the first
   commit, ordinary and staged review use an empty starting tree. Reviewing
   the first commit with `--last` also starts empty. A missing commit, shallow
@@ -492,8 +540,10 @@ complexity, cognitive complexity, code lines, nesting, parameters, peak
 live variables, effect groups and limit violations. `after` is null when
 no unique match survives. New directly called helpers are candidates for
 extraction. `helper_over_limit` warns when at least one exceeds a limit,
-even if the wrapper improved. Dynamic calls or ambiguous names can hide
-a helper. An existing violation moving to a helper alone need not fail CI.
+even if the wrapper improved. The text report names each helper still
+over a limit and gives the line target for long helpers. Dynamic calls or
+ambiguous names can hide a helper. An existing violation moving to a
+helper alone need not fail CI.
 
 ### What counts as a change
 
@@ -502,8 +552,13 @@ a helper. An existing violation moving to a helper alone need not fail CI.
   have different filenames. Line movement and comments do not determine
   identity. Review also checks unique file contents, function bodies,
   structural matches, names and shared token sequences for moves and
-  renames. It checks newly called helpers for forwarded arguments and
-  preserved guards. Ambiguous changes can remain unmatched.
+  renames. It checks newly called helpers for forwarded arguments, including
+  simple property paths and flat destructured object parameters, and
+  preserved guards. Review can follow a guard through up to four more
+  new wrappers that directly delegate and
+  forward the checked input. For silent web handlers,
+  review matches the attempted operation and fallback across files and
+  counts each occurrence. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust
   and Blood integer suffixes are supported. It checks the boundary
@@ -519,9 +574,14 @@ a helper. An existing violation moving to a helper alone need not fail CI.
   a small set of JS and TypeScript matcher changes such as `toEqual` to
   `toBeDefined`. A rename can appear as a missing test. Check the evidence.
 - Jeny compares new violations and increases above a configured limit.
-  Clone comparisons use normalized token content and occurrence counts,
-  so a shifted copy stays recognizable. A different block between the same
-  paths can be new. See [duplicate blocks](README.md#duplicate-blocks)
+  Clone comparisons reserve unchanged copies first. After a split, review
+  can match at least two thirds of a block to unused token sequences from
+  earlier copies. When both callers move code into the same new helper,
+  review discounts the call itself, up to a quarter of the block. A new
+  contiguous stretch as long as the token minimum still counts.
+  Two short wrappers can also delegate to the same new
+  helper when its normalized body matches both former implementations.
+  See [duplicate blocks](README.md#duplicate-blocks)
   for grouping and counting. Cycle identity uses component membership
   across recognized file renames. A different closing line alone has no
   effect. New suppression comments, including `// jeny-ignore-next-line`,
@@ -537,7 +597,12 @@ cannot establish that two programs behave identically.
 ```sh
 ./bin/jeny prune demo --explain
 ./bin/jeny prune demo-after --explain
+./bin/jeny prune src --rule unreferenced --top 10
 ```
+
+Use `--top N` to limit each section of a prune text report, including
+uncertain callers and kept helpers. Counts, JSON and exit status still
+cover every matching result.
 
 In the original snapshot, `retired_rate` has no observed caller. In the
 second snapshot a [historical test](demo-after/rates_test.blood#L3) calls
@@ -551,7 +616,7 @@ handling_fee          -> current_rate
 | Classification | What the evidence supports |
 | --- | --- |
 | `unreferenced` | No observed entry point reaches this private helper. A closed cycle alone does not make it reachable. Check callers outside the scan. |
-| `test-only` | Follow the test path and check whether the behavior is still required. |
+| `test-only` | Tests still need this helper. Jeny keeps it and shows the test path with `--explain`. |
 | `keep` | A production reference reaches the helper. Use `--explain` to see the path, including callbacks. |
 | `unknown` | A possible string lookup, dynamic access or ambiguous definition makes removal advice unreliable. |
 | `unused-import` | The binding appears unused. Verify module side effects before removing an import. |
@@ -561,7 +626,8 @@ Public functions and protected entry points are excluded from private
 removal candidates. The graph tracks production, test and uncertain
 references separately. It stores one shortest path per origin, showing at
 most the last 32 references in a long chain. Private definitions in recognized
-test files are excluded from the shortlist.
+test files are excluded from the shortlist. Both `keep` and `test-only`
+count toward `summary.kept`. Neither triggers `--fail-on-findings`.
 
 Jeny recognizes Blood test blocks, Rust test attributes and `cfg(test)`
 regions, common `test` and `it` calls and test filename conventions. Ordinary

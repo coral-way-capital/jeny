@@ -1,6 +1,8 @@
 namespace jeny
 
-priv fn release_version() -> str { "0.10.0" }
+priv fn release_version() -> str { "0.11.0" }
+
+priv fn banner() -> str { "Jeny ${release_version()}  |  Your favorite code janitor\n" }
 
 // Preserve printable Unicode in the terminal without interpreting control bytes.
 priv fn printable(s: str) -> str {
@@ -10,36 +12,80 @@ priv fn printable(s: str) -> str {
     s.clone()
 }
 
-priv fn show_points(mut out: str, title: str, items: Vec<Decision>) {
+priv fn show_points(mut out: str, title: str, items: Vec<Decision>, top: u64) {
     if items.is_empty() { return }
     out.push("          $title")
     let column = title.len() + 10
-    for d in items {
+    for i in 0..std.num.min(items.len(), top) {
+        let d = items[i]
         let line = "  +${d.points} ${d.token} (L${d.line})"
         if column + line.len() > 98 { out.push("\n          "); column = 10 }
         out.push(line)
         column += line.len()
     }
+    if items.len() > top { out.push("  … ${items.len() - top} more (use --top N or --json)") }
     out.push("\n")
 }
 
-priv fn show_functions(mut out: str, file: FileReport) {
+priv fn show_heading(mut out: str, file: FileReport) {
     out.push("\n${printable(file.path)}  (${file.language})\n")
     if file.functions.is_empty() { out.push("  No functions recognized.\n"); return }
     out.push("    Line    CC   Cog   Lines   Depth   Params   Function\n")
-    for f in file.functions {
-        std.text.push_u64_pad_start(mut out, f.line, 8, std.text.Char(' '))
-        std.text.push_u64_pad_start(mut out, f.complexity, 6, std.text.Char(' '))
-        std.text.push_u64_pad_start(mut out, f.cognitive, 6, std.text.Char(' '))
-        std.text.push_u64_pad_start(mut out, f.lines, 8, std.text.Char(' '))
-        std.text.push_u64_pad_start(mut out, f.depth, 8, std.text.Char(' '))
-        std.text.push_u64_pad_start(mut out, f.parameters, 9, std.text.Char(' '))
-        out.push("   ${printable(f.name)}\n")
-        show_breakdown(mut out, f.breakdown)
-        show_profile(mut out, f)
-        show_points(mut out, "CC    1 entry", f.decisions)
-        show_points(mut out, "Cog   0 base", f.cognitive_decisions)
+}
+
+priv fn show_function(mut out: str, f: Function, top: u64) {
+    std.text.push_u64_pad_start(mut out, f.line, 8, std.text.Char(' '))
+    std.text.push_u64_pad_start(mut out, f.complexity, 6, std.text.Char(' '))
+    std.text.push_u64_pad_start(mut out, f.cognitive, 6, std.text.Char(' '))
+    std.text.push_u64_pad_start(mut out, f.lines, 8, std.text.Char(' '))
+    std.text.push_u64_pad_start(mut out, f.depth, 8, std.text.Char(' '))
+    std.text.push_u64_pad_start(mut out, f.parameters, 9, std.text.Char(' '))
+    out.push("   ${printable(f.name)}\n")
+    show_breakdown(mut out, f.breakdown)
+    show_profile(mut out, f)
+    show_points(mut out, "CC    1 entry", f.decisions, top)
+    show_points(mut out, "Cog   0 base", f.cognitive_decisions, top)
+}
+
+priv fn show_functions(mut out: str, file: FileReport, top: u64) {
+    show_heading(mut out, file)
+    for f in file.functions { show_function(mut out, f, top) }
+}
+
+// When profiles fit, give files with functions priority over empty ones.
+priv fn small_profiles(mut out: str, files: Vec<FileReport>, top: u64) {
+    let slots = top
+    if files.len() > top {
+        for file in files { if !file.functions.is_empty() { slots -= 1 } }
     }
+    for file in files {
+        if file.functions.is_empty() {
+            if slots == 0 { continue }
+            slots -= 1
+        }
+        show_functions(mut out, file, top)
+    }
+    more_details(mut out, files.len(), top, "file")
+}
+
+priv fn detailed_functions(mut out: str, files: Vec<FileReport>, top: u64) {
+    let count: u64 = 0
+    for file in files { count += file.functions.len() }
+    if count <= top {
+        small_profiles(mut out, files, top)
+        return
+    }
+    let order = ranked_functions(files)
+    let previous = std.u64.MAX
+    if !order.is_empty() { out.push("\nFunctions ranked by CC + Cog\n") }
+    for i in 0..std.num.min(top, order.len()) {
+        let key = order[i]
+        let file = files[key.file]
+        if previous != key.file { show_heading(mut out, file) }
+        previous = key.file
+        show_function(mut out, file.functions[key.index], top)
+    }
+    more_details(mut out, order.len(), top, "function")
 }
 
 priv fn show_location(loc: Location) -> str {
@@ -47,25 +93,26 @@ priv fn show_location(loc: Location) -> str {
     if loc.line == loc.end_line { "$path:${loc.line}" } else { "$path:${loc.line}-${loc.end_line}" }
 }
 
-priv fn show_copy(mut out: str, f: Finding, other: Location) {
+priv fn show_copy(mut out: str, f: Finding, other: Location, top: u64) {
     out.push("${show_location(f.location)}  (${f.value} tokens)\n")
     out.push("                        also at ${show_location(other)}\n")
     if !f.renames.is_empty() {
         out.push("                        ")
-        for k in 0..f.renames.len() {
+        for k in 0..std.num.min(f.renames.len(), top) {
             if k > 0 { out.push(", ") }
             let r = f.renames[k]
             out.push("${printable(r.original)} -> ${printable(r.replacement)}")
         }
+        if f.renames.len() > top { out.push("  … ${f.renames.len() - top} more (use --top N or --json)") }
         out.push("\n")
     }
 }
 
-priv fn show_finding(mut out: str, f: Finding) {
+priv fn show_finding(mut out: str, f: Finding, top: u64) {
     out.push("  ")
     std.text.push_pad_end(mut out, f.rule, 22, std.text.Char(' '))
     if f.original is .Some(other) {
-        show_copy(mut out, f, other)
+        show_copy(mut out, f, other, top)
     } else if !f.reason.is_empty() {
         out.push("${show_location(f.location)}  ${printable(f.symbol)}\n")
         out.push("                        ${printable(f.reason)}\n")
@@ -99,19 +146,37 @@ priv fn scan_summary(report: Report, check: bool) -> str {
     out
 }
 
-priv fn render(report: Report, show_all: bool, check: bool, top: u64 = 5, profiles: bool = false) -> str {
+priv fn detailed_scan(mut out: str, report: Report, top: u64) {
+    detailed_functions(mut out, report.files, top)
+    if report.findings.is_empty() { return }
+    out.push("\nFindings\n")
+    if report.findings.len() <= top {
+        for f in report.findings { show_finding(mut out, f, top) }
+        return
+    }
+    let order = ranked_findings(report)
+    for i in 0..top { show_finding(mut out, report.findings[order[i].index], top) }
+    more_details(mut out, order.len(), top, "finding")
+}
+
+priv fn detail_limit(opts: Options) -> u64 {
+    if opts.top_set { return opts.top }
+    if opts.functions { return std.u64.MAX }
+    20
+}
+
+priv fn render(report: Report, opts: Options, check: bool) -> str {
+    let detailed = opts.functions || opts.explain
+    let top = detail_limit(opts)
     let s = report.summary
-    let out = "Jeny 0.10.0  |  Your favorite code janitor\n"
+    let out = banner()
     out.push("${s.files} files   ${s.code_lines} code lines   ${s.functions} functions   max CC ${s.max_complexity}   max Cog ${s.max_cognitive}\n")
-    if report.git is .Some(info) { show_git(mut out, info, report.explain) }
+    if report.git is .Some(info) { show_git(mut out, info, report.explain, top) }
     show_scope(mut out, report.scope)
     show_health(mut out, report.health)
-    show_warnings(mut out, report.warnings, !show_all)
-    if show_all {
-        for file in report.files { show_functions(mut out, file) }
-        if !report.findings.is_empty() { out.push("\nFindings\n") }
-        for f in report.findings { show_finding(mut out, f) }
-    } else { brief_scan(mut out, report, top, profiles) }
+    show_warnings(mut out, report.warnings, !detailed, top)
+    if detailed { detailed_scan(mut out, report, top) }
+    else { brief_scan(mut out, report, opts.top, opts.metrics && opts.filters.rules.is_empty()) }
     if report.ai is .Some(ai) { out.push(show_ai(ai)) }
     if !report.duplicates_enabled { out.push("\nDuplicate detection disabled.\n") }
     show_suppressed(mut out, report.summary.suppressed)
@@ -135,7 +200,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Un
         return 0
     }
     if args[0] == "--version" || args[0] == "-V" {
-        std.sys.Stdio.write_out("jeny 0.10.0\n")?
+        std.sys.Stdio.write_out("jeny ${release_version()}\n")?
         return 0
     }
     let parsed = parse_options(args)
@@ -144,7 +209,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Un
         return 2
     }
     let .Ok(opts) = parsed else { return 2 }
-    run_scan(opts)?
+    run_scan(move opts)?
 }
 
 priv fn incomplete_ai() -> AiReport {
@@ -199,8 +264,9 @@ priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys
         let before = analyze_project(original)
         return reviewed(before, analysis, opts)
     }
-    let result = if opts.command is .Prune { prune(mut analysis) } else { improve(analysis) }
+    let result = if opts.command is .Prune { prune(mut analysis, filtered(opts.filters)) } else { improve(analysis) }
     filter_advice(mut result, analysis, opts.filters)
+    if !opts.explain { result.kept.clear() }
     if wants_ai(opts.ai) {
         let notes = if result.warnings.is_empty() {
             local_notes(advice_packet(analysis, result, opts.ai), opts)
@@ -214,15 +280,16 @@ priv fn advisory_command(cmd: Command) -> bool {
     cmd is .Improve | .Review | .Prune | .Coupling | .Drift | .Hotspots | .Next
 }
 
-priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_scan(move opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.command is .Verify { return emit_batch(verify_task(opts), opts)? }
     if opts.git.incremental {
-        let scan = incremental(opts)
+        let scan = incremental(mut opts)
         return finish_command(mut scan, opts)?
     }
     if !(opts.git.mode is .Off) { return emit_outcome(git_review(opts), opts)? }
     let analysis = analyze_project(opts)
     if opts.command is .Fix { return emit_batch(fix_tasks(analysis, opts), opts)? }
+    filter_roots(mut opts, analysis.report.root)
     finish_command(mut analysis, opts)?
 }
 
@@ -253,8 +320,7 @@ priv fn emit_report(report: Report, opts: Options) -> u8 needs { std.sys.Stdio }
     if opts.json {
         write_json(std.json.encode(report))?
     } else {
-        let profiles = opts.metrics && opts.filters.rules.is_empty()
-        std.sys.Stdio.write_out(render(report, opts.functions || opts.explain, check, opts.top, profiles))?
+        std.sys.Stdio.write_out(render(report, opts, check))?
     }
     status(report, check)
 }
@@ -262,7 +328,7 @@ priv fn emit_report(report: Report, opts: Options) -> u8 needs { std.sys.Stdio }
 test "report output preserves evidence and escapes control characters" {
     let report = Report { limits: Limits {}, duplicates_enabled: true }
     warn(mut report, "a\nb", "skipped")
-    assert render(report, false, false).contains("a\\nb")
+    assert render(report, Options {}, false).contains("a\\nb")
     assert status(report, false) == 2
     assert std.json.encode(report).contains("warnings")
 }

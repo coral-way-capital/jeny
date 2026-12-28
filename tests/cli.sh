@@ -28,8 +28,9 @@ contains() {
 }
 
 expect_status 0 --version
-contains 'jeny 0.10.0'
+printf '%s\n' 'jeny 0.11.0' | cmp - "$tmp/out"
 expect_status 0 --help
+contains 'Jeny 0.11.0'
 contains 'Your favorite code janitor'
 contains 'antigravity (agy)'
 expect_status 0 next demo --agent agy --json
@@ -39,6 +40,7 @@ contains 'built-in finish'
 expect_status 2 fix demo --agent agy --json
 contains 'Cannot find agy on PATH'
 expect_status 0 scan examples --functions
+contains 'Jeny 0.11.0'
 contains 'dispatch'
 contains '4 files'
 contains '3 findings'
@@ -50,6 +52,7 @@ contains 'also at checkout.ts'
 expect_status 0 scan examples --explain
 contains '1 entry  +10 match (L2)  +1 if (L4)  +1 && (L4)'
 expect_status 0 scan examples --json --explain
+contains '"version":"0.11.0"'
 contains '"line":2,"token":"match","points":10'
 expect_status 1 check examples --json
 contains '"duplicated_blocks":1'
@@ -105,6 +108,11 @@ contains 'cognitive-complexity'
 expect_status 2 scan demo --max-cognitive -1
 expect_status 2 scan demo --max-cognitive=1000001
 
+# Run the self-check before creating source fixtures in an in-tree TMPDIR.
+expect_status 0 check .
+expect_status 0 check src --json
+contains '"findings":[]'
+
 # Cross-file reachability and Rust method resolution must not depend on file order.
 mkdir "$tmp/mixed"
 printf 'namespace inventory\npriv fn count() -> u64 { 1 }\n' > "$tmp/mixed/a.blood"
@@ -127,9 +135,6 @@ contains 'Quality check inconclusive'
 expect_status 2 scan "$tmp/broken.js" --json
 contains '"unused_imports":0'
 contains '"dead_functions":0'
-expect_status 0 check .
-expect_status 0 check src --json
-contains '"findings":[]'
 expect_status 2 scan "$tmp/missing" --json
 contains 'Cannot access scan path'
 expect_status 2 scan "$tmp/first"
@@ -257,8 +262,13 @@ contains 'test "historical fee" -> retired_rate'
 contains 'rates_test.blood:3'
 contains 'handling_fee -> current_rate'
 expect_status 1 prune demo-after --json --fail-on-findings
-contains '"kept":1'
+contains '"kept":2'
+contains '"rule":"unreachable"'
 excludes_text '"rule":"keep"'
+excludes_text '"rule":"test-only"'
+expect_status 0 prune demo-after --rule test-only --json --fail-on-findings
+contains '"kept":1'
+contains '"findings":[]'
 expect_status 0 prune demo --no-dead-code --no-unused-imports --json --fail-on-findings
 contains '"findings":[]'
 expect_status 0 prune demo --no-unused-imports --json
@@ -301,8 +311,8 @@ contains '"focus":"reuse-import'
 expect_status 1 check demo --ai-preview --json
 contains '"command":"check"'
 expect_status 0 prune demo-after --ai-preview --json
-contains 'Only reachable from'
-contains '"path":"rates_test.blood"'
+contains '"focus":"unreachable'
+excludes_text '"path":"rates_test.blood"'
 expect_status 0 explain demo --ai-preview --json
 contains '"command":"explain"'
 expect_status 0 scan examples --ai-preview --json

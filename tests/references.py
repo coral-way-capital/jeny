@@ -87,9 +87,38 @@ qa()
 """)
         self.assert_dead("abandoned")
         self.assertEqual(
-            [f["symbol"] for f in self.report("prune")["findings"] if f["rule"] == "test-only"],
+            [f["symbol"] for f in self.report("prune")["kept"] if f["rule"] == "test-only"],
             ["button"],
         )
+
+    def test_fixture_call_chain_is_retained_but_unused_helpers_are_reported(self):
+        self.write("fixtures/setup.ts", """
+function makeValue() { return 4 }
+const build = () => makeValue()
+function neverUsed() { return false }
+test("build fixture", () => expect(build()).toBe(4))
+""")
+        self.write("verify.js", """
+function validate() { return true }
+it("accepts", () => validate())
+""")
+        result = self.report("prune")
+        self.assertEqual([r["symbol"] for r in result["findings"]], ["neverUsed"])
+        self.assertEqual(result["summary"]["kept"], 3)
+        kept = {r["symbol"]: r for r in result["kept"]}
+        self.assertEqual(set(kept), {"makeValue", "build", "validate"})
+        for row in kept.values():
+            self.assertEqual(row["rule"], "test-only")
+            self.assertIn("Keep", row["reason"])
+            self.assertEqual(row["evidence"][0]["role"], "test")
+        self.assertEqual(kept["makeValue"]["evidence"][1]["detail"], "build -> makeValue")
+        for flags in ((), ("--explain",)):
+            raw = subprocess.check_output(
+                [APP, "prune", ".", "--rule=test-only", "--path=fixtures",
+                 "--fail-on-findings", "--json", *flags], cwd=self.root, timeout=10)
+            scoped = json.loads(raw)
+            self.assertEqual(scoped["summary"]["kept"], 2)
+            self.assertEqual(scoped["findings"], [])
 
     def test_test_helper_after_a_semicolon_free_arrow(self):
         self.write("ui.test.ts", """

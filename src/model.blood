@@ -54,6 +54,7 @@ priv struct Options {
     selector: str = "",
     metrics: bool = false,
     top: u64 = 5,
+    top_set: bool = false,
     filters: Filters = Filters {},
     work: TaskOptions = TaskOptions {},
     days: u64 = 0,
@@ -173,7 +174,7 @@ priv struct Report {
     @std.Json(omit_empty: true)
     ai: Option<AiReport> = .None,
     root: str = ".",
-    version: str = "0.10.0",
+    version: str = release_version(),
     limits: Limits,
     duplicates_enabled: bool,
     checks: Checks = Checks {},

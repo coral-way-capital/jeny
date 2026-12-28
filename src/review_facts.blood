@@ -19,39 +19,112 @@ priv fn body_token(mut rev: Revision, t: Vec<Token>, i: u64) {
     }
 }
 
-priv fn operation_start(t: Vec<Token>, i: u64) -> u64 {
-    if i > 0 && before(t, i) == "}" {
-        let open = t[i - 1].mate
-        if open < i && before(t, open) == "try" { return open + 1 }
-    }
-    if i >= 3 && before(t, i) == "." && t[i - 2].text == ")" {
-        let call = t[i - 2].mate
-        if call > 0 && call < i { return call - 1 }
-    }
-    i
+priv fn receiver_start(t: Vec<Token>, last: u64) -> u64 {
+    let first = last
+    while first >= 2 && before(t, first) == "." && identifier_at(t, first - 2) { first -= 2 }
+    first
 }
 
-// Include the operation being handled, not just the fallback. Moving the
-// same try/catch should not mask a new empty catch around another call.
-priv fn catch_origin(t: Vec<Token>, i: u64) -> u64 {
-    let start = operation_start(t, i)
-    // A guard or return later in the try can change independently.
-    // Identify the operation being attempted, including the callee.
-    let stop = i
-    for k in start..i {
-        if t[k].text == "(" && paired(t, k) && t[k].mate < i {
-            stop = t[k].mate + 1
-            break
+// A destructured value may become a named helper parameter. Treat a
+// simple argument path as one input, keeping calls and literals distinct.
+priv fn input_path_end(t: Vec<Token>, first: u64, stop: u64) -> u64 {
+    if !identifier_at(t, first) || atomic_value(t, first) { return first }
+    let end = first + 1
+    while end + 1 < stop && t[end].text == "." && identifier_at(t, end + 1) { end += 2 }
+    end
+}
+
+// A forwarded option can use shorthand after extraction. Preserve keys
+// and literal values. Leave complex object expressions to the token walk.
+priv fn option_inputs(t: Vec<Token>, open: u64, mut signature: u64) -> u64 {
+    if !paired(t, open) { return open }
+    let close = t[open].mate
+    let fields = std.hash.wyhash("{", signature)
+    let i = open + 1
+    while i < close {
+        if !identifier_at(t, i) { return open }
+        fields = std.hash.wyhash(t[i].text, fields)
+        if word(t, i + 1) == ":" { i += 2 }
+        if atomic_value(t, i) {
+            fields = std.hash.wyhash(t[i].text, fields)
+            i += 1
+        } else {
+            let end = input_path_end(t, i, close)
+            if end == i { return open }
+            fields = std.hash.wyhash("\u{0}input", fields)
+            i = end
+        }
+        if i < close && t[i].text != "," { return open }
+        i += 1
+    }
+    signature = std.hash.wyhash("}", fields)
+    close + 1
+}
+
+priv fn argument_end(t: Vec<Token>, first: u64, stop: u64, mut signature: u64) -> u64 {
+    if before(t, first) != "(" && before(t, first) != "," { return first }
+    if t[first].text == "{" { return option_inputs(t, first, mut signature) }
+    if first >= 2 && before(t, first) == "(" {
+        match t[first - 2].text {
+            "then" | "finally" | "catch" => return first,
+            _ => {},
         }
     }
+    let end = input_path_end(t, first, stop)
+    if end == first || (word(t, end) != ")" && word(t, end) != ",") { return first }
+    signature = std.hash.wyhash("\u{0}input", signature)
+    end
+}
+
+priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
     let signature: u64 = 0
-    for j in start..stop {
+    let j = start
+    while j < stop {
+        let end = argument_end(t, j, stop, mut signature)
+        if end > j { j = end; continue }
         let token = t[j]
+        j += 1
         if token.text == ";" { continue }
-        if token.previous > 0 { signature = std.hash.wyhash("\u{0}local", signature) }
-        else { signature = std.hash.wyhash(token.text, signature) }
+        if token.previous == 0 {
+            signature = std.hash.wyhash(token.text, signature)
+            continue
+        }
+        signature = std.hash.wyhash("\u{0}local", signature)
+        while j + 1 < stop && t[j].text == "." && word(t, j + 2) != "(" { j += 2 }
     }
     signature
+}
+
+priv fn promise_head(t: Vec<Token>, last: u64) -> u64 {
+    if t[last].text != ")" || t[last].mate >= last { return last }
+    let open = t[last].mate
+    if open > 0 && identifier_at(t, open - 1) && !reserved_method(before(t, open)) { return open - 1 }
+    open
+}
+
+priv fn promise_origin(t: Vec<Token>, dot: u64) -> u64 {
+    // Include the operation before a shared .then(...) or .finally(...).
+    let start = promise_head(t, dot - 1)
+    while start >= 2 && (before(t, start) == "." || before(t, start) == "?.") {
+        start = promise_head(t, start - 2)
+    }
+    operation_digest(t, start, dot)
+}
+
+// The same attempted call can be assigned, awaited or returned after a
+// move. Compare the call itself alongside the separate fallback identity.
+priv fn catch_origin(t: Vec<Token>, i: u64) -> u64 {
+    if i >= 2 && (before(t, i) == "." || before(t, i) == "?.") {
+        return promise_origin(t, i - 1)
+    }
+    if before(t, i) != "}" { return 0 }
+    let start = t[i - 1].mate + 1
+    for k in start..i - 1 {
+        if t[k].text != "(" || !identifier_at(t, k - 1) { continue }
+        if reserved_method(t[k - 1].text) { continue }
+        return operation_digest(t, receiver_start(t, k - 1), t[k].mate + 1)
+    }
+    operation_digest(t, start, i)
 }
 
 priv fn review_sites(mut index: ReviewIndex, path: str, t: Vec<Token>) {

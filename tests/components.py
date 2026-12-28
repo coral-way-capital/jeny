@@ -55,9 +55,89 @@ class Components(unittest.TestCase):
         self.assertEqual(modules["d.ts"]["fan_in"], 1)
         self.assertEqual(len(modules["c.ts"]["imports"]), 3)
         self.assertEqual(report["cycle_summary"]["shortest"], [cycle["cycle"]])
-        rendered = self.run_jeny("coupling")
+        rendered = self.run_jeny("coupling", "--explain")
         for sample in ("a.ts:1", "c.ts:2", "c.ts:3", "d.ts:3", "type-only", "value", "dynamic"):
             self.assertIn(sample, rendered)
+
+    def test_separate_components_and_nested_cycles_on_the_same_graph(self):
+        # A one-way link between two cyclic groups cannot join their members.
+        graph = {"a": "c", "b": "dc", "c": "ab", "d": "be",
+                 "e": "f", "f": "ge", "g": "h", "h": "f"}
+        for name, imports in graph.items():
+            self.write(name + ".ts", "".join(f"import './{i}';\n" for i in imports))
+        report = self.report("coupling")
+        groups = {tuple(c["members"]): c for c in report["findings"]}
+        left, right = ("a.ts", "b.ts", "c.ts", "d.ts"), ("e.ts", "f.ts", "g.ts", "h.ts")
+        self.assertEqual(set(groups), {left, right})
+        self.assertEqual(report["cycle_summary"]["cycles"], 2)
+        self.assertEqual(self.report("scan")["health"]["cycles"]["count"], 2)
+        self.assertEqual(groups[left]["cycle"], ["b.ts", "d.ts", "b.ts"])
+        self.assertEqual(groups[left]["nested_cycles"],
+                         [["a.ts", "c.ts", "a.ts"], ["b.ts", "c.ts", "b.ts"]])
+        self.assertIn(["f.ts", "g.ts", "h.ts", "f.ts"], groups[right]["nested_cycles"])
+        self.assertIn("a.ts -> c.ts -> a.ts", self.run_jeny("coupling", "--explain"))
+        # Removing the return edge splits the left group into two components.
+        self.write("c.ts", "import './a';")
+        split = self.report("coupling")
+        self.assertEqual({tuple(c["members"]) for c in split["findings"]},
+                         {("a.ts", "c.ts"), ("b.ts", "d.ts"), right})
+
+    def test_compact_output_and_explicit_module_limits(self):
+        for i in range(120):
+            self.write(f"unit{i:03d}.ts", f"import './unit{(i + 1) % 120:03d}';\n")
+        brief = self.run_jeny("coupling")
+        self.assertLess(len(brief.splitlines()), 20)
+        self.assertIn("1 cycle", brief)
+        self.assertIn("120 members", brief)
+        self.assertIn("--explain", brief)
+        self.assertNotIn("Unresolved", brief)
+        self.assertNotIn("unit119.ts", brief)
+        for extra in ([], ["--explain"]):
+            args = ["coupling", "--top", "2", *extra]
+            text = self.run_jeny(*args)
+            self.assertIn("Unresolved", text)
+            self.assertIn("unit001.ts", text)
+            self.assertNotIn("unit119.ts", text)
+            self.assertIn("118 more", text)
+            self.assertLess(len(text.splitlines()), 35)
+            full = self.report(*args)
+            self.assertEqual(len(full["modules"]), 120)
+            self.assertEqual(len(full["findings"][0]["edges"]), 120)
+        self.assertIn("unit119.ts", self.run_jeny("coupling", "--explain"))
+        self.write("unit119.ts", "export const end = true;")
+        clean = self.run_jeny("coupling")
+        self.assertIn("0 cycles", clean)
+        self.assertNotIn("unit", clean)
+        self.write("unit000.ts", "".join(f"import './unit{i:03d}';\n" for i in range(1, 120)))
+        limited = self.run_jeny("coupling", "--explain", "--top=1")
+        self.assertIn("L1 -> unit001.ts", limited)
+        self.assertNotIn("L2 ->", limited)
+        self.assertIn("118 more", limited)
+
+    def test_literal_return_import_connects_large_groups_without_hiding_a_pair(self):
+        for i in range(362):
+            edges = f"import './node{(i + 1) % 362:03d}';\n"
+            if i == 1:
+                edges += "import './node000';\n"
+            self.write(f"node{i:03d}.ts", edges)
+        self.write("side.ts", "import './peer'; import './node000';")
+        self.write("peer.ts", "import './side';")
+        pair = {"side.ts", "peer.ts"}
+        self.write("node361.ts", "import './node000'; export const load = id => import('./' + id);")
+        separate = self.report("coupling")
+        self.assertEqual(sorted(len(f["members"]) for f in separate["findings"]), [2, 362])
+        for link in ("import(`./side`)", "import('./side', {with: {type: 'json'}})"):
+            self.write("node361.ts", f"import './node000'; export const load = () => {link};")
+            joined = self.report("coupling", "--path=side.ts")
+            group, = joined["findings"]
+            self.assertEqual(len(group["members"]), 364)
+            self.assertTrue(group["runtime_cycle"])
+            self.assertIn(pair, [set(p) for p in group["nested_cycles"]])
+            self.assertTrue(any(e["from"] == "node361.ts" and e["to"] == "side.ts"
+                                and e["dynamic"] for e in group["edges"]))
+            text = self.run_jeny("coupling")
+            self.assertLess(len(text.splitlines()), 20)
+            self.assertIn("peer.ts -> side.ts -> peer.ts", text)
 
     def test_shorter_path_at_a_later_branch(self):
         self.write("a.ts", "import './b'; import './c';")

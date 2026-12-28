@@ -78,6 +78,53 @@ class NextTests(unittest.TestCase):
                     self.assertTrue((self.root / file["path"]).is_file(), file["path"])
                 self.assert_selected(result)
 
+    def test_improve_prefixes_locations_evidence_and_source_copies_once(self):
+        shutil.copytree(ROOT / "demo", self.src)
+        self.assertIn("src/cart.ts:3-13", self.cli("improve", "src"))
+        self.assertIn("src/receipt.js:1-11", self.cli("improve", "src", "--explain"))
+        for path in ("./src/", self.src):
+            data = self.data("improve", path, "--path", "src/cart.ts", "--functions", "--explain")
+            row, = data["findings"]
+            self.assertEqual(row["location"]["path"], str(Path(path) / "cart.ts"))
+            locations = [e["location"] for e in row["evidence"]]
+            for f in data["source_findings"]:
+                locations.append(f["location"])
+                if f["original"]:
+                    locations.append(f["original"])
+            for location in locations + data["files"]:
+                self.assertTrue((self.root / location["path"]).is_file(), location)
+        self.assertIn("src/delivery.rs:1-17", self.cli("improve", "src/delivery.rs"))
+        deep = self.src / ("nested" * 20)
+        deep.mkdir()
+        shutil.copy(ROOT / "demo/delivery.rs", deep)
+        self.assertIn(f"{deep}/delivery.rs:1-17", self.cli("improve", deep))
+
+    def test_filters_select_before_limit_and_preserve_ids_in_both_queues(self):
+        self.src.mkdir()
+        (self.src / "a.ts").write_text("export function busy(x){if (x) return 1; return 0;}")
+        (self.src / "b.ts").write_text("import { unused } from './lib';")
+        args = ["next", "src", "--max-complexity=1"]
+        self.assertIn("--path", self.cli(*args))
+        self.assertIn("--rule", self.cli(*args))
+        full = self.data(*args, "--limit", "10")
+        self.assertIn("--path", full["scope_hint"])
+        self.assertIn("--rule", full["scope_hint"])
+        self.assertEqual([t["rule"] for t in full["tasks"]], ["simplify-function", "unused-import"])
+        for extra in ([], ["--agent", "inkling"]):
+            for scope in (["--path", "src/b.ts"], ["--rule", "unused-import"],
+                          ["--path", "b.ts", "--rule", "unused-import"]):
+                with self.subTest(extra=extra, scope=scope):
+                    result = self.data(*args, *scope, *extra)
+                    self.assertEqual(result["available"], 1)
+                    self.assertEqual(result["filtered_out"], 1)
+                    self.assertNotIn("scope_hint", result)
+                    self.assertEqual(result["tasks"], full["tasks"][1:])
+                    self.assert_selected(result)
+        none = self.data(*args, "--rule", "unused-import", "--path", "src/a.ts", "--fail-on-findings")
+        self.assertEqual(none["filtered_out"], 2)
+        self.assertEqual(none["tasks"], [])
+        self.assertIn("2 outside scope", self.cli(*args, "--path", "missing"))
+
     def test_direct_file_and_parent_relative_paths(self):
         nested = self.src / "shared code"
         nested.mkdir(parents=True)

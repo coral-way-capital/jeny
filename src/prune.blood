@@ -4,6 +4,7 @@ priv struct Paths {
     production: Vec<u64>,
     tests: Vec<u64>,
     unknown: Vec<u64>,
+    include_kept: bool,
 }
 
 // For each origin, retain one shortest observed path. The adjacency lists
@@ -95,9 +96,13 @@ priv fn private_result(g: Provenance, d: Definition, rule: str, reason: str) -> 
 
 priv fn reached(mut out: Outcome, g: Provenance, d: Definition, paths: Paths, report: Report) {
     out.summary.kept += 1
-    if !report.explain { return }
-    let row = private_result(g, d, "keep", "A production entry point can reach this helper.")
-    explain_route(mut row, g, report, paths.production, d.id)
+    if !paths.include_kept { return }
+    let row = if paths.production[d.id] != std.u64.MAX {
+        private_result(g, d, "keep", "A production entry point can reach this helper.")
+    } else {
+        private_result(g, d, "test-only", "Only tests reach this helper in this scan. Keep it while those tests depend on it.")
+    }
+    if paths.production[d.id] != std.u64.MAX { explain_route(mut row, g, report, paths.production, d.id) }
     if paths.tests[d.id] != std.u64.MAX { explain_route(mut row, g, report, paths.tests, d.id) }
     out.kept.push(move row)
 }
@@ -111,9 +116,7 @@ priv fn classify_private(mut out: Outcome, report: Report, g: Provenance, d: Def
         explain_route(mut row, g, report, paths.unknown, d.id)
         out.uncertain.push(move row)
     } else if paths.tests[d.id] != std.u64.MAX {
-        let row = private_result(g, d, "test-only", "Only reachable from tests in this scan. Check whether the tested behavior is still required.")
-        explain_route(mut row, g, report, paths.tests, d.id)
-        out.findings.push(move row)
+        reached(mut out, g, d, paths, report)
     } else {
         let row = private_result(g, d, "unreferenced", "No path from an observed entry point. Check external and dynamic callers before removal.")
         if (try g.incoming.get(d.id)) is .Ok(k) { step_evidence(mut row, g, report, g.steps[k]) }
@@ -121,7 +124,7 @@ priv fn classify_private(mut out: Outcome, report: Report, g: Provenance, d: Def
     }
 }
 
-priv fn classify_groups(mut out: Outcome, report: Report, mut idx: PruneIndex) {
+priv fn classify_groups(mut out: Outcome, report: Report, mut idx: PruneIndex, include_kept: bool) {
     let positions: Map<str, u64> = Map.new()
     for i in 0..report.files.len() { positions.insert_str_view(report.files[i].path, i) }
     resolve_callers(mut idx.callers, report)
@@ -131,6 +134,7 @@ priv fn classify_groups(mut out: Outcome, report: Report, mut idx: PruneIndex) {
         let g = idx.graphs[i]
         let paths = Paths {
             production: traverse(g, .Production), tests: traverse(g, .Test), unknown: traverse(g, .Unknown),
+            include_kept: include_kept,
         }
         for d in g.base.definitions { classify_private(mut out, report, g, d, paths) }
     }
@@ -154,10 +158,11 @@ priv fn cleanup_issue(mut out: Outcome, index: PruneIndex, f: Finding) {
     out.findings.push(move row)
 }
 
-priv fn prune(mut a: Analysis) -> Outcome {
+priv fn prune(mut a: Analysis, scoped: bool = false) -> Outcome {
     let result = outcome(a.report, "prune")
     if !result.warnings.is_empty() { return result }
-    classify_groups(mut result, a.report, mut a.facts.prune)
+    // A path filter can also match a caller on a retained route.
+    classify_groups(mut result, a.report, mut a.facts.prune, a.report.explain || scoped)
     for f in a.report.findings { cleanup_issue(mut result, a.facts.prune, f) }
     result.findings.sort_by { x, y => by_location(x, y) }
     result

@@ -212,9 +212,9 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
-priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>) {
+priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, names: Map<str, str>) {
     if old.conditions.is_empty() { return }
-    let targets = condition_targets(old, new, right, helpers)
+    let targets = condition_targets(old, new, right, helpers, names)
     let previous = condition_index(old.conditions)
     let current = condition_index(targets)
     for a in old.conditions {

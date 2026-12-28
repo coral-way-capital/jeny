@@ -52,8 +52,26 @@ class FunctionMetrics(unittest.TestCase):
         self.assertEqual(helper["violations"], ["cognitive-complexity"])
         self.assertTrue(detail["helper_over_limit"])
         self.assertFalse(detail["after"]["over_limit"])
-        self.assertIn("Helper over limit", self.cli("review", "before", "after", *flags))
+        text = self.cli("review", "before", "after", *flags)
+        self.assertIn("Helper over limit", text)
+        self.assertIn("Next, simplify price at helper.ts:1-6 (cognitive-complexity)", text)
         self.assertFalse(self.review(*flags[:2])["function_metrics"]["helper_over_limit"])
+        self.assertNotIn("Next, ", self.cli("review", "before", "after", *flags[:2]))
+
+    def test_follow_up_names_each_helper_still_over_the_line_limit(self):
+        (self.root / "after/a.ts").write_text(
+            "export function calculate(x) { return price(x) + fee(x) + tax(x); }\n" +
+            BODY.replace("calculate", "price") +
+            "function fee(x){return x/10;}\n" +
+            BODY.replace("calculate", "tax"))
+        args = ("--function=a.ts:calculate", "--max-lines=4")
+        report = self.review(*args)["function_metrics"]
+        self.assertTrue(report["helper_over_limit"])
+        self.assertFalse(report["after"]["over_limit"])
+        text = self.cli("review", "before", "after", *args)
+        self.assertIn("Next, shorten price at a.ts:2-7 from 6 lines to at most 4.", text)
+        self.assertIn("Next, shorten tax at a.ts:9-14 from 6 lines to at most 4.", text)
+        self.assertNotIn("Next, shorten fee", text)
 
     def test_nested_helper_takes_precedence_over_same_name_elsewhere(self):
         (self.root / "after/a.ts").write_text(

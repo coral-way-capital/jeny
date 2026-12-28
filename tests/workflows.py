@@ -185,6 +185,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(data["results"][0]["patch"].encode(), patch)
             target = self.root / ("patched-"+agent)
             shutil.copytree(self.src, target)
+            self.git("init", "-q", cwd=target)
             for args in [["--check"], []]:
                 subprocess.run(["git", "apply", *args, "-"], input=patch, cwd=target, check=True)
             self.assertEqual((target/"cart.ts").read_bytes(), (self.other/"cart.ts").read_bytes())

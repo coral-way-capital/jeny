@@ -239,7 +239,7 @@ priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
     let paths = discover(opts, mut report, mut corpus.facts)
     let prior = report.warnings.len()
     for path in paths { read_source(mut report, mut corpus, path) }
-    if opts.command is .Next { next_warnings(mut report, prior) }
+    if opts.command is .Next | .Improve { display_warnings(mut report, prior) }
     if report.files.is_empty() && report.warnings.is_empty() {
         warn(mut report, opts.root, "No supported source files found.")
     }
@@ -254,7 +254,9 @@ priv fn finish_analysis(mut report: Report, mut corpus: Corpus, opts: Options) {
         let before_count = report.findings.len()
         let pairs: Vec<Region> = []
         report.summary.renamed_blocks = collect_copies(corpus, opts.limits, mut report.findings, mut pairs)
-        corpus.facts.reuse.pairs = move pairs
+        if opts.command is .Review {
+            corpus.facts.review.copies = copy_contents(corpus, pairs, opts.limits)
+        } else { corpus.facts.reuse.pairs = move pairs }
         report.summary.duplicated_blocks = report.findings.len() - before_count
     }
     report.summary.findings = report.findings.len()

@@ -1,5 +1,57 @@
 namespace jeny
 
+priv struct CopyContent {
+    signature: u64,
+    windows: Vec<u64>,
+}
+
+priv struct DelegatedCopy {
+    helper: str,
+    first: u64,
+    last: u64,
+    call: u64,
+    tokens: u64,
+}
+
+// The caller and the newly called helper must first share the old body.
+// A direct wrapper can replace that entire body. A partial extraction
+// accounts for the new call only, leaving the rest to content matching.
+priv fn record_delegation(mut sites: Map<str, Vec<DelegatedCopy>>, old: Revision, wrapper: Revision, helper: Revision, id: str, limits: Limits) {
+    if old.size < limits.min_tokens { return }
+    let name = helper.name.strip_prefix("${wrapper.name}.") ?? helper.name.clone()
+    let .Some(call) = wrapper.arguments.get_view(name) else { return }
+    if call.line == 0 { return }
+    let result = wrapper.result_shape
+    let tokens = call.tokens
+    if result.direct && result.call == name && helper.body == old.body && helper.size == old.size {
+        tokens = std.u64.MAX
+    }
+    let loc = wrapper.location
+    sites.push_entry(loc.path.clone(), DelegatedCopy {
+        helper: id.clone(), first: loc.line, last: loc.end_line, call: call.line, tokens: tokens,
+    })
+}
+
+priv fn wrapper_helper(matches: RevisionMatches, loc: Location) -> Option<DelegatedCopy> {
+    let .Some(sites) = matches.delegations.get_view(loc.path) else { return .None }
+    let helper: Option<DelegatedCopy> = .None
+    for site in sites {
+        if site.first > loc.line || site.last < loc.end_line { continue }
+        if site.call < loc.line || site.call > loc.end_line { continue }
+        if helper.is_some() { return .None }
+        helper = .Some(site.clone())
+    }
+    helper
+}
+
+priv fn shared_delegation(matches: RevisionMatches, f: Finding) -> u64 {
+    let .Some(other) = f.original else { return 0 }
+    let .Some(left) = wrapper_helper(matches, f.location) else { return 0 }
+    let .Some(right) = wrapper_helper(matches, other) else { return 0 }
+    if left.helper != right.helper { return 0 }
+    std.num.min(left.tokens, right.tokens)
+}
+
 // Shared file headers can become the prefix of a maximal match. Changing
 // one import may trim that prefix without changing the duplicated body.
 priv fn import_prefix(t: Vec<Token>) -> u64 {
@@ -21,10 +73,12 @@ priv fn body_start(u: Unit, pos: u64, n: u64) -> u64 {
 // Token IDs are local to a scan. Use token bytes for fixed names and the
 // binding's relative occurrence for renamed locals. A reference outside
 // the matched block is the first use of that name in this block.
-priv fn copy_signature(pool: Corpus, pair: Region) -> u64 {
+priv fn copy_content(pool: Corpus, pair: Region, width: u64) -> CopyContent {
     let names = pool.symbols.keys_view()
     let unit = pool.units[pair.later.file]
-    let signature = std.hash.wyhash(language_name(unit.family), 0)
+    let family = std.hash.wyhash(language_name(unit.family), 0)
+    let signature = family
+    let tokens: Vec<u64> = []
     let start = body_start(unit, pair.later.pos, pair.length)
     for i in start..pair.length {
         let piece = unit.items[pair.later.pos + i]
@@ -32,20 +86,82 @@ priv fn copy_signature(pool: Corpus, pair: Region) -> u64 {
         if start == i && (raw == ";" || raw == "}") { start += 1; continue }
         if piece.previous == 0 {
             signature = std.hash.wyhash(raw, signature)
+            tokens.push(std.hash.wyhash(raw, family))
         } else {
             let gap = std.num.min(piece.previous.to_u64(), i - start + 1)
             signature = std.hash.wyhash("\u{0}${gap}", signature)
+            tokens.push(std.hash.wyhash("\u{0}${std.num.min(gap, width)}", family))
         }
     }
-    signature
+    CopyContent { signature: signature, windows: fragment_windows(tokens, width) }
 }
 
-priv fn remember_copy(mut pairs: Vec<Region>, pool: Corpus, pair: Region) {
-    if pool.facts.command is .Review {
-        let copy = pair
-        copy.signature = copy_signature(pool, pair)
-        pairs.push(copy)
-    } else if reuse_command(pool.facts.command) {
-        pairs.push(pair)
+priv fn copy_contents(pool: Corpus, pairs: Vec<Region>, limits: Limits) -> Vec<CopyContent> {
+    let result: Vec<CopyContent> = []
+    let width = std.num.min(8u64, limits.min_tokens)
+    for pair in pairs { result.push(copy_content(pool, pair, width)) }
+    result
+}
+
+priv fn consume_window(mut counts: Map<u64, u64>, key: u64) -> bool {
+    let n = counts.get(key) ?? 0
+    if n == 0 { return false }
+    counts.insert(key, n - 1)
+    true
+}
+
+priv fn add_windows(mut counts: Map<u64, u64>, windows: Vec<u64>) {
+    for key in windows {
+        let n = counts.get(key) ?? 0
+        counts.insert(key, n + 1)
     }
+}
+
+// Reserve whole matches first. A split can spend disjoint pieces of an
+// earlier copy, but no window can excuse two new occurrences.
+priv fn remaining_windows(a: ReviewIndex, b: ReviewIndex) -> Map<u64, u64> {
+    let whole: Map<u64, u64> = Map.new()
+    let windows: Map<u64, u64> = Map.new()
+    for copy in b.copies {
+        let n = whole.get(copy.signature) ?? 0
+        whole.insert(copy.signature, n + 1)
+    }
+    for copy in a.copies {
+        if consume_window(mut whole, copy.signature) { continue }
+        add_windows(mut windows, copy.windows)
+    }
+    windows
+}
+
+// Count covered tokens, including overlaps only once. A new copy must
+// leave its matching windows available for a later, genuine extraction.
+priv fn retained_fragment(mut counts: Map<u64, u64>, windows: Vec<u64>, minimum: u64, call: u64) -> bool {
+    if windows.is_empty() { return false }
+    let width = std.num.min(8u64, minimum)
+    let total = windows.len() + width - 1
+    let spent: Vec<u64> = []
+    let covered: u64 = 0
+    let end: u64 = 0
+    let longest: u64 = 0
+    for i in 0..windows.len() {
+        if !consume_window(mut counts, windows[i]) { continue }
+        spent.push(windows[i])
+        if i > end { longest = std.num.max(longest, i - end) }
+        covered += i + width - std.num.max(i, end)
+        end = i + width
+    }
+    let retained = total - std.num.min(total / 4, call)
+    if std.num.max(longest, total - end) < minimum && 3 * covered >= 2 * retained { return true }
+    add_windows(mut counts, spent)
+    false
+}
+
+priv fn preserved_copy(mut counts: Map<u64, u64>, b: Analysis, index: u64, matches: RevisionMatches) -> bool {
+    let copies = b.facts.review.copies
+    let offset = b.report.findings.len() - index
+    if offset > copies.len() { return false }
+    let call = shared_delegation(matches, b.report.findings[index])
+    if call == std.u64.MAX { return true }
+    let windows = copies[copies.len() - offset].windows
+    retained_fragment(mut counts, windows, b.report.limits.min_tokens, call)
 }
