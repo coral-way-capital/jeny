@@ -204,6 +204,23 @@ export function finish(job) { return job.catch(() => false); }
                    "function read(raw){try{return parse('constant')}catch{return []}}")
         self.assertEqual(len(self.review("--rule", "new-silent-failure")["findings"]), 1)
 
+    def test_promise_move_keeps_the_chain_and_distinguishes_new_operations(self):
+        self.write("a.ts", """export function run(input) {
+  return fetch(input.url, {method: 'GET', headers: input.headers}).then(parse).catch(() => {});
+}""")
+        self.commit()
+        self.write("a.ts", "export function run(input) { return read(input.url, input.headers); }")
+        body = """export function read(url, headers) {
+  return fetch(url, {method: 'GET', headers}).then(parse).catch(() => {});
+}"""
+        self.write("b.ts", body)
+        self.assertFalse(self.review("--rule=new-silent-failure")["findings"])
+        for text in (body.replace("fetch(", "post("), body.replace("GET", "PUT"),
+                     body.replace("headers}", "body: headers}"), body.replace("then(parse)", "then(show)")):
+            self.write("b.ts", text)
+            row, = self.review("--rule=new-silent-failure", "--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["location"]["path"], "b.ts")
+
     def test_two_same_line_catches_are_consumed_individually_after_extraction(self):
         self.write("a.ts", "export function f(v){try{const x=parse(v)}catch{return null} "
                    "try{const y=send(v)}catch{return null}}")
@@ -229,6 +246,22 @@ export function finish(job) { return job.catch(() => false); }
         row, = self.review()["findings"]
         self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
         self.write("a.ts", "export function run(items){return validate(other.length, prepare(items))}")
+        self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_repeated_calls_forward_only_arguments_that_agree(self):
+        self.write("a.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")
+        self.commit()
+        wrapper = ("export function run(items){return fast ? allowed(items.length, fast()) "
+                   ": allowed(items.length)}")
+        self.write("a.ts", wrapper)
+        helper = "export function allowed(n, options = {}){if(n === 0)return false;return go(options)}"
+        self.write("b.ts", helper)
+        self.assertFalse(self.review()["findings"])
+        self.write("b.ts", helper.replace("===", "!=="))
+        row, = self.review()["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
+        self.write("b.ts", helper)
+        self.write("a.ts", wrapper.replace(": allowed(items.length)", ": allowed(other.length)"))
         self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
     def test_duplicates_with_moving_imports_and_different_origins(self):

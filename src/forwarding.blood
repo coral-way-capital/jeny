@@ -44,14 +44,18 @@ priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
     end - start
 }
 
-// Repeated calls need an unambiguous argument mapping.
+// On repeated calls only positions with the same value path are
+// unambiguous. There is no single call site for clone matching.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     let name = t[i].text
     rev.calls.push(name.clone())
     if !paired(t, i + 1) { return }
-    let call = ForwardedCall {}
-    if !rev.arguments.contains_str(name) {
-        call.names = forwarded_arguments(t, i + 1)
+    let call = ForwardedCall { names: forwarded_arguments(t, i + 1) }
+    if rev.arguments.get_view(name) is .Some(prior) {
+        for k in 0..call.names.len() {
+            if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
+        }
+    } else {
         call.line = t[i].line
         call.tokens = invocation_size(t, i)
     }
@@ -60,9 +64,9 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
 
 // Resolve a renamed parameter by position, without changing the operand
 // printed as evidence. Preserve the suffix of simple paths such as xs.len.
-priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>) -> str {
-    if inputs.len() != names.len() { return operand.clone() }
-    for i in 0..inputs.len() {
+priv fn forwarded_operand(operand: str, inputs: Vec<InputUse>, names: Vec<str>, call: bool = false) -> str {
+    if !call && inputs.len() != names.len() { return operand.clone() }
+    for i in 0..std.num.min(inputs.len(), names.len()) {
         let name = inputs[i].name
         if names[i].is_empty() { continue }
         if operand == name || operand.starts_with("${name}.") {
@@ -87,7 +91,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
         for c in helper.conditions {
             let name = c.operand.clone()
             if new.arguments.get_view(callee) is .Some(call) {
-                name = forwarded_operand(c.operand, helper.inputs, call.names)
+                name = forwarded_operand(c.operand, helper.inputs, call.names, true)
             }
             let target = c.clone()
             target.alias = forwarded_operand(name, new.inputs, names)
