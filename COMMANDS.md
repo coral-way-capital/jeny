@@ -247,7 +247,12 @@ A zero count costs zero points.
 | `cycles` | Cyclic dependency components, including type-only groups | 15 | 3 |
 
 `score` is numeric. `health` records `code_lines` and each component's
-`count` and `penalty`. Review adds `before_score` and `before_health`.
+`count`, `penalty` and `max_penalty`. The `saturation_percent` is the
+percentage of the maximum penalty already charged. At 90% or more,
+`near_saturation` is true and text reports mark the component as near
+its cap. At that point a small reduction in findings has little effect
+on the score. Compare the counts as well as the penalties.
+Review adds `before_score` and `before_health`.
 These describe complete snapshots before report filters or changed-file
 selection. Exclusions, disabled checks, thresholds and rule exceptions
 can affect comparisons. Suppressed scan findings and suppression notices

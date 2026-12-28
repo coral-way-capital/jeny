@@ -4,6 +4,9 @@ namespace jeny
 priv struct HealthPart {
     count: u64,
     penalty: f64,
+    max_penalty: f64,
+    saturation_percent: f64,
+    near_saturation: bool,
 }
 
 @derive(std.Json)
@@ -28,6 +31,16 @@ priv fn points(value: u64) -> f64 {
     value.to_f64() / 100.0
 }
 
+priv fn health_part(weight: u64, count: u64, scale: u64, half: u64, mut lost: u64) -> HealthPart {
+    let cost = health_cost(weight, count * scale, half)
+    lost += cost
+    HealthPart {
+        count: count, penalty: points(cost), max_penalty: points(weight),
+        saturation_percent: points((10000 * cost + weight / 2) / weight),
+        near_saturation: 10 * cost >= 9 * weight,
+    }
+}
+
 priv fn health(a: Analysis, g: ModuleGraph) -> Health {
     let metrics: u64 = 0
     let duplicates: u64 = 0
@@ -40,16 +53,14 @@ priv fn health(a: Analysis, g: ModuleGraph) -> Health {
     }
     let lines = a.report.summary.code_lines
     let cycles = cycle_count(g, components(g))
-    let m = health_cost(3000, metrics * 1000, lines * 10)
-    let d = health_cost(2500, duplicates * 1000, lines * 5)
-    let o = health_cost(3000, other * 1000, lines * 10)
-    let c = health_cost(1500, cycles, 3)
+    let lost: u64 = 0
+    let m = health_part(3000, metrics, 1000, lines * 10, mut lost)
+    let d = health_part(2500, duplicates, 1000, lines * 5, mut lost)
+    let o = health_part(3000, other, 1000, lines * 10, mut lost)
+    let c = health_part(1500, cycles, 1, 3, mut lost)
     Health {
-        code_lines: lines, score: points(10000 - m - d - o - c),
-        metrics: HealthPart { count: metrics, penalty: points(m) },
-        duplicates: HealthPart { count: duplicates, penalty: points(d) },
-        other: HealthPart { count: other, penalty: points(o) },
-        cycles: HealthPart { count: cycles, penalty: points(c) },
+        code_lines: lines, score: points(10000 - lost),
+        metrics: m, duplicates: d, other: o, cycles: c,
     }
 }
 
@@ -74,11 +85,18 @@ priv fn score_review(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGra
     out.health = .Some(move new)
 }
 
+priv fn saturation(part: HealthPart) -> str {
+    if part.near_saturation { return "${part.saturation_percent}% (near cap)" }
+    "${part.saturation_percent}%"
+}
+
 priv fn show_health(mut out: str, value: Option<Health>, label: str = "") {
     let .Some(h) = value else { return }
     out.push("Health${label}   ${h.score}/100   Full scan of ${h.code_lines} code lines\n")
     out.push("  Points lost   metrics ${h.metrics.penalty}   duplicates ${h.duplicates.penalty}")
     out.push("   other ${h.other.penalty}   cycles ${h.cycles.penalty}\n")
+    out.push("  Penalty saturation   metrics ${saturation(h.metrics)}   duplicates ${saturation(h.duplicates)}")
+    out.push("   other ${saturation(h.other)}   cycles ${saturation(h.cycles)}\n")
 }
 
 test "score contributions saturate at their weight and round to hundredths" {
@@ -86,4 +104,10 @@ test "score contributions saturate at their weight and round to hundredths" {
     assert health_cost(3000, 10000, 10000) == 1500
     assert health_cost(2500, 1000, 5000) == 417
     assert health_cost(1500, 100000, 3) == 1500
+    let lost: u64 = 0
+    let half = health_part(3000, 1, 1000, 1000, mut lost)
+    assert half.saturation_percent == 50.0 && !half.near_saturation
+    let high = health_part(3000, 9, 1000, 1000, mut lost)
+    assert high.saturation_percent == 90.0 && high.near_saturation
+    assert lost == 4200
 }

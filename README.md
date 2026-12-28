@@ -100,6 +100,7 @@ matching results, including those beyond the text limit.
 
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.
+Penalty saturation shows how close each component is to its cap.
 Review shows both snapshots. Use the same settings when comparing scores.
 The [score formula and filters](COMMANDS.md#summaries-and-health)
 explain the numbers and how to narrow the report.

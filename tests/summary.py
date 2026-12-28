@@ -38,11 +38,30 @@ class Summary(unittest.TestCase):
         h = out["health"]
         self.assertEqual(h["cycles"]["count"], 1)
         self.assertEqual(h["cycles"]["penalty"], 3.75)
+        self.assertEqual(h["cycles"]["max_penalty"], 15)
+        self.assertEqual(h["cycles"]["saturation_percent"], 25)
+        self.assertFalse(h["cycles"]["near_saturation"])
         self.assertEqual(h["other"]["count"], 1)
         self.assertAlmostEqual(out["score"], 100 - sum(h[k]["penalty"] for k in ("metrics", "duplicates", "other", "cycles")))
         for command in ("metrics", "improve", "scan"):
             self.assertEqual(out["score"], self.data(command, "--path", "a.ts")["score"])
             self.assertIn("Health", self.cli(command))
+
+    def test_health_identifies_saturation_without_changing_the_score(self):
+        self.many()
+        args = ("scan", "--max-complexity=1", "--no-duplicates")
+        data = self.data(*args)
+        part = data["health"]["metrics"]
+        self.assertEqual(part["count"], 251)
+        self.assertEqual(part["penalty"], 29.7)
+        self.assertEqual(part["max_penalty"], 30)
+        self.assertEqual(part["saturation_percent"], 99)
+        self.assertTrue(part["near_saturation"])
+        self.assertEqual(data["score"], 70.3)
+        self.assertIn("Penalty saturation   metrics 99.0% (near cap)", self.cli(*args))
+        for name in ("duplicates", "cycles", "other"):
+            self.assertFalse(data["health"][name]["near_saturation"])
+        self.assertEqual(self.data(*args, "--path", "a.ts")["health"], data["health"])
 
     def test_score_comparison_and_no_false_clean_score_on_error(self):
         for d in ("old", "new"):
@@ -53,6 +72,8 @@ class Summary(unittest.TestCase):
         self.assertEqual(report["before_score"], self.data("scan", "old")["score"])
         self.assertEqual(report["score"], 100)
         self.assertEqual(report["before_health"]["other"]["count"], 1)
+        self.assertTrue(report["before_health"]["other"]["near_saturation"])
+        self.assertEqual(report["health"]["other"]["saturation_percent"], 0)
         self.assertIn("Health", self.cli("review", "old", "new"))
         (self.root / "bug.ts").write_text("function bad(){")
         self.assertNotIn("score", self.data("scan", code=2))
