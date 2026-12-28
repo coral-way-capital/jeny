@@ -1,0 +1,71 @@
+namespace jeny
+
+// Compare the number of issues per symbol and rule. Locations are used
+// only as evidence. A line insertion must not create an extra finding.
+priv fn metric_name_id(path: str, line: u64, name: str) -> str {
+    "${path}\u{0}${line}\u{0}${name}"
+}
+
+priv fn reported_name(index: ReviewIndex, f: Finding) -> str {
+    if f.function.is_empty() { return f.symbol.clone() }
+    let key = metric_name_id(f.location.path, f.location.line, f.function)
+    index.qualified.get_str(key) ?? f.function.clone()
+}
+
+priv fn issue_identity(index: ReviewIndex, f: Finding) -> str {
+    let path = snapshot_path(index, f.location.path)
+    if f.original is .Some(other) {
+        return "copy\u{0}${path}\u{0}${snapshot_path(index, other.path)}"
+    }
+    "${path}\u{0}${f.rule}\u{0}${reported_name(index, f)}"
+}
+
+priv fn new_finding(index: ReviewIndex, f: Finding) -> Insight {
+    let row = Insight {
+        rule: "new-${f.rule}", location: f.location.clone(),
+        symbol: reported_name(index, f), reason: f.reason.clone(),
+    }
+    if metric_rule(f.rule) {
+        row.reason = "${f.rule} is now ${f.value} (limit ${f.threshold}). No comparable violation before."
+    } else if f.original is .Some(source) {
+        row.reason = "An additional ${f.value}-token copy was detected between these paths."
+        cite(mut row, "also after", source, "Matching block")
+    }
+    row
+}
+
+priv fn metric_growth(index: ReviewIndex, a: Finding, b: Finding) -> Insight {
+    let row = Insight {
+        rule: "increased-${b.rule}", location: b.location.clone(), symbol: reported_name(index, b),
+        before: "${a.value}", after: "${b.value}",
+        reason: "${b.rule} increased further above the limit of ${b.threshold}.",
+    }
+    cite(mut row, "before", a.location, "${a.rule} ${a.value}")
+    cite(mut row, "after", b.location, "${b.rule} ${b.value}")
+    row
+}
+
+priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis) {
+    let previous: Map<str, Vec<u64>> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..a.report.findings.len() {
+        let key = issue_identity(a.facts.review, a.report.findings[i])
+        previous.push_entry(move key, i)
+    }
+    for f in b.report.findings {
+        let key = issue_identity(b.facts.review, f)
+        let k = counts.get_str(key) ?? 0
+        counts.insert_str_view(key, k + 1)
+        if previous.get_view(key) is .Some(ids) {
+            if k < ids.len() {
+                let item = a.report.findings[ids[k]]
+                if metric_rule(f.rule) && ids.len() == 1 && f.value > item.value {
+                    out.findings.push(metric_growth(b.facts.review, item, f))
+                }
+                continue
+            }
+        }
+        out.findings.push(new_finding(b.facts.review, f))
+    }
+}
+

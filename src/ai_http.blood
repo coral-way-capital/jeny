@@ -1,0 +1,150 @@
+namespace jeny
+
+// Small, local HTTP/1.1 client for llama-server's non-streaming endpoint.
+// Endpoints are fixed. No URL parsing, redirects, proxies or DNS lookups.
+priv struct ChatHttp {
+    status: u64,
+    body: str,
+}
+
+@derive(Copy)
+priv struct ReplyHead {
+    status: u64,
+    offset: u64,
+    size: u64 = std.u64.MAX,
+}
+
+priv fn local_request(body: str, port: u64) -> str {
+    let host = if port == 0 { "localhost" } else { "127.0.0.1:${port}" }
+    let start = if body.is_empty() { "GET /health" } else { "POST /v1/chat/completions" }
+    let text = "${start} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n"
+    text.push("Accept: application/json\r\nContent-Type: application/json\r\n")
+    text.push("Content-Length: ${body.len()}\r\n\r\n")
+    text.push(body)
+    text
+}
+
+priv fn invalid_http() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "ai-response" }
+}
+
+priv fn response_status(line: str) -> Option<u64> {
+    if !line.starts_with("HTTP/1.1 ") && !line.starts_with("HTTP/1.0 ") { return .None }
+    let fields = line.split(" ")
+    if fields.len() < 2 || fields[1].len() != 3 { return .None }
+    let n = std.num.parse_u64(fields[1]) ?? 0
+    if n < 100 || n >= 600 { return .None }
+    .Some(n)
+}
+
+priv fn parse_head(text: str) -> Option<ReplyHead> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let .Some(status) = response_status(lines[0]) else { return .None }
+    let head = ReplyHead { status: status, offset: text.len() + 4 }
+    for i in 1..lines.len() {
+        let h = lines[i]
+        let .Ok(k) = try h.find(":") else { return .None }
+        let key = std.text.ascii_lower_str(h[0..k].trim())
+        if key == "transfer-encoding" { return .None }
+        if key != "content-length" { continue }
+        if head.size != std.u64.MAX { return .None }
+        head.size = std.num.parse_u64(h[k + 1..].trim()) ?? std.u64.MAX
+        if head.size > 262144 { return .None }
+    }
+    .Some(move head)
+}
+
+priv fn header_of(bytes: std.bytes.Bytes) -> Option<ReplyHead> fails { std.sys.IoError } {
+    let end = std.bytes.find(bytes.view_of(), 0, bytes.len(), "\r\n\r\n")
+    if end > 16384 { fail invalid_http() }
+    if end == bytes.len() { return .None }
+    let .Ok(text) = try bytes.to_str_range(0, end) else { fail invalid_http() }
+    let .Some(head) = parse_head(text) else { fail invalid_http() }
+    .Some(head)
+}
+
+priv fn completed(bytes: std.bytes.Bytes, head: ReplyHead, eof: bool) -> Option<ChatHttp> fails { std.sys.IoError } {
+    let n = bytes.len() - head.offset
+    if n > 262144 { fail invalid_http() }
+    if head.size == std.u64.MAX {
+        if !eof { return .None }
+    } else if n != head.size {
+        if eof || n > head.size { fail invalid_http() }
+        return .None
+    }
+    let .Ok(body) = try bytes.to_str_range(head.offset, bytes.len()) else { fail invalid_http() }
+    .Some(ChatHttp { status: head.status, body: body.clone() })
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "ai" } }
+    deadline - now
+}
+
+priv fn pause_ai(w: std.sys.SignalWatcher, until: u64, interval: u64) needs { std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let wait = std.num.min(interval, remaining(until)?)
+    if std.sys.Signals.wait(w, .Some(wait))?.is_some() {
+        fail std.sys.IoError { kind: .Other { code: 4 }, path: "ai-interrupt" }
+    }
+}
+
+priv fn write_http(fd: std.os.Fd, text: str, w: std.sys.SignalWatcher, until: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let offset: u64 = 0
+    while offset < tx.len() {
+        let _ = remaining(until)?
+        match try std.sys.Net.send_from(fd, tx, offset) {
+            .Ok(n) if n > 0 => offset += n,
+            .Err(e) if e.kind is .WouldBlock => pause_ai(w, until, 20000000)?,
+            .Err(e) => fail e.clone(),
+            _ => fail invalid_http(),
+        }
+    }
+}
+
+priv fn read_reply(bytes: std.bytes.Bytes, mut header: Option<ReplyHead>, eof: bool) -> Option<ChatHttp> fails { std.sys.IoError } {
+    if header.is_none() { header = header_of(bytes)? }
+    if header is .Some(head) { return completed(bytes, head, eof)? }
+    if eof { fail invalid_http() }
+    .None
+}
+
+priv fn read_http(fd: std.os.Fd, w: std.sys.SignalWatcher, until: u64) -> ChatHttp needs { std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let header: Option<ReplyHead> = .None
+    loop {
+        let _ = remaining(until)?
+        let n = match try std.sys.Net.recv_upto(fd, mut bytes, 8192) {
+            .Ok(got) => got,
+            .Err(e) if e.kind is .WouldBlock => { pause_ai(w, until, 30000000)?; continue },
+            .Err(e) => fail e.clone(),
+        }
+        if read_reply(bytes, mut header, n == 0)? is .Some(response) { return response.clone() }
+    }
+}
+
+priv fn exchange(move fd: std.os.Fd, message: str, w: std.sys.SignalWatcher, until: u64) -> ChatHttp needs { std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    write_http(fd, message, w, until)?
+    read_http(fd, w, until)?
+}
+
+test "local chat accepts complete bounded replies and rejects bad framing" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nh")
+    let .Some(head) = header_of(wire)? else { assert false; return }
+    assert completed(wire, head, false)?.is_none()
+    assert (try completed(wire, head, true)).is_err()
+    wire.push_str("ello")
+    let .Some(r) = completed(wire, head, false)? else { assert false; return }
+    assert r.status == 200 && r.body == "hello"
+    assert parse_head("HTTP/1.1 200 OK\r\ncontent-length: 999999").is_none()
+    assert parse_head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6").is_none()
+    assert parse_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked").is_none()
+    assert local_request("{}", 8080).contains("Host: 127.0.0.1:8080")
+}
+

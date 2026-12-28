@@ -1,0 +1,103 @@
+namespace jeny
+
+test "near duplicates show the precise rounding difference, excluding exact copies" {
+    let a = "export function tax(amount) { return Math.round(amount * 0.16); }"
+    let b = "export function vat(value) { return Math.floor(value * 0.16); }"
+    let opts = Options { command: .Drift, limits: Limits { min_tokens: 8, min_lines: 1 } }
+    let report = empty_report(opts)
+    let data = start_corpus(report, opts)
+    analyze(mut report, mut data, "one.ts", .TypeScript, a)
+    analyze(mut report, mut data, "two.js", .JavaScript, a)
+    assert data.facts.drift.results.is_empty()
+    analyze(mut report, mut data, "three.js", .JavaScript, b)
+    assert data.facts.drift.results.len() == 1
+    let row = data.facts.drift.results[0]
+    assert row.before == "round" && row.after == "floor" && row.examples[0] == "104"
+}
+
+test "moving decisions to a helper lowers peak CC while total decisions stay level" {
+    let left = "export function f(x){ if(x) use(x); if(x) use(x); }"
+    let right = "export function f(x){ if(x) use(x); g(x); } function g(x){ if(x) use(x); }"
+    let .Some(w) = change(.JavaScript, left, right).effectiveness else { assert false; return }
+    assert w.redistributed && w.before.decisions == 2 && w.after.decisions == 2
+}
+
+test "graph depth collapses cycles and includes the actual closing edge" {
+    let g = ModuleGraph { nodes: [Vertex { path:"a" }, Vertex { path:"b" }, Vertex { path:"c" }, Vertex { path:"d" }] }
+    add_arc(mut g, 0, 1, 3)
+    add_arc(mut g, 1, 2, 9)
+    add_arc(mut g, 2, 1, 7)
+    add_arc(mut g, 2, 3, 2)
+    let c = components(g)
+    assert c.depth[c.owner[0]] == 2 && c.owner[1] == c.owner[2]
+    let .Some(f) = cycle_finding(g, c, c.owner[1]) else { assert false; return }
+    assert f.location.line == 7 && f.reason.contains("b -> c -> b")
+}
+
+test "silent failures skip handled errors, recognize explicit sentinels and ignored native errors" {
+    let text = "try { run() } catch {} try { send() } catch (e) { return false; } load().catch(() => []); load().catch(e => warn(e));"
+    let r = snapshot(.Scan, .TypeScript, text)
+    assert r.report.findings.len() == 3
+    assert r.report.findings[2].rule == "silent-failure"
+    let rust = "pub fn read() { match value() { Err(_) => {}, Ok(x) => f(x) } }"
+    assert snapshot(.Scan, .Rust, rust).report.findings.len() == 1
+    let good = "try { send() } catch(e) { log(e); return false; }"
+    assert snapshot(.Scan, .JavaScript, good).report.findings.is_empty()
+}
+
+test "changing a forwarded argument is detected even when the old input is still logged" {
+    let r = change(.JavaScript, "function f(x){return send(x)}", "function f(x){log(x);return send(0)}")
+    assert r.findings.len() == 1 && r.findings[0].after.contains("argument 1")
+}
+
+test "lost input in a delegation is detected without a model" {
+    let a = "export function total(cart, discount) { return sum(cart) - discount; }"
+    let b = "export function total(cart, discount) { return shared(cart, 0); }"
+    let r = change(.TypeScript, a, b)
+    assert r.findings.len() == 1 && r.findings[0].rule == "lost-parameter"
+    assert r.findings[0].after.contains("argument 2 is 0")
+    let good = "export function total(cart, discount) { return shared(cart, discount); }"
+    assert change(.TypeScript, a, good).findings.is_empty()
+    assert change(.JavaScript, "function a(x){return x;}", "function a(x){return () => x;}").findings.is_empty()
+}
+
+test "lost inputs respect lexical shadows and native parameters" {
+    for lang in [Language.Rust, Language.Blood] {
+        let r = change(lang, "fn calc(input: u64) { input }", "fn calc(input: u64) { 0 }")
+        assert r.findings[0].rule == "lost-parameter"
+    }
+    let r = change(.JavaScript, "const f = x => x", "const f = x => a.map(x => x + 1)")
+    assert r.findings[0].rule == "lost-parameter"
+}
+
+
+test "deleting a previously read input needs review even in private functions" {
+    let a = "function subtotal(items, coupon, tax){return sum(items) - coupon + tax;}"
+    let b = "function subtotal(items, tax){return sum(items) + tax;}"
+    let r = change(.JavaScript, a, b)
+    assert r.findings[0].rule == "lost-parameter" && r.findings[0].before == "reads coupon"
+    let d = change(.Rust, "fn run(x:u64) { call(x) }", "fn run() { call(2) }")
+    assert d.findings[0].rule == "lost-parameter"
+}
+
+test "classify visible operations without attributing callback effects to its parent" {
+    let code = "async function send(x){ const n = x * 3; await fetch(url); db.users.update(n); state.total = n; setTotal(n); use(() => fs.readFile('p')); }"
+    let a = snapshot(.Scan, .TypeScript, code)
+    let functions = a.report.files[0].functions
+    let e = functions[0].effects
+    assert e.calculations == 1 && e.network == 1 && e.database_writes == 1
+    assert e.ui_updates == 1 && e.state_mutations == 1 && effect_groups(e) == 4
+    assert e.filesystem == 0 && functions[1].effects.filesystem == 1
+}
+
+test "lifetime handles captured locals and distinct reassignments" {
+    let code = "export function f(x) {\nlet a = x;\nlet b = a;\na++; a += 2;\nconst k = () => a;\nreturn b + k();\n}"
+    let a = snapshot(.Scan, .TypeScript, code)
+    let f = a.report.files[0].functions[0]
+    assert f.variables.locals == 2 && f.variables.reassigned == 1
+    assert f.variables.peak_live == 2 && f.variables.peak_line == 3
+    assert f.variables.longest_lines == 4
+    let r = snapshot(.Scan, .Rust, "pub fn run() { let mut x = 1; x+=1; log(x); let x = 2; log(x); }")
+    assert r.report.files[0].functions[0].variables.peak_live == 1
+}
+

@@ -1,0 +1,173 @@
+namespace jeny
+
+@derive(Copy)
+priv struct Arc { target: u64, line: u64 }
+
+priv struct Vertex {
+    path: str,
+    edges: Vec<Arc> = [],
+    incoming: Vec<u64> = [],
+    unresolved: u64 = 0,
+}
+
+priv struct ModuleGraph {
+    nodes: Vec<Vertex> = [],
+    ids: Map<str, u64> = Map.new(),
+    seen: Set<str> = Set.new(),
+}
+
+priv fn add_arc(mut g: ModuleGraph, from: u64, to: u64, line: u64) {
+    let key = "${from}/${to}"
+    if g.seen.contains(key) { return }
+    let _ = g.seen.insert(move key)
+    g.nodes[from].edges.push(Arc { target: to, line: line })
+    g.nodes[to].incoming.push(from)
+}
+
+priv fn module_graph(a: Analysis) -> ModuleGraph {
+    let g = ModuleGraph {}
+    let paths: Set<str> = Set.new()
+    for file in a.report.files {
+        let _ = paths.insert_str_view(file.path)
+        g.ids.insert_str_view(file.path, g.nodes.len())
+        g.nodes.push(Vertex { path: file.path.clone() })
+    }
+    let links = a.facts.links
+    for site in links.sites {
+        let .Ok(from) = try g.ids.get_str(site.file) else { continue }
+        let target = resolved_site(paths, links, site) ?? ""
+        let .Ok(to) = try g.ids.get_str(target) else {
+            if !(site.lang is .Blood) { g.nodes[from].unresolved += 1 }
+            continue
+        }
+        if from == to && site.lang is .Blood { continue }
+        add_arc(mut g, from, to, site.line)
+    }
+    g
+}
+
+// Iterative Kosaraju traversal. A large repository never uses the process
+// stack for graph walks. Component IDs are in topological order.
+@derive(Copy)
+priv struct WalkFrame { id: u64, next: u64 = 0 }
+
+priv fn postorder(g: ModuleGraph) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let stack: Vec<WalkFrame> = []
+    let seen = std.Vec.filled<bool>(g.nodes.len(), false)
+    for root in 0..g.nodes.len() {
+        if seen[root] { continue }
+        seen[root] = true
+        stack.push(WalkFrame { id: root })
+        while !stack.is_empty() {
+            let k = stack.len() - 1
+            let frame = stack[k]
+            let node = g.nodes[frame.id]
+            if frame.next == node.edges.len() {
+                order.push(frame.id)
+                let _ = stack.pop() ?? frame
+                continue
+            }
+            let next = node.edges[frame.next].target
+            stack[k].next += 1
+            if seen[next] { continue }
+            seen[next] = true
+            stack.push(WalkFrame { id: next })
+        }
+    }
+    order
+}
+
+priv struct Components {
+    owner: Vec<u64>,
+    members: Vec<Vec<u64>> = [],
+    depth: Vec<u64> = [],
+}
+
+priv fn reverse_walk(g: ModuleGraph, mut c: Components, root: u64) {
+    let id = c.members.len()
+    let todo: Vec<u64> = [root]
+    let group: Vec<u64> = []
+    c.owner[root] = id
+    while !todo.is_empty() {
+        let v = todo.pop() ?? root
+        group.push(v)
+        for next in g.nodes[v].incoming {
+            if c.owner[next] != std.u64.MAX { continue }
+            c.owner[next] = id
+            todo.push(next)
+        }
+    }
+    c.members.push(move group)
+    c.depth.push(0)
+}
+
+priv fn cluster_depth(g: ModuleGraph, c: Components, id: u64) -> u64 {
+    let d: u64 = 0
+    for v in c.members[id] {
+        for edge in g.nodes[v].edges {
+            let child = c.owner[edge.target]
+            if child != id { d = std.num.max(d, c.depth[child] + 1) }
+        }
+    }
+    d
+}
+
+priv fn components(g: ModuleGraph) -> Components {
+    let c = Components { owner: std.Vec.filled<u64>(g.nodes.len(), std.u64.MAX) }
+    let order = postorder(g)
+    while !order.is_empty() {
+        let v = order.pop() ?? 0
+        if c.owner[v] == std.u64.MAX { reverse_walk(g, mut c, v) }
+    }
+    let i = c.members.len()
+    while i > 0 {
+        i -= 1
+        let d = cluster_depth(g, c, i)
+        c.depth[i] = d
+    }
+    c
+}
+
+// A concrete cycle through the group's first vertex, using BFS to avoid
+// reporting unordered group members as though they were a path.
+priv fn cycle_chain(g: ModuleGraph, root: u64, last: u64, prev: Map<u64, u64>) -> str {
+    let chain: Vec<u64> = []
+    let v = last
+    while v != root {
+        chain.push(v)
+        v = prev.get(v) ?? root
+    }
+    let result = g.nodes[root].path.clone()
+    while !chain.is_empty() {
+        let k = chain.pop() ?? root
+        result.push(" -> ${g.nodes[k].path}")
+    }
+    result.push(" -> ${g.nodes[root].path}")
+    result
+}
+
+priv fn cycle_finding(g: ModuleGraph, c: Components, id: u64) -> Option<Insight> {
+    let root = c.members[id][0]
+    let todo: Vec<u64> = [root]
+    let prev: Map<u64, u64> = Map.new()
+    let k: u64 = 0
+    while k < todo.len() {
+        let v = todo[k]
+        k += 1
+        for edge in g.nodes[v].edges {
+            let next = edge.target
+            if c.owner[next] != id { continue }
+            if next == root {
+                let chain = cycle_chain(g, root, v, prev)
+                return .Some(Insight {
+                    rule: "dependency-cycle", location: at_line(g.nodes[v].path, edge.line),
+                    symbol: g.nodes[root].path.clone(), reason: "Import closes a cycle. ${chain}",
+                })
+            }
+            if !prev.contains(next) { prev.insert(next, v); todo.push(next) }
+        }
+    }
+    .None
+}
+

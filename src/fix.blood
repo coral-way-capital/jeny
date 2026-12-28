@@ -1,0 +1,86 @@
+namespace jeny
+
+// Overlay a single edit in memory. Re-read the original file set with
+// digest checks so a concurrent save cannot silently become the baseline.
+priv fn candidate_scan(a: Analysis, target: str, edited: str, opts: Options) -> Analysis needs { std.sys.Fs, std.sys.Process } {
+    let report = empty_report(opts)
+    report.root = a.report.root.clone()
+    let corpus = start_corpus(report, opts)
+    corpus.facts.config = a.facts.config.clone()
+    corpus.facts.review.single = a.facts.review.single
+    for file in a.report.files {
+        let path = file.path
+        let .Some(lang) = language(path) else { continue }
+        let .Some(original) = task_text(a, path) else {
+            warn(mut report, path, "A source file changed during the agent run. Start from a new scan.")
+            break
+        }
+        if path == target { analyze(mut report, mut corpus, path, lang, edited) }
+        else { analyze(mut report, mut corpus, path, lang, original) }
+    }
+    finish_analysis(mut report, mut corpus, opts)
+    Analysis { report: move report, facts: move corpus.facts }
+}
+
+priv fn patch_result(a: Analysis, c: Candidate, w: EditWindow, replacement: str, opts: Options) -> Assessment needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let lines = new_lines(w, replacement)
+    let after = "${w.prefix}${lines}${w.suffix}"
+    if after.len() > 4194304 { return incomplete_task(c.task, "Replacement would exceed the file size limit.") }
+    let b = candidate_scan(a, c.task.location.path, after, opts)
+    let r = static_assessment(a, b, c, w, after, opts)
+    test_candidate(mut r, opts, a, after)
+    if r.status == "static-pass" || r.status == "verified" {
+        r.patch = unified_patch(c.task.location, w, lines)
+    }
+    r
+}
+
+priv fn preview_task(input: EditInput) -> Assessment {
+    let r = assessment(input.task)
+    r.status = "preview"
+    r.reason = "Selected input only. No agent or tests ran."
+    r.preview = .Some(input.clone())
+    r
+}
+
+priv fn edit_one(a: Analysis, c: Candidate, opts: Options) -> Assessment needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix } {
+    let task = c.task
+    let .Some(source) = task_text(a, task.location.path) else { return incomplete_task(task, "The source changed after the scan.") }
+    let .Some(w) = edit_window(source, task.location) else { return incomplete_task(task, "Cannot safely isolate this path or source range.") }
+    let input = edit_input(task, w.original, opts)
+    if !edit_fits(input, opts.work.agent) { return incomplete_task(task, too_large()) }
+    if opts.work.preview { return preview_task(input) }
+    match request_edit(input, opts) {
+        .Err(reason) => incomplete_task(task, reason),
+        .Ok(proposal) => patch_result(a, c, w, proposal, opts),
+    }
+}
+
+priv fn run_selected(mut batch: Batch, a: Analysis, queue: Vec<Candidate>, opts: Options) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix } {
+    let selection = select_edits(a, queue, opts)
+    batch.skipped = selection.skipped
+    if !selection.problem.is_empty() { batch_error(mut batch, selection.problem); return }
+    for i in selection.picks {
+        let result = edit_one(a, queue[i], opts)
+        let stop = result.status == "incomplete"
+        batch.results.push(move result)
+        if stop { break }
+    }
+}
+
+priv fn fix_tasks(a: Analysis, opts: Options) -> Batch needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix } {
+    let b = Batch {
+        command: "fix", root: a.report.root.clone(), version: release_version(),
+        agent: opts.work.agent.clone(), warnings: a.report.warnings.clone(),
+    }
+    if !b.warnings.is_empty() { return b }
+    let queue = candidates(a)
+    b.available = queue.len()
+    for c in queue { if !c.task.manual_reason.is_empty() { b.manual += 1 } }
+    run_selected(mut b, a, queue, opts)
+    if !opts.work.id.is_empty() && b.results.is_empty() && b.warnings.is_empty() {
+        batch_error(mut b, "Unknown or stale task. Repeat next with the same scan root and options.")
+    }
+    b
+}
+

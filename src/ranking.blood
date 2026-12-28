@@ -1,0 +1,114 @@
+namespace jeny
+
+priv fn priority(a: Insight, b: Insight) -> Ordering {
+    if a.rule == "reuse-import" && b.rule != a.rule { return .Less }
+    if b.rule == "reuse-import" && a.rule != b.rule { return .Greater }
+    if a.addresses.len() != b.addresses.len() { return b.addresses.len().cmp(a.addresses.len()) }
+    let x = a.estimated_lines_saved ?? 0
+    let y = b.estimated_lines_saved ?? 0
+    if x != y { return y.cmp(x) }
+    by_location(a, b)
+}
+
+priv fn by_location(a: Insight, b: Insight) -> Ordering {
+    if a.location.path != b.location.path { return std.text.cmp(a.location.path, b.location.path) }
+    if a.location.line != b.location.line { return a.location.line.cmp(b.location.line) }
+    std.text.cmp(a.rule, b.rule)
+}
+
+priv fn metric_rule(rule: str) -> bool {
+    match rule {
+        "complexity" | "cognitive-complexity" | "function-lines" | "nesting" | "parameters" | "live-variables" | "mixed-effects" => true,
+        _ => false,
+    }
+}
+
+priv fn same_function(a: Finding, b: Finding) -> bool {
+    a.function == b.function && a.location.path == b.location.path &&
+        a.location.line == b.location.line && a.location.end_line == b.location.end_line
+}
+
+priv fn largest_decision(mut row: Insight, decisions: Vec<Decision>) {
+    if decisions.is_empty() { return }
+    let k: u64 = 0
+    for i in 1..decisions.len() {
+        if decisions[i].points > decisions[k].points { k = i }
+    }
+    let d = decisions[k]
+    let loc = at_line(row.location.path, d.line)
+    cite(mut row, "decision", loc, "${d.token} adds ${d.points} points here.")
+}
+
+priv fn describe_branch(mut row: Insight, fs: Vec<Function>) {
+    let lo: u64 = 0
+    let hi = fs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if fs[mid].line < row.location.line { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < fs.len() && fs[lo].line == row.location.line {
+        if fs[lo].name == row.symbol {
+            if fs[lo].cognitive_decisions.is_empty() { largest_decision(mut row, fs[lo].decisions) }
+            else { largest_decision(mut row, fs[lo].cognitive_decisions) }
+            return
+        }
+        lo += 1
+    }
+}
+
+priv fn metric_label(rule: str) -> str {
+    match rule {
+        "complexity" => "Cyclomatic complexity",
+        "cognitive-complexity" => "Cognitive complexity",
+        "function-lines" => "Code lines",
+        "nesting" => "Nesting depth",
+        "live-variables" => "Peak live locals",
+        "mixed-effects" => "Operation groups",
+        _ => "Parameters",
+    }
+}
+
+priv fn metric_suggestion(all: Vec<Finding>, first: u64, end: u64) -> Insight {
+    let f = all[first]
+    let row = Insight {
+        rule: "simplify-function", location: f.location.clone(), symbol: f.function.clone(),
+        reason: "Consider extracting a smaller operation.",
+    }
+    let measures: Vec<str> = []
+    for i in first..end {
+        let item = all[i]
+        row.addresses.push(i)
+        if item.rule == "nesting" || item.rule == "cognitive-complexity" {
+            row.reason = "Look for a nested decision that can become a guard clause."
+        } else if item.rule == "live-variables" {
+            row.reason = "Separate stages whose local values do not overlap."
+        } else if item.rule == "mixed-effects" {
+            row.reason = "Isolate calculations from I/O and state updates."
+        } else if item.rule == "parameters" && end == first + 1 {
+            row.reason = "Check whether related parameters belong together."
+        }
+        measures.push("${metric_label(item.rule)} ${item.value} (limit ${item.threshold})")
+    }
+    row.reason = "${std.text.join(measures, ", ")}. ${row.reason}"
+    row
+}
+
+// check_function emits adjacent measurements in the same order as files.
+priv fn suggest_smaller_functions(mut out: Vec<Insight>, report: Report, limit: u64) {
+    let all = report.findings
+    let i: u64 = 0
+    let file: u64 = 0
+    while i < limit {
+        if !metric_rule(all[i].rule) { i += 1; continue }
+        let start = i
+        i += 1
+        while i < limit && metric_rule(all[i].rule) && same_function(all[i], all[start]) { i += 1 }
+        let row = metric_suggestion(all, start, i)
+        if report.explain {
+            while file < report.files.len() && report.files[file].path != row.location.path { file += 1 }
+            if file < report.files.len() { describe_branch(mut row, report.files[file].functions) }
+        }
+        out.push(move row)
+    }
+}
+

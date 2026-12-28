@@ -1,0 +1,244 @@
+namespace jeny
+
+// Drive the real scanner on small in-memory snapshots. The shell suite
+// separately exercises discovery, output formatting and exit codes.
+priv fn snapshot(command: Command, lang: Language, first: str, second: str = "") -> Analysis {
+    let opts = Options { command: command, explain: true, duplicates: false }
+    let pool = Corpus { facts: Facts { command: command } }
+    let r = Report { limits: opts.limits.clone(), duplicates_enabled: false, explain: true }
+    analyze(mut r, mut pool, "first", lang, first)
+    if !second.is_empty() { analyze(mut r, mut pool, "second", lang, second) }
+    finish_analysis(mut r, mut pool, opts)
+    Analysis { report: move r, facts: move pool.facts }
+}
+
+priv fn change(lang: Language, left: str, right: str) -> Outcome {
+    let opts = Options { command: .Review, before: "before", root: "after", explain: true, duplicates: false }
+    let a = snapshot(.Review, lang, left)
+    let b = snapshot(.Review, lang, right)
+    let r = review(a, b, opts)
+    complete(mut r, mut b.report, opts)
+    r
+}
+
+priv fn cleanup(lang: Language, first: str, second: str = "") -> Outcome {
+    let a = snapshot(.Prune, lang, first, second)
+    let r = prune(mut a)
+    complete(mut r, mut a.report, Options { command: .Prune, explain: true, duplicates: false })
+    r
+}
+
+test "review matches the same source line change in every language without line numbers" {
+    for lang in [Language.Rust, Language.Blood, Language.TypeScript, Language.JavaScript] {
+        let head = if is_web(lang) { "function fee(x)" } else { "fn fee(x: u64)" }
+        let left = "${head} { return x > 25; }"
+        let right = "\n// preamble\n${head} { return x >= 25; }"
+        let out = change(lang, left, right)
+        assert out.summary.findings == 1
+        let f = out.findings[0]
+        assert f.rule == "boundary-change" && f.symbol == "fee"
+        assert f.evidence[0].location.line == 1 && f.location.line == 3
+        assert f.before == "x > 25" && f.after == "x >= 25"
+        assert f.reason.contains("false to true") && f.examples[1] == "25"
+    }
+}
+
+test "review matches by enclosing method and leaves duplicate names unmatched" {
+    let left = "class A { calc(){return x>10} } class B { calc(){return x>25} }"
+    let right = "class B { calc(){return x>=25} } class A { calc(){return x>10} }"
+    let r = change(.TypeScript, left, right)
+    assert r.findings.len() == 1 && r.findings[0].symbol == "B.calc"
+    let a = "fn one(){ if x>1 {} } fn one(){ if x>1 {} }"
+    let b = "fn one(){ if x>=1 {} } fn one(){ if x>1 {} }"
+    let ambiguous = change(.Rust, a, b)
+    assert ambiguous.unmatched.len() == 1 && ambiguous.findings.is_empty()
+}
+
+test "comments, whitespace, strings and nontrivial operands are quiet" {
+    let a = "export function ok(x){ return x > 25; } // x>=25"
+    let b = "export function ok(x) { \n return x /* threshold */ > 25; }"
+    assert change(.JavaScript, a, b).findings.is_empty()
+    for x in ["'x > 25'", "x > 25.2", "40 + x > 25", "f(x) > 25", "x > 25 + n", "x > 99999999999999999999"] {
+        let t = lex(x, .JavaScript).tokens
+        for i in 0..t.len() {
+            if comparison(t[i].text) { assert simple_condition(t, i).is_none() }
+        }
+    }
+}
+
+test "review uses a real witness even when both operators reject equality" {
+    let r = change(.JavaScript, "x => x > 25", "x => x < 25")
+    assert r.findings[0].reason.contains("= 26")
+    let edit = change(.Blood, "fn f() { x >= -1 }", "fn f() { x >= 3 }")
+    assert edit.findings[0].rule == "threshold-change"
+    let removed = change(.Rust, "fn pay() { if x == 0 {return;} work() }", "fn pay(){ work() }")
+    assert removed.findings[0].rule == "guard-removed"
+}
+
+test "review identifies public declaration changes and skips incomplete input" {
+    let api = "namespace a\npub fn read() -> u64 { 1 }"
+    let effect = "namespace a\npub fn read() -> u64 needs { std.sys.Fs } { 1 }"
+    let r = change(.Blood, api, effect)
+    assert r.findings[0].rule == "public-signature"
+    assert r.findings[0].after.contains("needs")
+    let partial = change(.JavaScript, "function x() { return n > 2; }", "function x() { return n >= 2;")
+    assert partial.summary.warnings == 1 && partial.findings.is_empty()
+}
+
+test "prune follows each origin through a private cycle and records its entry" {
+    let pair = "function a(){b()} function b(){a()} "
+    let dead = cleanup(.JavaScript, "${pair}export const api = 1;")
+    assert dead.summary.findings == 2 && dead.findings[0].rule == "unreferenced"
+    let used = cleanup(.JavaScript, "${pair}test('a', () => a()); export function f(){ [1].map(b) }")
+    assert used.summary.kept == 2 && used.findings.is_empty()
+    assert used.kept[0].evidence.len() == 3
+    assert used.kept[0].evidence[0].detail == "f -> b"
+    assert used.kept[0].evidence[2].role == "test"
+    let tested = cleanup(.TypeScript, "${pair}it('b', () => a());")
+    assert tested.findings[1].rule == "test-only"
+    assert tested.findings[1].evidence.len() == 2
+}
+
+test "prune test origins cross files within a Blood namespace" {
+    let original = "namespace rates\npriv fn old(){ lower() } priv fn lower(){} pub fn api(){}"
+    let hist = "namespace rates\ntest \"historic fee\" { old() }"
+    let out = cleanup(.Blood, original, hist)
+    assert out.findings.len() == 2 && out.findings[0].rule == "test-only"
+    assert out.findings[0].evidence[0].location.path == "second"
+    let unrelated = cleanup(.Blood, original, "namespace shop\ntest \"old\" { old() }")
+    assert unrelated.findings[0].rule == "unreferenced"
+}
+
+test "private callbacks, unresolved calls and dynamic registrations get distinct treatment" {
+    let body = "function load(){parse()} function parse(){return 1} "
+    let named = cleanup(.TypeScript, "${body}export const fn = registry['load'];")
+    assert named.summary.uncertain == 2 && named.findings.is_empty()
+    assert named.uncertain[1].evidence[1].detail == "load -> parse"
+    let eval_code = cleanup(.JavaScript, "${body}export function run(code) { eval(code) }")
+    assert eval_code.uncertain.len() == 2
+    let shadowed = cleanup(.JavaScript, "${body}export function f(load){return load()}")
+    assert shadowed.summary.findings == 2
+}
+
+test "Rust test modules and callback references preserve provenance" {
+    let rust = "fn rate() {} fn live(){} pub fn run(){let cb = live;} #[cfg(test)] mod tests { #[test] fn history(){super::rate()} }"
+    let out = cleanup(.Rust, rust)
+    assert out.summary.kept == 1
+    assert out.findings.len() == 1 && out.findings[0].rule == "test-only"
+    assert out.findings[0].evidence[0].detail == "test history -> rate"
+}
+
+test "incomplete scans withhold candidates and ambiguous definitions are uncertain" {
+    let partial = cleanup(.Blood, "namespace a\npriv fn candidate(){}", "namespace a\ntest \"oops\" {")
+    assert partial.warnings.len() == 1 && partial.findings.is_empty()
+    let duplicate = cleanup(.Rust, "fn load() { parse() } fn parse() {}", "fn load(){}")
+    assert duplicate.uncertain.len() == 3 && duplicate.findings.is_empty()
+}
+
+
+test "review flags reduced assertion counts and skips without treating old skips as new" {
+    let rust = "#[test] fn ok(){ assert!(f()); assert_eq!(3, price(1)); }"
+    let less = "#[test] fn ok(){ assert!(f()); }"
+    let ignored = "#[test] #[ignore] fn ok(){ assert!(f()); }"
+    assert change(.Rust, rust, less).findings[0].rule == "fewer-assertions"
+    assert change(.Rust, rust, ignored).findings[0].rule == "test-skipped"
+    assert change(.Rust, ignored, ignored).findings.is_empty()
+    let b = "test \"read\" { assert load() == 25 }"
+    assert change(.Blood, b, "test \"read\" { load() }").findings[0].rule == "fewer-assertions"
+    assert change(.Blood, b, "namespace fees").findings[0].rule == "missing-test"
+}
+
+test "unambiguous JS test matchers must reference the same expression" {
+    let a = "it('fees', () => expect(f(25)).toBe(10));"
+    let b = "it('fees', () => expect(f(25)).toBeDefined());"
+    let c = "it('fees', () => expect(other()).toBeDefined());"
+    let r = change(.TypeScript, a, b)
+    assert r.findings.len() == 1 && r.findings[0].rule == "assertion-changed"
+    assert r.findings[0].before == "expect(f(25)).toBe"
+    assert change(.TypeScript, a, c).findings.is_empty()
+}
+
+test "review compares each existing scan finding once regardless of line shifts" {
+    let old = "import {a} from './x'; export function doIt(){ return 1; log(); }"
+    let shifted = "\n\nimport {a} from './x';\nexport function doIt(){ return 1; log(); }"
+    let extra = "import {a,b} from './x';\nexport function doIt(){ return 1; log(); }"
+    assert change(.TypeScript, old, shifted).findings.is_empty()
+    let r = change(.TypeScript, old, extra)
+    assert r.findings.len() == 1 && r.findings[0].symbol == "b"
+    assert r.findings[0].rule == "new-unused-import"
+    assert change(.TypeScript, extra, old).findings.is_empty()
+}
+
+test "review reports growth over the threshold but ignores improvements" {
+    let a = "export function go(a,b,c,d,e,f,g) { return a }"
+    let b = "export function go(a,b,c,d,e,f,g,h) { return a }"
+    let worse = change(.TypeScript, a, b)
+    assert worse.findings.len() == 2
+    assert worse.findings[1].rule == "increased-parameters"
+    assert change(.TypeScript, b, a).findings.len() == 1
+}
+
+test "review paths, exits and check overrides are explicit" {
+    assert parse_options(["review"]).is_ok()
+    assert parse_options(["review","old"]).is_err()
+    assert parse_options(["review","old","new","third"]).is_err()
+    let .Ok(r) = parse_options(["review","old","--json","new","--fail-on-findings"]) else { assert false; return }
+    assert r.command is .Review && r.json && r.fail_on_findings
+    assert r.before == "old" && r.root == "new" && r.git.mode is .Off
+    let .Ok(p) = parse_options(["prune","--no-unused-imports","--","-dir"]) else { assert false; return }
+    assert p.command is .Prune && !p.duplicates && !p.checks.unused_imports
+}
+
+
+test "review counts only new diagnostic directives in actual comments" {
+    let old = "export const s = '// @ts-ignore';\n// @ts-expect-error\nexport const ok = 1"
+    let new = "// @ts-expect-error explained\n// eslint-disable-next-line only-this\nexport const ok = 1;"
+    let r = change(.TypeScript, old, new)
+    assert r.findings.len() == 1
+    assert r.findings[0].rule == "new-suppression"
+    assert r.findings[0].symbol == "eslint-disable-next-line"
+    assert lex(new, .TypeScript).directives.is_empty()
+}
+
+
+test "literal-first conditions retain the display order and account for reversed operators" {
+    let a = "function f(order){ return 25 < order.weight }"
+    let b = "function f(order){ return 25 <= order.weight }"
+    let same = "function f(order){ return order.weight > 25 }"
+    let changed = change(.JavaScript, a, b)
+    assert changed.findings[0].before == "25 < order.weight"
+    assert changed.findings[0].reason.contains("false to true")
+    assert change(.JavaScript, a, same).findings.is_empty()
+}
+
+test "prune withholds unused imports where eval might access a binding" {
+    let text = "import { old } from './old'; export function run(text){ return eval(text); }"
+    let r = cleanup(.JavaScript, text)
+    assert r.findings.is_empty() && r.uncertain.len() == 1
+    assert r.uncertain[0].symbol == "old"
+}
+
+
+test "template and computed lookups keep uncertain callers off the shortlist" {
+    let head = "function task(){} export function run(x){return "
+    for key in ["registry[`task`]", r#"registry[`ta${x}`]"#, "registry['ta' + x]", "window.registry[x]"] {
+        let out = cleanup(.TypeScript, "${head}${key}; }")
+        assert out.findings.is_empty() && out.uncertain.len() == 1
+    }
+    let rust = cleanup(.Rust, r##"fn task() {} fn main() { find(r#"task"#); }"##)
+    assert rust.uncertain.len() == 1
+}
+
+
+test "decimal separators and suffixes retain source spelling with plain integer witnesses" {
+    let a = "pub fn f(x:u64) -> bool { x > 1_000_u64 }"
+    let b = "pub fn f(x:u64) -> bool { x >= 1_000u64 }"
+    let c = change(.Rust, a, b)
+    assert c.findings.len() == 1
+    assert c.findings[0].before == "x > 1_000_u64"
+    assert c.findings[0].examples[1] == "1000"
+    assert decimal_part("12px").is_empty()
+    assert decimal_part("3.1").is_empty()
+    assert decimal_part("12e5").is_empty()
+}
+

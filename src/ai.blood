@@ -1,0 +1,82 @@
+namespace jeny
+
+// The only model input derived from project data. Paths are relative to
+// the selected trees. The preview renders this same object without inference.
+@derive(std.Json)
+priv struct AiPacket {
+    command: str,
+    intent: str = "",
+    evidence: Vec<AiSnippet> = [],
+    limited: bool = false,
+}
+
+@derive(std.Json)
+priv struct AiSnippet {
+    id: u64,
+    side: str,
+    path: str,
+    first: u64,
+    last: u64,
+    focus: str,
+    code: str,
+}
+
+@derive(std.Json)
+priv struct AiNote {
+    location: Location,
+    side: str,
+    evidence: str,
+    observation: str,
+    next_step: str,
+}
+
+@derive(std.Json)
+priv struct AiReport {
+    status: str,
+    model: str = "inkling-2-mini",
+    sources: u64 = 0,
+    limited: bool = false,
+    notes: Vec<AiNote> = [],
+    @std.Json(omit_empty: true)
+    message: str = "",
+    @std.Json(omit_empty: true)
+    preview: Option<AiPacket> = .None,
+}
+
+priv fn ai_status(packet: AiPacket, status: str, message: str) -> AiReport {
+    AiReport {
+        status: status.clone(), message: message.clone(), sources: packet.evidence.len(),
+        limited: packet.limited,
+    }
+}
+
+priv fn show_preview(mut out: str, packet: AiPacket) {
+    if !packet.intent.is_empty() { out.push("  Goal    ${printable(packet.intent)}\n") }
+    for snippet in packet.evidence {
+        let loc = Location { path: snippet.path.clone(), line: snippet.first, end_line: snippet.last }
+        out.push("\n  #${snippet.id}  ${show_location(loc)}  (${snippet.side})\n")
+        out.push("    ${printable(snippet.focus)}\n")
+        for row in snippet.code.lines() { out.push("    ${printable(row)}\n") }
+    }
+}
+
+priv fn show_ai(note: AiReport) -> str {
+    let out = "\nLocal AI  |  ${note.model}  |  ${note.status}  |  Advisory only\n"
+    if !note.message.is_empty() { out.push("  ${printable(note.message)}\n") }
+    if note.limited { out.push("  Evidence was sampled or shortened.\n") }
+    if note.preview is .Some(packet) {
+        show_preview(mut out, packet)
+        return out
+    }
+    if note.status == "ok" && note.notes.is_empty() {
+        out.push("  No additional notes on the selected excerpts.\n")
+    }
+    for row in note.notes {
+        out.push("\n  ${show_location(row.location)}  (${row.side})\n")
+        out.push("    ${printable(row.evidence)}\n")
+        out.push("    ${printable(row.observation)}\n")
+        out.push("    Next step    ${printable(row.next_step)}\n")
+    }
+    out
+}
+

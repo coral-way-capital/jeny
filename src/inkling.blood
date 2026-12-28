@@ -1,0 +1,148 @@
+namespace jeny
+
+// The on-demand runtime is installed by the user, never selected from
+// project files or a working-directory PATH. No code is passed in argv.
+priv fn inkling_launcher(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let program = std.sys.Env.var_non_empty("JENY_INKLING_SERVER") ?? std.path.join(home, "bin/inkling-server")
+    if !home.starts_with("/") || !program.starts_with("/") { return .None }
+    let .Ok(stat) = try std.sys.Fs.stat(program) else { return .None }
+    if !(stat.kind is .File) { return .None }
+    .Some(program.clone())
+}
+
+priv fn server_command(program: str, home: str, socket: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.cwd = "/"
+    cmd.env = .Some([
+        "PATH=/usr/bin:/bin", "HOME=${home}", "LANG=C.UTF-8",
+        "INKLING_HOST=${socket}", "INKLING_CTX=12288",
+    ])
+    cmd.args = [
+        "--offline", "--no-webui", "--no-warmup", "--cache-ram", "0", "--no-cache-prompt",
+        "--reasoning-effort", "low", "--reasoning-budget", "128",
+    ]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd
+}
+
+priv fn socket_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed("jeny-inkling")
+    let path = "/tmp/jeny-inkling-${seed.0}-${seed.1}"
+    std.sys.Fs.create_dir_mode(path, 448)?
+    path
+}
+
+priv fn remove_socket(dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "runtime.sock")
+    if std.sys.Fs.exists(path) ?? false {
+        if (try std.sys.Fs.remove(path)) is .Err(_) { return }
+    }
+    if (try std.sys.Fs.remove(dir)) is .Err(_) { return }
+}
+
+priv fn stop_inkling(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Only signal the child we created and have not reaped. Always close
+    // the pipes and reap it, including on timeout, cancellation or failure.
+    defer std.sys.IoChild.abort(move child)
+    if (try child.try_wait()) is .Ok(.None) {
+        let pid = child.pid()
+        if pid <= 1 { return }
+        if (try std.sys.Process.kill(pid.to_u64(), 15)) is .Err(_) { return }
+        if (try child.wait_within(1500000000)) is .Err(_) { return }
+    }
+}
+
+priv fn wait_for_inkling(mut child: std.sys.IoChild, socket: str, w: std.sys.SignalWatcher, until: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let ping = local_request("", 0)
+    loop {
+        pause_ai(w, until, 150000000)?
+        if child.try_wait()?.is_some() {
+            fail std.sys.IoError { kind: .UnexpectedEof, path: "ai-start" }
+        }
+        let .Ok(fd) = try std.sys.Unix.connect(socket) else { continue }
+        let reply = exchange(move fd, ping, w, until)?
+        if reply.status == 200 { return }
+        if reply.status != 503 { fail invalid_http() }
+    }
+}
+
+priv fn invoke_inkling(body: str, w: std.sys.SignalWatcher, until: u64) -> ChatHttp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let .Some(program) = inkling_launcher(home) else {
+        fail std.sys.IoError { kind: .NotFound, path: "ai-launcher" }
+    }
+    // A second copy of the same large model can exhaust host memory.
+    // An advisory lock on the existing launcher needs no persistent file.
+    let guard = std.sys.Fs.open(program, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if (try std.sys.Fs.lock(guard, .ExclusiveNonBlocking)) is .Err(_) {
+        fail std.sys.IoError { kind: .WouldBlock, path: "ai-busy" }
+    }
+    let dir = socket_dir()?
+    defer remove_socket(dir)
+    let socket = std.path.join(dir, "runtime.sock")
+    let cmd = server_command(program, home, socket)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    defer stop_inkling(move child)
+    wait_for_inkling(mut child, socket, w, until)?
+    let fd = std.sys.Unix.connect(socket)?
+    exchange(move fd, local_request(body, 0), w, until)?
+}
+
+priv fn end_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    if (try std.sys.Signals.close(move watcher)) is .Err(_) { return }
+}
+
+priv fn request_local(body: str, ai: AiOptions) -> ChatHttp needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + ai.timeout * 1000000000
+    std.sys.Process.ignore_sigpipe()
+    let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer end_watcher(move w)
+    if ai.port == 0 { return invoke_inkling(body, w, until)? }
+    let addr = std.sys.SocketAddr.localhost(ai.port.to_u16())
+    let connect = std.os.Timespec { sec: 1, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(connect))?
+    exchange(move fd, local_request(body, ai.port), w, until)?
+}
+
+priv fn ai_problem(p: AiPacket, port: u64, e: std.sys.IoError) -> AiReport {
+    if e.kind is .TimedOut { return ai_status(p, "timeout", "Local AI timed out. Try a longer --ai-timeout.") }
+    match e.path {
+        "ai-interrupt" => return ai_status(p, "cancelled", "The local AI request was cancelled."),
+        "ai-response" => return invalid_reply(p),
+        "ai-busy" => return ai_status(p, "unavailable", "Could not lock the launcher. Wait for any running Jeny AI review to finish."),
+        "ai-launcher" => return ai_status(p, "unavailable", "Set up ~/bin/inkling-server or use --ai-port 8080 with a running local model."),
+        _ => {},
+    }
+    if port > 0 {
+        return ai_status(p, "unavailable", "Could not complete a local chat request on 127.0.0.1:${port}.")
+    }
+    ai_status(p, "unavailable", "Inkling could not complete the request. Check the launcher, model and available memory.")
+}
+
+priv fn local_notes(p: AiPacket, opts: Options) -> AiReport needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Signals } {
+    let ai = opts.ai
+    if ai.preview {
+        let result = ai_status(p, "preview", "Selected evidence only. No model request was made.")
+        result.preview = .Some(p.clone())
+        return result
+    }
+    if p.evidence.is_empty() {
+        return ai_status(p, "skipped", "No eligible excerpts. No model request was made.")
+    }
+    if !opts.json && std.sys.Stdio.is_tty(2) {
+        std.sys.Stdio.eprintln("Reviewing ${counted(p.evidence.len(), "excerpt")} with local Inkling. Press Ctrl-C to cancel.")
+    }
+    let response = try request_local(chat_body(p), ai)
+    if response is .Err(e) { return ai_problem(p, ai.port, e) }
+    let .Ok(reply) = response else { return invalid_reply(p) }
+    if reply.status != 200 {
+        return ai_status(p, "unavailable", "Local model returned HTTP ${reply.status}. The static report is unchanged.")
+    }
+    parse_notes(p, reply.body)
+}
+

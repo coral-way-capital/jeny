@@ -1,0 +1,8 @@
+{
+  "ignore": [
+    "**/__generated__",
+    "benchmarks/fixtures",
+    "tmp",
+    "showcase/"
+  ]
+}

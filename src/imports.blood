@@ -1,0 +1,300 @@
+namespace jeny
+
+// Only ordinary bindings are candidates. Side-effect imports, re-exports,
+// dynamic loads and Rust globs do not create a single checkable local name.
+priv fn identifier_at(t: Vec<Token>, i: u64) -> bool {
+    i < t.len() && t[i].kind is .Word
+}
+
+priv fn binding_end(s: str) -> bool {
+    s == "," || s == "}"
+}
+
+priv fn web_bindings(t: Vec<Token>, first: u64, end: u64, mut ids: Vec<u64>) {
+    for i in first..end {
+        if !(t[i].kind is .Word) { continue }
+        if i + 1 == end || binding_end(word(t, i + 1)) { ids.push(i) }
+    }
+}
+
+priv fn import_end(t: Vec<Token>, start: u64) -> u64 {
+    let i = start + 1
+    for _ in 0..10 {
+        if i >= t.len() || t[i].kind is .Literal { break }
+        match t[i].text {
+            "from" if i + 1 < t.len() && t[i + 1].kind is .Literal => return i,
+            ";" | "(" | "." | "=" | "import" | "export" => break,
+            _ => {},
+        }
+        i = after_group(t, i)
+    }
+    start
+}
+
+priv fn web_import(t: Vec<Token>, i: u64, mut ids: Vec<u64>) -> u64 {
+    if before(t, i) == "." || before(t, i) == "?." { return i }
+    if word(t, i + 2) == "=" && identifier_at(t, i + 1) {
+        if before(t, i) != "export" { ids.push(i + 1) }
+        return i + 3
+    }
+    let end = import_end(t, i)
+    if end == i { return i }
+    web_bindings(t, i + 1, end, mut ids)
+    end + 2
+}
+
+priv fn star_export(t: Vec<Token>, i: u64) -> bool {
+    word(t, i) == "*" && word(t, i + 1) == "as" && identifier_at(t, i + 2)
+}
+
+// Public export names do not read a local of the same spelling. A re-export
+// from another module does not read either side of the specifier.
+priv fn mark_export_labels(mut t: Vec<Token>, start: u64) {
+    let i = start + 1
+    if word(t, i) == "type" { i += 1 }
+    if star_export(t, i) {
+        t[i + 2].kind = .ExportLabel
+        return
+    }
+    if word(t, i) != "{" || !paired(t, i) { return }
+    let end = t[i].mate
+    let remote = word(t, end + 1) == "from"
+    for k in i + 1..end {
+        if remote || t[k - 1].text == "as" {
+            if t[k].kind is .Word { t[k].kind = .ExportLabel }
+        }
+    }
+}
+
+priv fn common_js(t: Vec<Token>, i: u64, mut ids: Vec<u64>) -> u64 {
+    let start = i + 1
+    let eq = after_group(t, start)
+    if word(t, eq) != "=" || word(t, eq + 1) != "require" { return i }
+    if word(t, eq + 2) != "(" || !paired(t, eq + 2) { return i }
+    if before(t, i) == "export" { return i }
+    if identifier_at(t, start) {
+        ids.push(start)
+    } else if word(t, start) == "{" {
+        simple_destructuring(t, start, mut ids)
+    }
+    eq + 1
+}
+
+priv fn simple_destructuring(t: Vec<Token>, start: u64, mut ids: Vec<u64>) {
+    let i = start + 1
+    while i < t[start].mate {
+        if !identifier_at(t, i) { return }
+        if word(t, i + 1) == ":" { i += 2 }
+        if !identifier_at(t, i) || !binding_end(word(t, i + 1)) { return }
+        ids.push(i)
+        i += 2
+    }
+}
+
+priv fn attributed(t: Vec<Token>, i: u64) -> bool {
+    if before(t, i) != "]" { return false }
+    let open = t[i - 1].mate
+    open < i && before(t, open) == "#"
+}
+
+priv fn rust_public(t: Vec<Token>, i: u64) -> bool {
+    if before(t, i) == "pub" { return true }
+    if before(t, i) != ")" { return false }
+    let open = t[i - 1].mate
+    open < i && before(t, open) == "pub"
+}
+
+priv fn rust_leaf(t: Vec<Token>, i: u64, parents: Vec<u64>, mut ids: Vec<u64>) {
+    if !(t[i].kind is .Word) || t[i].text == "_" { return }
+    let next = word(t, i + 1)
+    if !binding_end(next) && next != ";" { return }
+    if t[i].text != "self" {
+        ids.push(i)
+    } else if !parents.is_empty() {
+        let p = parents[parents.len() - 1]
+        if p >= 2 && t[p - 1].text == "::" && identifier_at(t, p - 2) { ids.push(p - 2) }
+    }
+}
+
+priv fn use_end(t: Vec<Token>, start: u64) -> u64 {
+    let i = start + 1
+    while i < t.len() {
+        match t[i].text {
+            ";" => return i,
+            "::" | "*" | "#" | "{" => {},
+            _ if !(t[i].kind is .Word) => break,
+            "use" => break,
+            _ => {},
+        }
+        i = after_group(t, i)
+    }
+    start
+}
+
+priv fn rust_use(t: Vec<Token>, i: u64, mut ids: Vec<u64>) -> u64 {
+    if rust_public(t, i) || attributed(t, i) { return i }
+    let end = use_end(t, i)
+    if i == end { return i }
+    let parents: Vec<u64> = []
+    for k in i + 1..end {
+        match t[k].text {
+            "{" => parents.push(k),
+            "}" => { let _ = parents.pop() ?? 0 },
+            _ => rust_leaf(t, k, parents, mut ids),
+        }
+    }
+    end + 1
+}
+
+priv fn collect_import(t: Vec<Token>, i: u64, lang: Language, mut ids: Vec<u64>) -> u64 {
+    match t[i].text {
+        "use" if lang is .Rust => rust_use(t, i, mut ids),
+        "import" if is_web(lang) => web_import(t, i, mut ids),
+        "let" | "var" | "const" if is_web(lang) => common_js(t, i, mut ids),
+        _ => i,
+    }
+}
+
+priv fn named_reference(t: Vec<Token>, i: u64) -> bool {
+    if t[i].previous > 0 || !(t[i].kind is .Word) { return false }
+    let prev = before(t, i)
+    if prev == "." || prev == "?." { return false }
+    if (prev == "{" || prev == ",") && word(t, i + 1) == ":" { return false }
+    true
+}
+
+priv fn mark_reference(t: Vec<Token>, i: u64, mut seen: Set<str>) {
+    if t[i].kind is .Markup {
+        let _ = seen.insert_str_view("React")
+        for name in component_names(t[i].text) { let _ = seen.insert_str_view(name) }
+    } else if named_reference(t, i) {
+        let _ = seen.insert_str_view(t[i].text)
+    }
+}
+
+// Traits can enable method syntax without the trait name occurring again.
+// Be conservative around common extension traits and format/IO helpers.
+priv fn implicit_trait(s: str) -> bool {
+    match s {
+        "Read" | "Write" | "Seek" | "BufRead" | "FromStr" | "TryFrom" | "TryInto" |
+        "FromIterator" | "IntoIterator" | "ToString" | "ToOwned" | "Hasher" | "Hash" |
+        "Rng" | "SeedableRng" | "Itertools" | "SliceRandom" => true,
+        _ => s.ends_with("Ext"),
+    }
+}
+
+priv fn unused_bindings(t: Vec<Token>, lang: Language) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if lang is .Blood { return ids }
+    let used: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let end = collect_import(t, i, lang, mut ids)
+        if end > i { i = end; continue }
+        mark_reference(t, i, mut used)
+        i += 1
+    }
+    let result: Vec<u64> = []
+    for k in ids {
+        if used.contains_str(t[k].text) { continue }
+        if lang is .Rust && implicit_trait(imported_name(t, k)) { continue }
+        result.push(k)
+    }
+    result
+}
+
+priv fn report_import(mut report: Report, path: str, name: str, line: u64) {
+    report.summary.unused_imports += 1
+    let loc = Location { path: path.clone(), line: line, end_line: line }
+    report.findings.push(Finding {
+        rule: "unused-import", value: 0, threshold: 0, symbol: name.clone(), location: move loc,
+        reason: "No reference to this import binding in the file.",
+    })
+}
+
+priv fn check_imports(mut report: Report, mut index: TraitIndex, path: str, lang: Language, t: Vec<Token>) {
+    let ids = unused_bindings(t, lang)
+    if lang is .Rust {
+        rust_imports(mut index, path, t, ids)
+    } else {
+        for k in ids { report_import(mut report, path, t[k].text, t[k].line) }
+    }
+}
+
+priv fn import_names(src: str, lang: Language) -> Vec<str> {
+    let x = lex_source(src, lang, is_web(lang))
+    assert !x.incomplete
+    let scopes = find_scopes(x.tokens, lang)
+    mark_bindings(mut x.tokens, scopes, lang)
+    let out: Vec<str> = []
+    for i in unused_bindings(x.tokens, lang) { out.push(x.tokens[i].text.clone()) }
+    out
+}
+
+test "ES module imports distinguish local names, aliases, uses and side effects" {
+    let code = r#"import unused, { first as second, used, unused as thing } from 'm'
+import * as ns from 'another'
+import 'bootstrap'
+export { used }
+const x = import('async')
+ns.open()
+const o = {second: 'second'}
+o.thing = 3; // unused
+"#
+    let ids = import_names(code, .JavaScript)
+    assert ids.len() == 3
+    assert ids[0] == "unused" && ids[1] == "second" && ids[2] == "thing"
+}
+
+test "TS type positions, namespaces in markup and JSX factories count as uses" {
+    let code = r#"import React, { Card as Tile, Hidden } from 'ui'
+import type { Order, Status as State } from 'shop'
+import { type Theme, make } from 'theme'
+import * as UI from 'widgets'
+import path = require('path')
+export const view = (order: Order, theme: Theme) =>
+    <><Tile title={order.id} /><UI.Button>{make(theme)}</UI.Button><span>Hidden</span></>
+"#
+    let ids = import_names(code, .TypeScript)
+    assert ids.len() == 3
+    assert ids[0] == "Hidden" && ids[1] == "State" && ids[2] == "path"
+}
+
+test "CommonJS aliases and unbound require calls" {
+    let code = r#"const { one: keep, two, three: drop } = require('things');
+const fs = require('fs'); require('init'); module.exports = { keep };"#
+    let ids = import_names(code, .JavaScript)
+    assert ids.len() == 3 && ids[0] == "two" && ids[1] == "drop" && ids[2] == "fs"
+}
+
+test "Rust nested paths, named self, globs, trait imports and exports" {
+    let code = r#"use std::{collections::{HashSet as Names, HashMap}, fs::{self, File}, io::Read};
+use lib::prelude::*;
+use lib::Thing as _;
+use something::data::{self as data_module, Item};
+pub use lib::API;
+pub(crate) use lib::Internal;
+#[cfg(test)] use test::Item2;
+fn load(item: Item, m: Names) { let _ = fs::read("x"); }"#
+    let ids = import_names(code, .Rust)
+    assert ids.len() == 3
+    assert ids[0] == "HashMap" && ids[1] == "File" && ids[2] == "data_module"
+}
+
+test "Blood qualified names create no import bindings" {
+    assert import_names("namespace hello\npriv fn f() { std.text.repeat(\"+\", 3) }", .Blood).is_empty()
+}
+
+
+test "only local export names read an import and loop bindings have limited scope" {
+    let code = r#"import { order, before, after, remote, group } from 'one'
+export { before as after }
+export { remote } from 'two'
+export * as group from 'three'
+for (const order of orders) { log(order) }
+log(order)"#
+    let ids = import_names(code, .TypeScript)
+    assert ids.len() == 3
+    assert ids[0] == "after" && ids[1] == "remote" && ids[2] == "group"
+}
+

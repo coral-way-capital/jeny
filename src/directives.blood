@@ -1,0 +1,32 @@
+namespace jeny
+
+// Only actual line comments enter this path. Store the directive name,
+// excluding prose after it, to avoid false changes when explanations move.
+priv struct Directive {
+    line: u64,
+    name: str,
+}
+
+priv fn line_comment(mut r: Reader, s: str) {
+    let first = r.pos + 2
+    skip_line(mut r, s)
+    if !r.watch_directives { return }
+    let text = s[first..r.pos].trim()
+    for name in ["@ts-ignore", "@ts-nocheck", "@ts-expect-error", "eslint-disable-next-line",
+        "eslint-disable-line", "eslint-disable", "biome-ignore", "deno-lint-ignore"] {
+        if !text.starts_with(name) { continue }
+        if text.len() != name.len() && !std.text.is_ascii_space(text.byte(name.len())) { continue }
+        r.result.directives.push(Directive { line: r.line, name: name.clone() })
+        return
+    }
+}
+
+priv fn record_directives(mut report: Report, path: str, directives: Vec<Directive>) {
+    for d in directives {
+        report.findings.push(Finding {
+            rule: "suppression", symbol: d.name.clone(), location: at_line(path, d.line),
+            reason: "An additional diagnostic suppression appeared in this file. Check which warning it covers.",
+            value: 1, threshold: 0,
+        })
+    }
+}

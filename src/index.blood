@@ -1,0 +1,91 @@
+namespace jeny
+
+// Every minimum-length copy contains a complete seed at some multiple of
+// stride in the first file. Search every offset but store only those seeds.
+priv struct Window {
+    limits: Limits,
+    stride: u64,
+    width: u64,
+    factor: u64,
+}
+
+priv struct Index {
+    buckets: Map<u64, Vec<Anchor>> = Map.new(),
+    fingerprint: u64 = 0,
+    renamed: bool = false,
+}
+
+@derive(Copy)
+priv struct Best {
+    length: u64 = 0,
+    pair: Option<Region> = .None,
+}
+
+@overflow(wrap)
+priv fn window(cfg: Limits) -> Window {
+    let stride = std.num.max(1u64, cfg.min_tokens / 2)
+    let width = cfg.min_tokens - stride + 1
+    let factor: u64 = 1
+    for _ in 0..width { factor *= 1000003 }
+    Window { limits: cfg.clone(), stride: stride, width: width, factor: factor }
+}
+
+@overflow(wrap)
+priv fn roll(mut index: Index, u: Unit, win: Window, i: u64) {
+    if i == 0 { index.fingerprint = 0 }
+    index.fingerprint = index.fingerprint * 1000003 + code(u.items[i], index.renamed).to_u64()
+    if i >= win.width {
+        index.fingerprint -= win.factor * code(u.items[i - win.width], index.renamed).to_u64()
+    }
+}
+
+priv fn probe(mut index: Index, units: Vec<Unit>, win: Window, cursor: Anchor, used: u64, mut best: Best) {
+    roll(mut index, units[cursor.file], win, cursor.pos)
+    if cursor.pos + 1 < win.width { return }
+    let here = Anchor { file: cursor.file, pos: cursor.pos + 1 - win.width }
+    let key = index.fingerprint
+    if index.buckets.get_view(key) is .Some(prior) {
+        if here.pos >= used {
+            for a in prior {
+                let .Some(pair) = extend(units, a, here, used, win.limits, index.renamed) else { continue }
+                if pair.length <= best.length { continue }
+                best.length = pair.length
+                best.pair = .Some(pair)
+            }
+        }
+        if prior.len() >= 16 { return }
+    }
+    if here.pos % win.stride == 0 { index.buckets.push_entry(key, here) }
+}
+
+// Preserve exact matches even when a name is local in one file and global
+// in another. Prefer the longer verified copy, with exact matches winning ties.
+priv fn find_duplicates(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>) -> u64 {
+    let pairs: Vec<Region> = []
+    collect_copies(pool, cfg, mut findings, mut pairs)
+}
+
+priv fn collect_copies(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>, mut pairs: Vec<Region>) -> u64 {
+    let win = window(cfg)
+    let exact = Index {}
+    let flexible = Index { renamed: true }
+    let changed: u64 = 0
+    for file in 0..pool.units.len() {
+        let u = pool.units[file]
+        if u.items.len() < cfg.min_tokens { continue }
+        let used: u64 = 0
+        for i in 0..u.items.len() {
+            let cursor = Anchor { file: file, pos: i }
+            let best = Best {}
+            probe(mut exact, pool.units, win, cursor, used, mut best)
+            if pool.renamed { probe(mut flexible, pool.units, win, cursor, used, mut best) }
+            let .Some(raw) = best.pair else { continue }
+            let pair = trim_declaration(pool, raw, cfg)
+            if add_duplicate(mut findings, pool, pair, cfg.min_tokens) { changed += 1 }
+            if reuse_command(pool.facts.command) { pairs.push(pair) }
+            used = pair.later.pos + pair.length
+        }
+    }
+    changed
+}
+

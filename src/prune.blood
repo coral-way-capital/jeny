@@ -1,0 +1,159 @@
+namespace jeny
+
+priv struct Paths {
+    production: Vec<u64>,
+    tests: Vec<u64>,
+    unknown: Vec<u64>,
+}
+
+// For each origin, retain one shortest observed path. The adjacency lists
+// are immutable, so visits from one origin cannot hide the others.
+priv fn traverse(g: Provenance, origin: Origin) -> Vec<u64> {
+    let via = Vec.filled<u64>(g.base.nodes.len(), std.u64.MAX)
+    let queue: Vec<u64> = []
+    for d in g.base.definitions {
+        let start = g.starts.get(entry_key(d.id, origin)) ?? std.u64.MAX
+        if start == std.u64.MAX || via[d.id] != std.u64.MAX { continue }
+        via[d.id] = start
+        queue.push(d.id)
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let id = queue[head]
+        head += 1
+        let .Some(links) = g.outgoing.get_view(id) else { continue }
+        for step in links {
+            let next = g.steps[step].target
+            if via[next] != std.u64.MAX || !g.base.nodes[next].defined { continue }
+            via[next] = step
+            queue.push(next)
+        }
+    }
+    via
+}
+
+priv fn uncertain_roots(mut g: Provenance, indices: Map<str, u64>) {
+    for i in 0..g.base.definitions.len() {
+        let d = g.base.definitions[i]
+        if g.base.nodes[d.id].live {
+            let label = g.labels.ensure_str("Multiple definitions have this name", 0)
+            let file = indices.get_str(d.location.path) ?? 0
+            let site = Step { file: file, line: d.location.line, origin: .Unknown, target: d.id, label: label }
+            remember_step(mut g, site)
+        } else if g.dynamic is .Some(root) {
+            let edge = root
+            edge.target = d.id
+            remember_step(mut g, edge)
+        }
+    }
+}
+
+priv fn step_evidence(mut row: Insight, g: Provenance, report: Report, edge: Step) {
+    let names = g.base.names.keys_view()
+    let to = names[edge.target]
+    let loc = at_line(report.files[edge.file].path, edge.line)
+    if edge.source != std.u64.MAX {
+        cite(mut row, "reference", loc, "${names[edge.source]} -> ${to}")
+        return
+    }
+    let from = g.labels.keys_view()[edge.label]
+    let role = match edge.origin {
+        .Production => "production",
+        .Test => "test",
+        .Unknown => "uncertain",
+    }
+    cite(mut row, role, loc, "${from} -> ${to}")
+}
+
+priv fn explain_route(mut row: Insight, g: Provenance, report: Report, via: Vec<u64>, target: u64) {
+    let reverse: Vec<u64> = []
+    let id = target
+    while id != std.u64.MAX && reverse.len() < 32 {
+        let k = via[id]
+        if k == std.u64.MAX { break }
+        reverse.push(k)
+        id = g.steps[k].source
+    }
+    if id != std.u64.MAX { row.reason.push(" Showing the last 32 references.") }
+    while !reverse.is_empty() {
+        let step = reverse.pop() ?? 0
+        step_evidence(mut row, g, report, g.steps[step])
+    }
+}
+
+priv fn private_result(g: Provenance, d: Definition, rule: str, reason: str) -> Insight {
+    Insight {
+        rule: rule.clone(), location: d.location.clone(), reason: reason.clone(),
+        symbol: g.base.names.keys_view()[d.id].clone(),
+    }
+}
+
+priv fn reached(mut out: Outcome, g: Provenance, d: Definition, paths: Paths, report: Report) {
+    out.summary.kept += 1
+    if !report.explain { return }
+    let row = private_result(g, d, "keep", "A production entry point can reach this helper.")
+    explain_route(mut row, g, report, paths.production, d.id)
+    if paths.tests[d.id] != std.u64.MAX { explain_route(mut row, g, report, paths.tests, d.id) }
+    out.kept.push(move row)
+}
+
+priv fn classify_private(mut out: Outcome, report: Report, g: Provenance, d: Definition, paths: Paths) {
+    if g.test_definitions.contains(d.id) { return }
+    if paths.production[d.id] != std.u64.MAX && !g.base.nodes[d.id].live {
+        reached(mut out, g, d, paths, report)
+    } else if paths.unknown[d.id] != std.u64.MAX {
+        let row = private_result(g, d, "unknown", "A possible caller could not be resolved. Withholding removal advice.")
+        explain_route(mut row, g, report, paths.unknown, d.id)
+        out.uncertain.push(move row)
+    } else if paths.tests[d.id] != std.u64.MAX {
+        let row = private_result(g, d, "test-only", "Only reachable from tests in this scan. Check whether the tested behavior is still required.")
+        explain_route(mut row, g, report, paths.tests, d.id)
+        out.findings.push(move row)
+    } else {
+        let row = private_result(g, d, "unreferenced", "No path from an observed entry point. Check external and dynamic callers before removal.")
+        if (try g.incoming.get(d.id)) is .Ok(k) { step_evidence(mut row, g, report, g.steps[k]) }
+        out.findings.push(move row)
+    }
+}
+
+priv fn classify_groups(mut out: Outcome, report: Report, mut idx: PruneIndex) {
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..report.files.len() { positions.insert_str_view(report.files[i].path, i) }
+    for i in 0..idx.graphs.len() {
+        if idx.graphs[i].base.definitions.is_empty() { continue }
+        uncertain_roots(mut idx.graphs[i], positions)
+        let g = idx.graphs[i]
+        let paths = Paths {
+            production: traverse(g, .Production), tests: traverse(g, .Test), unknown: traverse(g, .Unknown),
+        }
+        for d in g.base.definitions { classify_private(mut out, report, g, d, paths) }
+    }
+}
+
+priv fn cleanup_issue(mut out: Outcome, index: PruneIndex, f: Finding) {
+    if f.rule != "unused-import" && f.rule != "unreachable" { return }
+    let row = Insight {
+        rule: f.rule.clone(), location: f.location.clone(), symbol: f.symbol.clone(), reason: f.reason.clone(),
+    }
+    if f.rule == "unused-import" {
+        if (try index.evaluated.get_str(f.location.path)) is .Ok(line) {
+            row.rule = "unknown"
+            row.reason = "Evaluated code could use this import. Withholding removal advice."
+            cite(mut row, "uncertain", at_line(f.location.path, line), "Potential eval call")
+            out.uncertain.push(move row)
+            return
+        }
+        row.reason.push(" Check module side effects first.")
+    }
+    out.findings.push(move row)
+}
+
+priv fn prune(mut a: Analysis) -> Outcome {
+    let result = outcome(a.report, "prune")
+    if !result.warnings.is_empty() { return result }
+    classify_groups(mut result, a.report, mut a.facts.prune)
+    for f in a.report.findings { cleanup_issue(mut result, a.facts.prune, f) }
+    result.findings.sort_by { x, y => by_location(x, y) }
+    result
+}
+

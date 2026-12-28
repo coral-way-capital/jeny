@@ -1,0 +1,147 @@
+namespace jeny
+
+priv struct TaskOptions {
+    id: str = "",
+    agent: str = "",
+    preview: bool = false,
+    patch: bool = false,
+    timeout: u64 = 0,
+    test_program: str = "",
+    test_args: Vec<str> = [],
+}
+
+priv fn planning(cmd: Command) -> bool {
+    cmd is .Next | .Fix | .Verify
+}
+
+priv fn comparing(cmd: Command) -> bool {
+    cmd is .Review | .Fix | .Verify
+}
+
+priv fn reuse_command(cmd: Command) -> bool {
+    cmd is .Improve || planning(cmd)
+}
+
+priv fn canonical_agent(name: str) -> str {
+    match name {
+        "agy" | "antigravity" => "antigravity",
+        "codex" | "claude" | "inkling" => name.clone(),
+        _ => "",
+    }
+}
+
+priv fn task_value(mut work: TaskOptions, name: str, value: str) -> bool {
+    match name {
+        "--agent" => {
+            work.agent = canonical_agent(value)
+            return !work.agent.is_empty()
+        },
+        "--test" => work.test_program = value.clone(),
+        "--test-arg" => work.test_args.push(value.clone()),
+        "--timeout" => {
+            let seconds = std.num.parse_u64(value) ?? 0
+            if seconds == 0 || seconds > 900 { return false }
+            work.timeout = seconds
+        },
+        "--id" => work.id = value.clone(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn set_count(mut opts: Options, name: str, value: str) -> bool {
+    let num = std.num.parse_u64(value) ?? 0
+    if num == 0 || num > 10000 { return false }
+    if name == "--days" { opts.days = num } else { opts.limit = num }
+    true
+}
+
+priv fn counts_valid(mut opts: Options) -> Option<str> {
+    if opts.command is .Hotspots {
+        if opts.days == 0 { opts.days = 90 }
+        if opts.limit == 0 { opts.limit = 20 }
+        return .None
+    }
+    if opts.days > 0 { return .Some("Only hotspots accepts --days.") }
+    if opts.command is .Next | .Fix {
+        if opts.limit == 0 { opts.limit = 1 }
+        if opts.command is .Fix && opts.limit > 25 { return .Some("Choose at most 25 patches per run.") }
+    } else if opts.limit > 0 { return .Some("--limit requires next, fix or hotspots.") }
+    .None
+}
+
+priv fn patch_flags(opts: Options) -> Option<str> {
+    let w = opts.work
+    if opts.command is .Fix { return edit_flags(w, opts.json) }
+    if w.patch || w.preview { return .Some("--patch and --preview require fix.") }
+    if !w.agent.is_empty() && !(opts.command is .Next) { return .Some("--agent requires next or fix.") }
+    .None
+}
+
+priv fn edit_flags(w: TaskOptions, json: bool) -> Option<str> {
+    if w.agent.is_empty() && !w.preview { return .Some("Choose --agent codex, claude, antigravity (agy) or inkling, or use --preview.") }
+    if w.patch && (w.preview || json) { return .Some("Use --patch alone to print only the accepted diff.") }
+    if w.preview && !w.test_program.is_empty() { return .Some("Preview never runs tests. Remove --test.") }
+    .None
+}
+
+priv fn requested_task(w: TaskOptions) -> bool {
+    !w.id.is_empty() || !w.test_program.is_empty() || w.timeout > 0
+}
+
+priv fn task_flags(opts: Options) -> Option<str> {
+    let w = opts.work
+    if !(opts.command is .Verify | .Fix) {
+        if requested_task(w) {
+            return .Some("Only verify and fix take a task ID, --test or --timeout.")
+        }
+    }
+    if w.test_program.is_empty() && !w.test_args.is_empty() { return .Some("--test-arg requires --test PROGRAM.") }
+    if opts.command is .Verify && w.id.is_empty() { return .Some("Pass the task ID from jeny next.") }
+    if !w.id.is_empty() && !w.id.starts_with("JNY-") { return .Some("Use the JNY-… ID from jeny next.") }
+    patch_flags(opts)
+}
+
+priv fn extra_command(name: str, mut opts: Options) -> bool {
+    match name {
+        "metrics" => { opts.functions = true; opts.command = .Scan },
+        "drift" => {
+            opts.limits.min_lines = 1
+            opts.limits.min_tokens = 8
+            opts.command = .Drift
+        },
+        "coupling" => opts.command = .Coupling,
+        "hotspots" => opts.command = .Hotspots,
+        "next" => opts.command = .Next,
+        "verify" => opts.command = .Verify,
+        "fix" => opts.command = .Fix,
+        _ => return false,
+    }
+    true
+}
+
+priv fn task_ai(mut opts: Options) -> Option<str> {
+    if opts.command is .Fix {
+        if opts.ai.preview { opts.work.preview = true }
+        if opts.ai.enabled { return .Some("Choose an agent for fix. --ai is advisory on other commands.") }
+        if opts.ai.port != 0 && opts.work.agent != "inkling" { return .Some("--ai-port requires --agent inkling.") }
+        if opts.ai.timeout_given { opts.work.timeout = opts.ai.timeout }
+        return .None
+    }
+    if opts.command is .Next { return planning_ai(opts) }
+    return other_ai(opts)
+}
+
+priv fn planning_ai(opts: Options) -> Option<str> {
+    if wants_ai(opts.ai) || opts.ai.port != 0 || opts.ai.timeout_given { return .Some("Use next --agent or fix --preview.") }
+    if opts.work.agent.is_empty() && !opts.ai.intent.is_empty() { return .Some("Use --intent with next --agent.") }
+    .None
+}
+
+priv fn other_ai(opts: Options) -> Option<str> {
+    if planning(opts.command) || opts.command is .Coupling | .Hotspots | .Drift {
+        if wants_ai(opts.ai) { return .Some("Use fix --preview or an advisory scan, review, improve or prune.") }
+    }
+    validate_ai(opts.ai)
+}
+

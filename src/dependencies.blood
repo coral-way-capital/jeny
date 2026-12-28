@@ -1,0 +1,158 @@
+namespace jeny
+
+priv struct ImportSite {
+    file: str,
+    target: str,
+    line: u64,
+    lang: Language,
+}
+
+priv struct ImportTable {
+    sites: Vec<ImportSite> = [],
+    blood: Map<str, str> = Map.new(),
+}
+
+priv fn import_site(mut links: ImportTable, file: str, target: str, line: u64, lang: Language) {
+    links.sites.push(ImportSite { file: file.clone(), target: target.clone(), line: line, lang: lang })
+}
+
+priv fn web_specifier(t: Vec<Token>, i: u64) -> Option<str> {
+    if before(t, i) == "." { return .None }
+    let k = match word(t, i) {
+        "import" if word(t, i + 1) == "(" => i + 2,
+        "require" if word(t, i + 1) == "(" && t[i].previous == 0 => i + 2,
+        "import" | "export" => import_end(t, i) + 1,
+        _ => return .None,
+    }
+    web_literal(t, k)
+}
+
+priv fn web_literal(t: Vec<Token>, k: u64) -> Option<str> {
+    if k >= t.len() || !(t[k].kind is .Literal) { return .None }
+    if before(t, k) == "(" && word(t, k + 1) != ")" { return .None }
+    quoted_text(t[k].text)
+}
+
+priv fn web_links(mut links: ImportTable, file: str, t: Vec<Token>) {
+    let base = std.path.parent(file) ?? ""
+    for i in 0..t.len() {
+        let .Some(name) = web_specifier(t, i) else { continue }
+        if name.starts_with("./") || name.starts_with("../") {
+            import_site(mut links, file, std.path.normalize(std.path.join(base, name)), t[i].line, .TypeScript)
+        } else if name.starts_with("@/") {
+            import_site(mut links, file, name, t[i].line, .TypeScript)
+        }
+    }
+}
+
+priv fn blood_links(mut links: ImportTable, file: str, t: Vec<Token>, scopes: Vec<Scope>) {
+    let ns = blood_namespace(t)
+    let skip: u64 = 0
+    for s in scopes {
+        if s.head < skip { continue }
+        skip = s.last + 1
+        let key = "${ns}.${s.name}"
+        let unique = !links.blood.contains(key)
+        links.blood.insert(move key, if unique { file.clone() } else { "" })
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..t.len() {
+        if !named_reference(t, i) || word(t, i + 1) != "(" || before(t, i) == "fn" { continue }
+        let key = "${ns}.${t[i].text}"
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key.clone())
+        import_site(mut links, file, key, t[i].line, .Blood)
+    }
+}
+
+priv fn crate_root(file: str) -> str {
+    let base = ""
+    for segment in file.split("/") {
+        base = std.path.join(base, segment)
+        if segment == "src" { return base }
+    }
+    ""
+}
+
+priv fn rust_module_dir(file: str) -> str {
+    let name = std.path.file_name(file) ?? ""
+    if name == "lib.rs" || name == "main.rs" || name == "mod.rs" { return std.path.parent(file) ?? "" }
+    file.strip_suffix(".rs") ?? file.clone()
+}
+
+priv fn rust_target(file: str, t: Vec<Token>, first: u64) -> str {
+    let path = rust_module_dir(file)
+    let i = first
+    while identifier_at(t, i) && i - first < 100 {
+        match t[i].text {
+            "crate" => path = crate_root(file),
+            "self" => {},
+            "super" => path = std.path.parent(path) ?? "",
+            _ => path = std.path.join(path, t[i].text),
+        }
+        if word(t, i + 1) != "::" { break }
+        i += 2
+    }
+    path
+}
+
+priv fn rust_links(mut links: ImportTable, file: str, t: Vec<Token>) {
+    for i in 0..t.len() {
+        match t[i].text {
+            "mod" if word(t, i + 2) == ";" => {},
+            "use" if identifier_at(t, i + 1) => {},
+            "crate" | "super" | "self" if word(t, i + 1) == "::" && before(t, i) != "use" => {
+                import_site(mut links, file, rust_target(file, t, i), t[i].line, .Rust)
+                continue
+            },
+            _ => continue,
+        }
+        import_site(mut links, file, rust_target(file, t, i + 1), t[i].line, .Rust)
+    }
+}
+
+priv fn collect_dependencies(mut links: ImportTable, file: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
+    match lang {
+        .Blood => blood_links(mut links, file, t, scopes),
+        .Rust => rust_links(mut links, file, t),
+        _ => web_links(mut links, file, t),
+    }
+}
+
+priv fn resolve_web_file(files: Set<str>, path: str) -> Option<str> {
+    if resolve_module(files, path) is .Some(name) { return .Some(name.clone()) }
+    if path.ends_with(".js") && !files.contains_str(path) {
+        let base = path.strip_suffix(".js") ?? path.clone()
+        return resolve_module(files, base)
+    }
+    resolve_module(files, std.path.join(path, "index"))
+}
+
+priv fn resolve_rust_file(files: Set<str>, path: str) -> Option<str> {
+    let stem = path.clone()
+    while !stem.is_empty() {
+        let direct = "${stem}.rs"
+        let folder = "${stem}/mod.rs"
+        if files.contains_str(direct) { return .Some(move direct) }
+        if files.contains_str(folder) { return .Some(move folder) }
+        let parent = std.path.parent(stem) ?? ""
+        if parent == stem { break }
+        stem = move parent
+    }
+    .None
+}
+
+priv fn resolved_site(files: Set<str>, links: ImportTable, site: ImportSite) -> Option<str> {
+    let name = site.target
+    if site.lang is .Blood { return .Some(links.blood.get_str(name) ?? "") }
+    if site.lang is .Rust { return resolve_rust_file(files, name) }
+    if name.starts_with("@/") {
+        let src = resolve_web_file(files, "src/${name[2..]}")
+        let root = resolve_web_file(files, name[2..].clone())
+        if src.is_some() && root.is_some() { return .None }
+        if src.is_some() { return move src }
+        return move root
+    }
+    resolve_web_file(files, name)
+}
+

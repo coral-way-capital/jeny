@@ -1,0 +1,108 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct Workload {
+    files: u64 = 0,
+    code_lines: u64 = 0,
+    functions: u64 = 0,
+    decisions: u64 = 0,
+    max_complexity: u64 = 0,
+    max_cognitive: u64 = 0,
+    max_depth: u64 = 0,
+    peak_live: u64 = 0,
+    imports: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Effectiveness {
+    before: Workload = Workload {},
+    after: Workload = Workload {},
+    added_dependencies: u64 = 0,
+    removed_dependencies: u64 = 0,
+    redistributed: bool = false,
+}
+
+priv fn file_work(mut w: Workload, file: FileReport) {
+    w.files += 1
+    w.code_lines += file.code_lines
+    w.functions += file.functions.len()
+    for f in file.functions {
+        w.decisions += f.complexity - 1
+        w.max_complexity = std.num.max(w.max_complexity, f.complexity)
+        w.max_cognitive = std.num.max(w.max_cognitive, f.cognitive)
+        w.max_depth = std.num.max(w.max_depth, f.depth)
+        w.peak_live = std.num.max(w.peak_live, f.variables.peak_live)
+    }
+}
+
+priv fn same_content(path: str, a: Facts, b: Facts) -> bool {
+    if a.review.single || b.review.single { return false }
+    let .Some(old) = a.snapshots.get_view(path) else { return false }
+    let .Some(now) = b.snapshots.get_view(path) else { return false }
+    old == now
+}
+
+priv fn edge_exists(g: ModuleGraph, from: str, to: str) -> bool {
+    let .Ok(i) = try g.ids.get_str(from) else { return false }
+    let .Ok(j) = try g.ids.get_str(to) else { return false }
+    g.seen.contains("${i}/${j}")
+}
+
+priv fn measure_work(mut w: Workload, a: Analysis, other: Facts, g: ModuleGraph, baseline: ModuleGraph) -> u64 {
+    let changed: u64 = 0
+    for i in 0..a.report.files.len() {
+        let file = a.report.files[i]
+        if same_content(file.path, a.facts, other) { continue }
+        file_work(mut w, file)
+        w.imports += g.nodes[i].edges.len()
+        for link in g.nodes[i].edges {
+            if !edge_exists(baseline, file.path, g.nodes[link.target].path) { changed += 1 }
+        }
+    }
+    changed
+}
+
+priv fn architecture_issues(a: Analysis, g: ModuleGraph) -> Vec<Insight> {
+    let result: Vec<Insight> = []
+    graph_findings(mut result, g, components(g), a.facts.config)
+    result
+}
+
+priv fn architecture_key(row: Insight) -> str {
+    "${row.rule}\u{0}${row.location.path}\u{0}${row.symbol}\u{0}${row.reason}"
+}
+
+priv fn compare_architecture(mut out: Outcome, old: Vec<Insight>, new: Vec<Insight>) {
+    let earlier: Set<str> = Set.new()
+    for f in old { let _ = earlier.insert(architecture_key(f)) }
+    for f in new {
+        if earlier.contains(architecture_key(f)) { continue }
+        let row = f.clone()
+        row.rule = "new-${f.rule}"
+        out.findings.push(move row)
+    }
+}
+
+priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis) {
+    let left = module_graph(a)
+    let right = module_graph(b)
+    let report = Effectiveness {}
+    report.removed_dependencies = measure_work(mut report.before, a, b.facts, left, right)
+    report.added_dependencies = measure_work(mut report.after, b, a.facts, right, left)
+    report.redistributed = report.after.max_complexity < report.before.max_complexity &&
+        report.after.decisions >= report.before.decisions && report.after.functions > report.before.functions
+    out.effectiveness = .Some(report)
+    compare_architecture(mut out, architecture_issues(a, left), architecture_issues(b, right))
+}
+
+priv fn show_work(mut text: str, o: Outcome) {
+    let .Some(delta) = o.effectiveness else { return }
+    let a = delta.before
+    let b = delta.after
+    text.push("\nChanged files   ${a.files} -> ${b.files}   Functions ${a.functions} -> ${b.functions}   Lines ${a.code_lines} -> ${b.code_lines}\n")
+    text.push("  Decisions ${a.decisions} -> ${b.decisions}   Max CC ${a.max_complexity} -> ${b.max_complexity}   Max Cog ${a.max_cognitive} -> ${b.max_cognitive}\n")
+    text.push("  Max depth ${a.max_depth} -> ${b.max_depth}   Peak live ${a.peak_live} -> ${b.peak_live}   Dependencies +${delta.added_dependencies} -${delta.removed_dependencies}\n")
+    if delta.redistributed {
+        text.push("  Peak complexity fell while the total decision count held steady or grew across more functions.\n")
+    }
+}

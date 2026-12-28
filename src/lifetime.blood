@@ -1,0 +1,104 @@
+namespace jeny
+
+// Resolve the previous-use chains once, including references captured by
+// child functions. A span describes lexical use, not runtime liveness.
+@derive(Copy)
+priv struct BindingSpan {
+    declaration: u64 = 0,
+    last: u64 = 0,
+    read: u64 = 0,
+    assigned: bool = false,
+}
+
+@derive(std.Json)
+priv struct Variables {
+    locals: u64 = 0,
+    reassigned: u64 = 0,
+    peak_live: u64 = 0,
+    peak_line: u64 = 0,
+    longest_lines: u64 = 0,
+    longest_name: str = "",
+}
+
+priv fn updating(text: str) -> bool {
+    match text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "++" | "--" | "&&=" | "||=" | "??=" | "|=" | "^=" | "&=" => true,
+        _ => false,
+    }
+}
+
+priv fn binding_spans(t: Vec<Token>) -> Vec<BindingSpan> {
+    let links = std.Vec.filled<BindingSpan>(t.len(), BindingSpan {})
+    for i in 0..t.len() {
+        let gap = t[i].previous.to_u64()
+        if gap == 0 { continue }
+        if gap > i {
+            links[i] = BindingSpan { declaration: i, last: i }
+            continue
+        }
+        let origin = links[i - gap].declaration
+        links[i].declaration = origin
+        links[origin].last = i
+        let after = word(t, i + 1)
+        if after != "=" { links[origin].read = i }
+        if updating(after) || before(t, i) == "++" || before(t, i) == "--" {
+            links[origin].assigned = true
+        }
+    }
+    links
+}
+
+priv fn track_local(mut stats: Variables, t: Vec<Token>, i: u64, span: BindingSpan, mut ends: Vec<u64>) {
+    stats.locals += 1
+    if span.assigned { stats.reassigned += 1 }
+    let lines = t[span.last].last - t[i].line + 1
+    if lines > stats.longest_lines {
+        stats.longest_lines = lines
+        stats.longest_name = t[i].text.clone()
+    }
+    ends.push(span.last)
+}
+
+priv fn live_variables(t: Vec<Token>, starts: Vec<u64>, mut ends: Vec<u64>, mut stats: Variables) {
+    ends.sort()
+    let expired: u64 = 0
+    for k in 0..starts.len() {
+        let i = starts[k]
+        while expired < ends.len() && ends[expired] < i { expired += 1 }
+        let live = k + 1 - expired
+        if live > stats.peak_live {
+            stats.peak_live = live
+            stats.peak_line = t[i].line
+        }
+    }
+}
+
+priv fn profile_function(mut f: Function, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, spans: Vec<BindingSpan>) {
+    let s = scopes[k]
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let child = k + 1
+    let i = s.first
+    while i < s.limit {
+        let next = skip_child(t, scopes, mut child, i, s.limit, lang)
+        if next > i { i = next; continue }
+        if t[i].previous == std.u32.MAX {
+            starts.push(i)
+            track_local(mut f.variables, t, i, spans[i], mut ends)
+        }
+        profile_operation(mut f.effects, t, i)
+        i += 1
+    }
+    live_variables(t, starts, mut ends, mut f.variables)
+}
+
+priv fn show_profile(mut out: str, f: Function) {
+    let v = f.variables
+    if v.locals > 0 {
+        out.push("          Locals      ${v.locals} total   ${v.reassigned} reassigned   ${v.peak_live} live at L${v.peak_line}   longest ${printable(v.longest_name)} (${v.longest_lines} lines)\n")
+    }
+    let e = f.effects
+    if effect_groups(e) > 0 || e.calculations > 0 {
+        out.push("          Operations  ${e.network} network   ${e.database_writes} DB writes   ${e.filesystem} file I/O   ${e.state_mutations} mutations   ${e.ui_updates} UI   ${e.calculations} arithmetic\n")
+    }
+}

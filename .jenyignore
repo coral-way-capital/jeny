@@ -1,0 +1,5 @@
+# Intentional findings for CLI tests. Select examples, demo, demo-after or demo-ai directly to see them.
+examples/
+demo/
+demo-after/
+demo-ai/

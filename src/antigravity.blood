@@ -1,0 +1,93 @@
+namespace jeny
+
+// Antigravity's stream-json mode reads one user event per line. Only the
+// final result carries a schema-constrained answer. Deltas are untrusted.
+priv fn agy_arguments(seconds: u64) -> Vec<str> {
+    [
+        "--no-server", "--disable-slash-commands", "--sandbox",
+        "--settings", r#"{"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":false,"useG1Credits":false,"permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","download_url(*)","command(*)","mcp(*)"]}}"#,
+        "--input-format", "stream-json", "--output-format", "stream-json",
+        "--json-schema", edit_schema(), "--print-timeout", "${seconds}s",
+    ]
+}
+
+priv fn agy_request(prompt: str) -> str {
+    let event = r#"{"event":"user","message":{"content":"#
+    event.push(std.json.encode(prompt))
+    event.push("}}\n")
+    event
+}
+
+priv struct AgyStream {
+    conversation: str = "",
+    replacement: Option<str> = .None,
+}
+
+priv fn agy_field(data: std.json.Value, key: str) -> str {
+    let .Some(value) = data.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn agy_begin(mut stream: AgyStream, event: std.json.Value) -> bool {
+    if !stream.conversation.is_empty() { return false }
+    let .Some(init) = event.get_view("init") else { return false }
+    if agy_field(init, "permission_mode") != "strict" { return false }
+    stream.conversation = agy_field(event, "conversation_id").clone()
+    !stream.conversation.is_empty()
+}
+
+priv fn agy_step(step: std.json.Value) -> bool {
+    if step.get_view("tool_info").is_some() || step.get_view("subagent_info").is_some() { return false }
+    if step.get_view("tool_name").is_some() { return false }
+    let state = agy_field(step, "state")
+    if state != "ACTIVE" && state != "DONE" { return false }
+    match agy_field(step, "step_type") {
+        "user_input" | "agent_response" | "thinking" | "checkpoint" | "finish" => true,
+        _ => false,
+    }
+}
+
+priv fn agy_event(mut stream: AgyStream, event: std.json.Value) -> bool {
+    if stream.replacement.is_some() { return false }
+    let kind = agy_field(event, "event")
+    if kind == "init" { return agy_begin(mut stream, event) }
+    if stream.conversation.is_empty() { return false }
+    let .Some(data) = event.get_view(kind) else { return false }
+    if agy_field(data, "conversation_id") != stream.conversation { return false }
+    if data.get_view("error").is_some() { return false }
+    if kind == "step_update" { return agy_step(data) }
+    if kind != "result" { return false }
+    return agy_result(mut stream, data)
+}
+
+priv fn agy_result(mut stream: AgyStream, data: std.json.Value) -> bool {
+    if agy_field(data, "status") != "SUCCESS" { return false }
+    let reason = agy_field(data, "finished_reason")
+    if !reason.is_empty() && reason != "stop" { return false }
+    let .Some(output) = data.get_view("structured_output") else { return false }
+    stream.replacement = parse_replacement(output)
+    stream.replacement.is_some()
+}
+
+priv fn agy_reply(text: str) -> Option<str> {
+    let stream = AgyStream {}
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let .Ok(event) = try std.json.decode_value_bytes(line, 20) else { return .None }
+        if event.get_view("error").is_some() { return .None }
+        if !agy_event(mut stream, event) { return .None }
+    }
+    move stream.replacement
+}
+
+test "Antigravity requires one successful, structured answer in a single strict session" {
+    let start = r#"{"event":"init","conversation_id":"a","init":{"permission_mode":"strict"}}"#
+    let step = r#"{"event":"step_update","step_update":{"conversation_id":"a","step_type":"agent_response","state":"DONE","text_delta":"ignored"}}"#
+    let done = r#"{"event":"result","result":{"conversation_id":"a","status":"SUCCESS","structured_output":{"replacement":"edit"}}}"#
+    assert agy_reply("${start}\n${step}\n${done}\n") is .Some("edit")
+    assert agy_reply("${start}\n${step}").is_none()
+    assert agy_reply("${start}\n${done}\n${done}").is_none()
+    assert agy_reply("${start}\n${start}\n${done}").is_none()
+    assert agy_reply("${done}").is_none()
+    assert agy_reply("${start}\ninvalid\n${done}").is_none()
+}

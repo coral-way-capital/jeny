@@ -1,0 +1,164 @@
+namespace jeny
+
+// The result is relative to the exact task and baseline. An empty review
+// alone never qualifies as a successful cleanup.
+priv fn task_text(a: Analysis, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(digest) = a.facts.snapshots.get_view(path) else { return .None }
+    let .Some(text) = selected_text(a, path) else { return .None }
+    if std.hash.blake3(text) != digest { return .None }
+    .Some(text.clone())
+}
+
+priv fn other_edits_found(a: Analysis, b: Analysis, path: str) -> bool {
+    if a.report.files.len() != b.report.files.len() { return true }
+    for file in a.report.files {
+        let .Some(old) = a.facts.snapshots.get_view(file.path) else { return true }
+        let .Some(now) = b.facts.snapshots.get_view(file.path) else { return true }
+        if path != file.path && old != now { return true }
+    }
+    false
+}
+
+priv fn task_weight(a: Analysis, key: str) -> u64 {
+    let score: u64 = 0
+    for f in a.report.findings {
+        if issue_identity(a.facts.review, f) != key { continue }
+        score += if metric_rule(f.rule) { f.value } else { 1u64 }
+    }
+    score
+}
+
+priv fn better_target(a: Analysis, b: Analysis, c: Candidate) -> bool {
+    let improved = false
+    for k in c.issues {
+        let key = issue_identity(a.facts.review, a.report.findings[k])
+        let original = task_weight(a, key)
+        let now = task_weight(b, key)
+        if now > original { return false }
+        if now < original { improved = true }
+        if c.task.rule == "reuse-import" && now == original { return false }
+    }
+    improved
+}
+
+priv fn same_delegation(t: Vec<Token>, s: Scope, call: str) -> bool {
+    let pattern = lex(call, .JavaScript).tokens
+    let count = pattern.len() - 1
+    let end = if before(t, s.limit) == ";" { s.limit - 1 } else { s.limit }
+    if end != s.first + count { return false }
+    for k in 0..count {
+        if t[s.first + k].text != pattern[k].text { return false }
+    }
+    true
+}
+
+priv fn declaration_ok(t: Vec<Token>, old: Scope, updated: Vec<Token>, new: Scope) -> bool {
+    if old.first != new.first || t.len() - old.limit != updated.len() - new.limit { return false }
+    for i in 0..old.first {
+        if t[i].text != updated[i].text { return false }
+    }
+    for i in 0..t.len() - old.limit {
+        if t[old.limit + i].text != updated[new.limit + i].text { return false }
+    }
+    true
+}
+
+priv fn task_declaration(t: Vec<Token>, lang: Language, task: Task) -> Option<Scope> {
+    let scopes = find_scopes(t, lang)
+    let match_scope: Option<Scope> = .None
+    for s in scopes {
+        if s.name != task.symbol { continue }
+        if match_scope.is_some() { return .None }
+        match_scope = .Some(s.clone())
+    }
+    match_scope
+}
+
+priv fn target_shape(task: Task, old: str, new: str) -> str {
+    if task.rule == "unused-import" { return import_problem(task, old, new) }
+    if task.rule != "reuse-import" && task.rule != "simplify-function" { return "" }
+    let .Some(lang) = language(task.location.path) else { return "Unknown source language." }
+    let x = scan_tokens(task.location.path, old, lang, false).tokens
+    let y = scan_tokens(task.location.path, new, lang, false).tokens
+    let .Some(a) = task_declaration(x, lang, task) else { return "Cannot establish the original declaration." }
+    let .Some(b) = task_declaration(y, lang, task) else { return "The original declaration was lost or made ambiguous." }
+    if !declaration_ok(x, a, y, b) { return "The declaration or code outside its body changed." }
+    if task.rule == "reuse-import" && !same_delegation(y, b, task.delegation) {
+        return "The wrapper did not delegate with the original arguments in order."
+    }
+    ""
+}
+
+priv fn task_problem(a: Analysis, b: Analysis, c: Candidate, w: EditWindow, after: str) -> str {
+    if other_edits_found(a, b, c.task.location.path) { return "Source files outside this task changed." }
+    if !inside_window(w, after) { return "The edit extends outside the selected lines." }
+    let stop = after.len() - w.suffix.len()
+    let changed = after[w.prefix.len()..stop]
+    if changed == w.original { return "No change to the selected lines." }
+    if !better_target(a, b, c) { return "The targeted finding did not improve." }
+    target_shape(c.task, w.original, changed)
+}
+
+priv fn static_assessment(a: Analysis, b: Analysis, c: Candidate, w: EditWindow, after: str, opts: Options) -> Assessment {
+    let out = assessment(c.task)
+    let report = review(a, b, opts)
+    if !report.warnings.is_empty() {
+        out.reason = report.warnings[0].message.clone()
+        return out
+    }
+    out.effectiveness = move report.effectiveness
+    out.findings = move report.findings
+    out.status = "rejected"
+    if !out.findings.is_empty() {
+        out.reason = "Review found a new issue or a behavior change."
+        return out
+    }
+    out.reason = task_problem(a, b, c, w, after)
+    if !out.reason.is_empty() { return out }
+    out.status = "static-pass"
+    out.reason = "The target improved and static checks passed. Runtime behavior remains unverified."
+    out
+}
+
+priv fn input_warnings(mut batch: Batch, a: Analysis, b: Analysis) -> bool {
+    for w in a.report.warnings { batch.warnings.push(w.clone()) }
+    for w in b.report.warnings { batch.warnings.push(w.clone()) }
+    !batch.warnings.is_empty()
+}
+
+priv fn verify_pair(mut batch: Batch, a: Analysis, b: Analysis, opts: Options) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if input_warnings(mut batch, a, b) { return }
+    let .Some(c) = matching_task(a, opts.work.id) else {
+        batch_error(mut batch, "No matching baseline task. Use the original revision, scan root, limits and exclusions from next.")
+        return
+    }
+    batch.available = 1
+    let path = c.task.location.path
+    let .Some(source) = task_text(a, path) else { batch_error(mut batch, "The original source changed during verification."); return }
+    let .Some(w) = edit_window(source, c.task.location) else { batch_error(mut batch, "Cannot verify this source range."); return }
+    let .Some(edited) = task_text(b, path) else { batch_error(mut batch, "Target source is missing or changed during verification."); return }
+    let result = static_assessment(a, b, c, w, edited, opts)
+    test_candidate(mut result, opts, a, edited)
+    batch.results.push(move result)
+}
+
+priv fn verify_task(opts: Options) -> Batch needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let batch = Batch { command: "verify", root: opts.root.clone(), version: release_version() }
+    if opts.git.mode is .Off {
+        let left = opts.clone()
+        left.root = opts.before.clone()
+        let a = analyze_project(left)
+        let b = analyze_project(opts)
+        verify_pair(mut batch, a, b, opts)
+    } else {
+        match try git_pair(opts) {
+            .Err(e) => batch_error(mut batch, e.message),
+            .Ok(pair) => {
+                batch.root = pair.info.repository.clone()
+                verify_pair(mut batch, pair.before, pair.after, opts)
+            },
+        }
+    }
+    batch
+}
+

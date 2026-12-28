@@ -1,0 +1,211 @@
+namespace jeny
+
+// Resolve only named imports with a unique source file. No filesystem
+// probes or guesses about bundlers, path maps, packages or re-exports.
+priv fn resolve_module(files: Set<str>, source: str) -> Option<str> {
+    if files.contains_str(source) { return .Some(source.clone()) }
+    if (try std.path.extension(source)) is .Ok(_) { return .None }
+    let match_path = ""
+    for suffix in [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"] {
+        let path = "${source}${suffix}"
+        if !files.contains_str(path) { continue }
+        if !match_path.is_empty() { return .None }
+        match_path = move path
+    }
+    if match_path.is_empty() { return .None }
+    .Some(move match_path)
+}
+
+priv fn reuse_key(from: str, target: str, name: str) -> str {
+    "${from}\u{0}${target}\u{0}${name}"
+}
+
+priv fn unused_links(idx: ReuseIndex, findings: Vec<Finding>) -> Map<str, u64> {
+    let unused: Map<str, u64> = Map.new()
+    let links: Map<str, u64> = Map.new()
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if f.rule == "unused-import" {
+            unused.insert(reuse_key(f.location.path, "${f.location.line}", f.symbol), i)
+        }
+    }
+    for path in idx.imports.keys_view() {
+        let .Some(imports) = idx.imports.get_view(path) else { continue }
+        for link in imports {
+            let key = reuse_key(path, "${link.line}", link.local)
+            let .Ok(i) = try unused.get_str(key) else { continue }
+            let .Some(target) = resolve_module(idx.files, link.source) else { continue }
+            let id = reuse_key(path, target, link.exported)
+            let seen = links.get_str(id) ?? i
+            links.insert(move id, if seen == i { i } else { std.u64.MAX })
+        }
+    }
+    links
+}
+
+// Bodies are disjoint, in source order. Withhold advice when a copy
+// contains multiple complete functions or clips part of a calculation.
+priv fn whole_body(items: Vec<Calculation>, pos: u64, length: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid].first < pos { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= items.len() || items[lo].limit > pos + length { return .None }
+    if lo + 1 < items.len() && items[lo + 1].limit <= pos + length { return .None }
+    .Some(lo)
+}
+
+priv fn same_slots(a: Calculation, b: Calculation) -> bool {
+    if a.params.len() != b.params.len() || a.bindings.len() != b.bindings.len() { return false }
+    for i in 0..a.bindings.len() {
+        if a.bindings[i] != b.bindings[i] { return false }
+    }
+    true
+}
+
+priv fn delegation(all: Vec<Finding>, copy: u64, link: u64, f: Calculation, target: Calculation) -> Insight {
+    let binding = all[link]
+    let call = "return ${binding.symbol}(${std.text.join(f.params, ", ")});"
+    let row = Insight {
+        rule: "reuse-import", symbol: f.name.clone(), location: f.location.clone(),
+        reason: "Keep the wrapper and consider delegating to ${target.name} with `${call}`",
+        delegation: call.clone(), addresses: [link, copy], estimated_lines_saved: .Some(f.lines - 1),
+    }
+    cite(mut row, "import", binding.location, "${target.name} is already imported as ${binding.symbol} and unused.")
+    cite(mut row, "definition", target.location, "The ${all[copy].value}-token match covers both bodies with corresponding parameter positions.")
+    row
+}
+
+priv fn unique_body(idx: ReuseIndex, f: Calculation) -> bool {
+    let id = reuse_key(f.location.path, "", f.name)
+    (idx.declarations.get_str(id) ?? 0) == 1
+}
+
+priv fn reuse_direction(idx: ReuseIndex, links: Map<str, u64>, all: Vec<Finding>, copy: u64, a: Calculation, b: Calculation) -> Option<Insight> {
+    if !b.exported || !same_slots(a, b) { return .None }
+    if !unique_body(idx, a) || !unique_body(idx, b) { return .None }
+    let key = reuse_key(a.location.path, b.location.path, b.name)
+    let link = links.get_str(key) ?? std.u64.MAX
+    if link >= all.len() { return .None }
+    let name = all[link].symbol
+    if a.name == name || a.params.contains(name) { return .None }
+    .Some(delegation(all, copy, link, a, b))
+}
+
+priv fn delegation_for(idx: ReuseIndex, links: Map<str, u64>, all: Vec<Finding>, copy: u64, pair: Region) -> Option<Insight> {
+    let .Some(origin) = all[copy].original else { return .None }
+    let left = origin.path
+    let right = all[copy].location.path
+    if left == right { return .None }
+    let .Some(a) = idx.bodies.get_view(left) else { return .None }
+    let .Some(b) = idx.bodies.get_view(right) else { return .None }
+    let .Some(x) = whole_body(a, pair.earlier.pos, pair.length) else { return .None }
+    let .Some(y) = whole_body(b, pair.later.pos, pair.length) else { return .None }
+    if a[x].first - pair.earlier.pos != b[y].first - pair.later.pos { return .None }
+    let forward = reuse_direction(idx, links, all, copy, a[x], b[y])
+    let reverse = reuse_direction(idx, links, all, copy, b[y], a[x])
+    if forward.is_some() && reverse.is_some() { return .None }
+    if forward.is_some() { forward } else { reverse }
+}
+
+priv fn compare_copies(f: Finding, i: u64) -> Insight {
+    let row = Insight {
+        rule: "review-duplicate", location: f.location.clone(), addresses: [i],
+        reason: "Compare these ${f.value} matching tokens before extracting a shared helper.",
+    }
+    if f.original is .Some(loc) {
+        cite(mut row, "other copy", loc, "${f.renames.len()} renamed bindings.")
+    }
+    row
+}
+
+priv fn improve(a: Analysis) -> Outcome {
+    let result = outcome(a.report, "improve")
+    let idx = a.facts.reuse
+    let all = a.report.findings
+    let first = all.len() - idx.pairs.len()
+    let links = unused_links(idx, all)
+    suggest_smaller_functions(mut result.findings, a.report, first)
+    for k in 0..idx.pairs.len() {
+        let i = first + k
+        if result.warnings.is_empty() && !links.is_empty() {
+            if delegation_for(idx, links, all, i, idx.pairs[k]) is .Some(row) {
+                result.findings.push(row.clone())
+                continue
+            }
+        }
+        result.findings.push(compare_copies(all[i], i))
+    }
+    result.findings.sort_by { x, y => priority(x, y) }
+    result
+}
+
+
+priv fn two_calculations(wrapper: str, provider: str) -> Outcome {
+    let opts = Options { command: .Improve, limits: Limits { min_tokens: 5, min_lines: 1 } }
+    let pool = Corpus { facts: Facts { command: opts.command } }
+    let r = Report { limits: opts.limits.clone(), duplicates_enabled: true }
+    analyze(mut r, mut pool, "lib/base.js", .JavaScript, provider)
+    analyze(mut r, mut pool, "src/price.ts", .TypeScript, wrapper)
+    finish_analysis(mut r, mut pool, opts)
+    improve(Analysis { report: move r, facts: move pool.facts })
+}
+
+priv fn price_advice(provider: str) -> Outcome {
+    let wrapper = r#"import {cost as price} from '../lib/base';
+        export function quote(x: number, y: number) {
+            const sum = x - y;
+            return Math.round(sum);
+        }"#
+    two_calculations(wrapper, provider)
+}
+
+test "an unused relative alias is linked to a complete numbered-parameter match" {
+    let out = price_advice("export function cost(a,b) { const t = a-b; return Math.round(t); }")
+    assert out.findings.len() == 1
+    let row = out.findings[0]
+    assert row.rule == "reuse-import"
+    assert row.reason.contains("return price(x, y);")
+    assert row.estimated_lines_saved is .Some(1)
+    assert row.addresses.len() == 2
+    assert row.evidence[1].location.path == "lib/base.js"
+}
+
+test "partial bodies, swapped inputs, defaults and ASI are not reusable" {
+    for source in [
+        "export function cost(a,b) { const t = a-b; return Math.floor(t); }",
+        "export function cost(a,b) { const t = b-a; return Math.round(t); }",
+        "export function cost(a,b=1) { const t = a-b; return Math.round(t); }",
+        "export function cost(a,b) { const t = a-b; return\n Math.round(t); }",
+        "export async function cost(a,b) { const t = a-b; return Math.round(t); }",
+        "export function cost(a,b) { log(); const t = a-b; return Math.round(t); }",
+        "function cost(a,b) { const t = a-b; return Math.round(t); }",
+    ] {
+        let out = price_advice(source)
+        assert !out.findings.is_empty()
+        for row in out.findings { assert row.rule == "review-duplicate" }
+    }
+}
+
+test "a matching helper must not capture state, call unknown code or shadow an import" {
+    let source = "import {cost} from '../lib/base.js'; export function quote(cost,y) { return cost-y; }"
+    let row = two_calculations(source, "export function cost(a,b){return a-b;}")
+    assert row.findings[0].rule == "review-duplicate"
+    for expr in ["tax + x", "unsafe(x)", "x.value", "x()", "x[0]"] {
+        let body = "(x) { const value = ${expr}; return value * 2; }"
+        let out = two_calculations("import {cost} from '../lib/base.js'; export function quote${body}", "export function cost${body}")
+        assert out.findings[0].rule == "review-duplicate"
+    }
+}
+
+test "an extensionless import requires exactly one provider" {
+    let files: Set<str> = Set.new()
+    let _ = files.insert_str_view("lib/fee.ts")
+    assert resolve_module(files, "lib/fee").is_some()
+    let _ = files.insert_str_view("lib/fee.js")
+    assert resolve_module(files, "lib/fee").is_none()
+    assert resolve_module(files, "lib/fee.ts").is_some()
+}
+

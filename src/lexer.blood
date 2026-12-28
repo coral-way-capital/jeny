@@ -1,0 +1,371 @@
+namespace jeny
+
+// Token text is exact. Whitespace and comments never enter a clone comparison.
+@derive(Copy, Eq)
+priv enum Kind { Word, Literal, Markup, Punct, ExportLabel }
+
+priv struct Token {
+    text: str,
+    kind: Kind,
+    line: u64,
+    last: u64,
+    ordinal: u64,
+    previous: u32 = 0,
+    mate: u64 = std.u64.MAX,
+}
+
+priv struct Lexed {
+    tokens: Vec<Token> = [],
+    lines: u64 = 0,
+    incomplete: bool = false,
+    directives: Vec<Directive> = [],
+}
+
+priv struct Reader {
+    watch_directives: bool = false,
+    pos: u64 = 0,
+    line: u64 = 1,
+    opens: Vec<u64> = [],
+    templates: Vec<u64> = [],
+    markup: Vec<Markup> = [],
+    result: Lexed = Lexed {},
+}
+
+priv fn at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn id_start(b: u8) -> bool {
+    b >= 128 || std.text.is_ascii_alpha(b) || b == '_' || b == '$'
+}
+
+priv fn id_part(b: u8) -> bool {
+    id_start(b) || std.text.is_ascii_digit(b)
+}
+
+priv fn word(t: Vec<Token>, i: u64) -> view str {
+    if i < t.len() { t[i].text } else { "" }
+}
+
+priv fn before(t: Vec<Token>, i: u64) -> view str {
+    if i > 0 { word(t, i - 1) } else { "" }
+}
+
+priv fn opener(s: str) -> bool {
+    s == "(" || s == "[" || s == "{"
+}
+
+priv fn closer(s: str) -> bool {
+    s == ")" || s == "]" || s == "}"
+}
+
+priv fn pair_matches(a: str, b: str) -> bool {
+    (a == "(" && b == ")") || (a == "[" && b == "]") || (a == "{" && b == "}")
+}
+
+priv fn advance(mut r: Reader, s: str, end: u64) {
+    while r.pos < end {
+        let c = s.byte(r.pos)
+        if c == '\n' || (c == '\r' && at(s, r.pos + 1) != '\n') { r.line += 1 }
+        r.pos += 1
+    }
+}
+
+priv fn pair_delimiters(mut r: Reader) {
+    let n = r.result.tokens.len() - 1
+    if opener(r.result.tokens[n].text) {
+        r.opens.push(n)
+    } else if closer(r.result.tokens[n].text) {
+        let k = r.opens.pop() ?? n
+        if k < n && pair_matches(r.result.tokens[k].text, r.result.tokens[n].text) {
+            r.result.tokens[n].mate = k
+            r.result.tokens[k].mate = n
+        } else { r.result.incomplete = true }
+    }
+}
+
+priv fn emit(mut r: Reader, s: str, end: u64, kind: Kind) {
+    let start = r.pos
+    let line = r.line
+    advance(mut r, s, end)
+    let n = r.result.tokens.len()
+    if n == 0 || r.result.tokens[n - 1].last < line { r.result.lines += 1 }
+    r.result.lines += r.line - line
+    r.result.tokens.push(Token {
+        text: s[start..end].clone(), line: line, last: r.line,
+        kind: kind, ordinal: r.result.lines,
+    })
+    if kind is .Punct { pair_delimiters(mut r) }
+}
+
+priv fn skip_line(mut r: Reader, s: str) {
+    while r.pos < s.len() && s.byte(r.pos) != '\n' && s.byte(r.pos) != '\r' { r.pos += 1 }
+}
+
+priv fn skip_comment(mut r: Reader, s: str, nested: bool) {
+    let i = r.pos + 2
+    let depth: u64 = 1
+    while i < s.len() && depth > 0 {
+        if at(s, i) == '*' && at(s, i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else if nested && at(s, i) == '/' && at(s, i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else { i += 1 }
+    }
+    if depth != 0 { r.result.incomplete = true }
+    advance(mut r, s, i)
+}
+
+// Rust and Blood allow r"...", r#"..."# and longer hash delimiters.
+priv fn raw_literal(mut r: Reader, s: str) -> bool {
+    let i = r.pos
+    if at(s, i) == 'b' || at(s, i) == 'c' { i += 1 }
+    if at(s, i) != 'r' { return false }
+    i += 1
+    let start = i
+    while at(s, i) == '#' { i += 1 }
+    if at(s, i) != '"' { return false }
+    finish_raw(mut r, s, i + 1, i - start)
+    true
+}
+
+priv fn finish_raw(mut r: Reader, s: str, start: u64, hashes: u64) {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == '"' {
+            let j = i + 1
+            while j < i + 1 + hashes && at(s, j) == '#' { j += 1 }
+            if j == i + 1 + hashes {
+                emit(mut r, s, j, .Literal)
+                return
+            }
+        }
+        i += 1
+    }
+    r.result.incomplete = true
+    emit(mut r, s, i, .Literal)
+}
+
+priv fn lifetime(s: str, i: u64) -> bool {
+    if !id_start(at(s, i + 1)) { return false }
+    let j = i + 2
+    while id_part(at(s, j)) { j += 1 }
+    at(s, j) != '\''
+}
+
+priv fn regex_allowed(t: Vec<Token>) -> bool {
+    match before(t, t.len()) {
+        "" | "=" | "==" | "===" | "!=" | "!==" | "=>" | ":" | "," | ";" |
+        "!" | "?" | "??" | "&&" | "||" | "(" | "[" | "{" | "return" | "throw" |
+        "case" | "yield" | "typeof" | "void" | "await" => true,
+        _ => false,
+    }
+}
+
+priv fn regex_end(s: str, start: u64) -> u64 {
+    let i = start + 1
+    let in_class = false
+    while i < s.len() {
+        match s.byte(i) {
+            '\r' | '\n' => return start,
+            '\\' => { i += 2; continue },
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                i += 1
+                while std.text.is_ascii_alpha(at(s, i)) { i += 1 }
+                return i
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    start
+}
+
+@derive(Copy)
+priv struct Quoting {
+    mark: u8,
+    width: u64,
+    interpolate: bool,
+    single_line: bool,
+    blood: bool,
+}
+
+priv fn quoting(s: str, start: u64, lang: Language, quote: u8, resume: bool) -> Quoting {
+    let blood = lang is .Blood
+    let triple = !resume && blood && quote == '"' && at(s, start + 1) == '"' && at(s, start + 2) == '"'
+    Quoting {
+        mark: quote, width: if triple { 3 } else { 1 },
+        interpolate: quote == '`' || (blood && !triple && quote == '"'),
+        single_line: is_web(lang) && quote != '`', blood: blood,
+    }
+}
+
+priv fn escape_width(s: str, i: u64, q: Quoting) -> u64 {
+    let c = s.byte(i)
+    if c == '\\' && i + 1 < s.len() {
+        if at(s, i + 1) == '\r' && at(s, i + 2) == '\n' { return 3 }
+        return 2
+    }
+    if q.blood && c == '$' && at(s, i + 1) == '$' { return 2 }
+    0
+}
+
+priv fn quote_closes(q: Quoting, s: str, i: u64) -> bool {
+    s.byte(i) == q.mark && (q.width == 1 || (at(s, i + 1) == q.mark && at(s, i + 2) == q.mark))
+}
+
+priv fn interpolation(s: str, i: u64, q: Quoting) -> bool {
+    q.interpolate && s.byte(i) == '$' && at(s, i + 1) == '{'
+}
+
+priv fn quoted(mut r: Reader, s: str, lang: Language, quote: u8, resume: bool) {
+    let q = quoting(s, r.pos, lang, quote, resume)
+    let i = r.pos + if resume { 0 } else { q.width }
+    while i < s.len() {
+        let delta = escape_width(s, i, q)
+        if delta > 0 { i += delta; continue }
+        if quote_closes(q, s, i) {
+            emit(mut r, s, i + q.width, .Literal)
+            return
+        }
+        if interpolation(s, i, q) {
+            emit(mut r, s, i + 1, .Literal)
+            r.templates.push(r.opens.len())
+            return
+        }
+        if q.single_line && (s.byte(i) == '\n' || s.byte(i) == '\r') { break }
+        i += 1
+    }
+    r.result.incomplete = true
+    if i > r.pos { emit(mut r, s, i, .Literal) }
+}
+
+priv fn operator_end(s: str, i: u64) -> u64 {
+    if i + 1 >= s.len() || s.byte(i + 1) >= 128 { return i + 1 }
+    if i + 2 < s.len() && s.byte(i + 2) < 128 {
+        match s[i..i + 3] {
+            "&&=" | "||=" | "??=" | "===" | "!==" | "..." | "..=" | "**=" => return i + 3,
+            _ => {},
+        }
+    }
+    match s[i..i + 2] {
+        "&&" | "||" | "??" | "==" | "!=" | "=>" | "->" | "::" | "**" | ".." |
+        "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "%=" | "++" | "--" | "^=" | "|=" | "&=" => i + 2,
+        "?." if !std.text.is_ascii_digit(at(s, i + 2)) => i + 2,
+        _ => i + 1,
+    }
+}
+
+priv fn slash(mut r: Reader, s: str, lang: Language) -> bool {
+    let b = at(s, r.pos + 1)
+    if b == '/' { line_comment(mut r, s); return true }
+    if b == '*' { skip_comment(mut r, s, lang is .Rust); return true }
+    if is_web(lang) && regex_allowed(r.result.tokens) {
+        let end = regex_end(s, r.pos)
+        if end > r.pos { emit(mut r, s, end, .Literal); return true }
+    }
+    false
+}
+
+priv fn punctuation(mut r: Reader, s: str, lang: Language) {
+    let start = r.pos
+    let b = s.byte(start)
+    emit(mut r, s, operator_end(s, start), .Punct)
+    if b != '}' { return }
+    let m = r.markup.len()
+    if m > 0 && r.opens.len() == r.markup[m - 1].brace {
+        let frame = r.markup.pop() ?? Markup {}
+        markup(mut r, s, frame)
+        return
+    }
+    let n = r.templates.len()
+    if n > 0 && r.opens.len() == r.templates[n - 1] {
+        let _ = r.templates.pop() ?? 0
+        let quote: u8 = if lang is .Blood { '"' } else { '`' }
+        quoted(mut r, s, lang, quote, true)
+    }
+}
+
+priv fn text_token(mut r: Reader, s: str, lang: Language, b: u8) -> bool {
+    if !is_web(lang) && raw_literal(mut r, s) { return true }
+    if b == '\'' && lang is .Rust && lifetime(s, r.pos) {
+        let end = r.pos + 2
+        while id_part(at(s, end)) { end += 1 }
+        emit(mut r, s, end, .Word)
+        return true
+    }
+    if quote_mark(b, lang) {
+        quoted(mut r, s, lang, b, false)
+        return true
+    }
+    false
+}
+
+priv fn quote_mark(b: u8, lang: Language) -> bool {
+    b == '"' || b == '\'' || (b == '`' && is_web(lang))
+}
+
+priv fn identifier(mut r: Reader, s: str) {
+    let end = r.pos + 1
+    while id_part(at(s, end)) { end += 1 }
+    let kind: Kind = if id_start(s.byte(r.pos)) { .Word } else { .Literal }
+    emit(mut r, s, end, kind)
+}
+
+priv fn read_token(mut r: Reader, s: str, lang: Language, jsx: bool) {
+    let i = r.pos
+    let b = s.byte(i)
+    if std.text.is_ascii_space(b) { advance(mut r, s, i + 1); return }
+    if b == '/' && slash(mut r, s, lang) { return }
+    if b == '<' && jsx && jsx_start(r.result.tokens, s, i, lang) {
+        markup(mut r, s, Markup {})
+        return
+    }
+    if text_token(mut r, s, lang, b) { return }
+    if id_part(b) { identifier(mut r, s) } else { punctuation(mut r, s, lang) }
+}
+
+priv fn lex_source(s: str, lang: Language, jsx: bool, directives: bool = false) -> Lexed {
+    let r = Reader { watch_directives: directives }
+    if s.starts_with("\u{feff}") { r.pos = 3 }
+    if at(s, r.pos) == '#' && at(s, r.pos + 1) == '!' && at(s, r.pos + 2) != '[' { skip_line(mut r, s) }
+    while r.pos < s.len() { read_token(mut r, s, lang, jsx) }
+    if !r.opens.is_empty() || !r.templates.is_empty() || !r.markup.is_empty() { r.result.incomplete = true }
+    move r.result
+}
+
+priv fn lex(s: str, lang: Language) -> Lexed {
+    lex_source(s, lang, is_web(lang))
+}
+
+test "comments, regular expressions and strings do not turn into branches" {
+    let s = r#"if (n) return /if|&&|\{/.test("if") // while ||"#
+    let x = lex(s, .JavaScript)
+    assert !x.incomplete
+    assert x.tokens.len() == 11
+    assert x.tokens[1].mate == 3
+    assert x.tokens[5].kind is .Literal
+}
+
+test "template interpolation retains code, never literal text" {
+    let x = lex(r#"`if ${f("}") ? `nested ${b}` : 0} while`"#, .TypeScript)
+    assert !x.incomplete
+    assert x.tokens.filter { t => t.text == "?" }.len() == 1
+}
+
+test "nested Rust comments, raw strings, char literals and lifetimes" {
+    let x = lex(r###"fn foo<'a>(x: &'a str) { /* if /* else */ match */ call(r##"// { if"##, 'a') }"###, .Rust)
+    assert !x.incomplete
+    assert x.tokens[3].text == "'a"
+    assert x.tokens[0].line == 1
+}
+
+test "code line count excludes comments and blank lines" {
+    let x = lex("fn a() {\r\n// x\r\n \r\n  b()\r\n}\r\n", .Blood)
+    assert x.lines == 3
+    assert x.tokens[x.tokens.len() - 1].line == 5
+}

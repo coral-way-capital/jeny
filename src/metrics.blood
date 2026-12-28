@@ -1,0 +1,291 @@
+namespace jeny
+
+// A branch is counted only once, in its innermost recognized function.
+priv fn web_question(t: Vec<Token>, i: u64) -> bool {
+    // Optional parameters and fields have a type or delimiter after the '?'.
+    match word(t, i + 1) {
+        ":" | "," | ")" | "]" | ";" | "}" | "=" | "" => false,
+        _ => true,
+    }
+}
+
+priv fn decision(t: Vec<Token>, i: u64, lang: Language) -> u64 {
+    match t[i].text {
+        "if" | "while" | "for" | "&&" | "||" => 1,
+        "??" => 1,
+        "&&=" | "||=" | "??=" | "case" | "catch" if is_web(lang) => 1,
+        "loop" if !is_web(lang) => 1,
+        "?" if !is_web(lang) || web_question(t, i) => 1,
+        _ => 0,
+    }
+}
+
+// A macro token tree is opaque until expansion. The same spelling of "||"
+// can introduce a closure or test a condition in Rust.
+priv fn rust_skip(t: Vec<Token>, i: u64) -> u64 {
+    match t[i].text {
+        "impl" => type_end(t, i + 1, true),
+        "macro_rules" => skip_declaration(t, i, .Rust),
+        "!" if i > 0 && t[i - 1].kind is .Word && paired(t, i + 1) => match t[i - 1].text {
+            "if" | "while" | "match" | "return" | "in" | "break" | "let" => i,
+            _ => t[i + 1].mate + 1,
+        },
+        "||" | "&&" => rust_operator(t, i),
+        _ => i,
+    }
+}
+
+priv fn rust_operator(t: Vec<Token>, i: u64) -> u64 {
+    match before(t, i) {
+        "(" | "{" | "[" | "=" | "," | "=>" | "return" | "move" | "async" | ":" |
+        "if" | "while" | "let" | "break" | "in" | "match" | ";" => i + 1,
+        _ => i,
+    }
+}
+
+priv fn skip_in_body(t: Vec<Token>, i: u64, lang: Language) -> u64 {
+    match lang {
+        .TypeScript => skip_type(t, i),
+        .Rust => rust_skip(t, i),
+        _ => i,
+    }
+}
+
+priv fn control_word(s: str, web: bool) -> bool {
+    match s {
+        "if" | "for" | "while" | "else" => true,
+        "do" | "switch" | "try" if web => true,
+        "catch" => true,
+        "loop" | "match" if !web => true,
+        _ => false,
+    }
+}
+
+priv fn control_body(t: Vec<Token>, start: u64, limit: u64, web: bool) -> u64 {
+    let i = start + 1
+    if t[start].text == "else" && word(t, i) == "if" { return limit }
+    if !web { return native_control(t, i, limit) }
+    if word(t, i) == "await" { i += 1 }
+    if word(t, i) == "(" { i = after_group(t, i) }
+    if i < limit && t[i].text == "{" && paired(t, i) { i } else { limit }
+}
+
+priv fn native_control(t: Vec<Token>, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit && i - start < 1024 {
+        match t[i].text {
+            ";" | "}" | ")" | "]" | "=>" => break,
+            "{" if paired(t, i) => {
+                match word(t, t[i].mate + 1) {
+                    "=" | "in" | "=>" | "{" => {},
+                    _ => return i,
+                }
+            },
+            _ => {},
+        }
+        i = after_group(t, i)
+    }
+    limit
+}
+
+priv fn extra_arms(t: Vec<Token>, body: u64) -> u64 {
+    let i = body + 1
+    let arms: u64 = 0
+    while i < t[body].mate {
+        if t[i].text == "=>" { arms += 1 }
+        i = after_group(t, i)
+    }
+    if arms > 1 { arms - 1 } else { 0 }
+}
+
+priv struct Tally {
+    mind: Cognitive,
+    breakdown: Breakdown = Breakdown {},
+    complexity: u64 = 1,
+    depth: u64 = 0,
+    ends: Vec<u64> = [],
+    explain: bool,
+    decisions: Vec<Decision> = [],
+}
+
+priv fn member(t: Vec<Token>, i: u64) -> bool {
+    if !(t[i].kind is .Word) { return false }
+    let prev = before(t, i)
+    prev == "." || prev == "?." || word(t, i + 1) == ":"
+}
+
+priv fn award(mut a: Tally, t: Vec<Token>, i: u64, limit: u64, web: bool, n: u64) {
+    if n == 0 { return }
+    let token = t[i]
+    a.complexity += n
+    count_decision(mut a.breakdown, t, i, limit, web, n)
+    while !a.ends.is_empty() && i >= a.ends[a.ends.len() - 1] { let _ = a.ends.pop() ?? 0 }
+    if !a.ends.is_empty() { a.breakdown.nested += n }
+    if a.explain {
+        a.decisions.push(Decision { line: token.line, token: token.text.clone(), points: n })
+    }
+}
+
+priv fn score_token(mut a: Tally, t: Vec<Token>, i: u64, limit: u64, lang: Language) {
+    let text = t[i].text
+    if (t[i].kind is .Literal | .Markup) || member(t, i) { return }
+    let web = is_web(lang)
+    award(mut a, t, i, limit, web, decision(t, i, lang))
+    cognitive_token(mut a.mind, t, i, limit, web)
+    if !control_word(text, web) { return }
+    let body = control_body(t, i, limit, web)
+    control_cost(mut a.mind, t, i, limit, body)
+    if body == limit { return }
+    if !web && (text == "match" || text == "catch") { award(mut a, t, i, limit, web, extra_arms(t, body)) }
+    enter_control(mut a, i, t[body].mate)
+}
+
+priv fn enter_control(mut a: Tally, i: u64, end: u64) {
+    while !a.ends.is_empty() && i >= a.ends[a.ends.len() - 1] {
+        let _ = a.ends.pop() ?? 0
+    }
+    if !a.ends.is_empty() && end >= a.ends[a.ends.len() - 1] { return }
+    a.ends.push(end)
+    a.depth = std.num.max(a.depth, a.ends.len())
+}
+
+priv fn skip_child(t: Vec<Token>, scopes: Vec<Scope>, mut child: u64, i: u64, limit: u64, lang: Language) -> u64 {
+    while child < scopes.len() && scopes[child].head < i { child += 1 }
+    if child < scopes.len() && scopes[child].head == i && scopes[child].last < limit {
+        child += 1
+        return scopes[child - 1].last + 1
+    }
+    skip_in_body(t, i, lang)
+}
+
+priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, explain: bool, mut exits: ExitCheck) -> Function {
+    let f = scopes[k]
+    let tally = Tally { explain: explain, mind: Cognitive { function: f.name.clone(), explain: explain } }
+    let i = f.first
+    let child = k + 1
+    while i < f.limit {
+        let next = skip_child(t, scopes, mut child, i, f.limit, lang)
+        if next > i { i = next; continue }
+        if i >= exits.resume { check_exit(mut exits, t, i, f.limit, lang) }
+        score_token(mut tally, t, i, f.limit, lang)
+        i += 1
+    }
+    Function {
+        name: f.name.clone(), line: t[f.head].line, end_line: t[f.last].last,
+        complexity: tally.complexity, parameters: f.parameters, depth: tally.depth,
+        lines: t[f.last].ordinal - t[f.head].ordinal + 1,
+        breakdown: tally.breakdown, decisions: move tally.decisions,
+        cognitive: tally.mind.score, cognitive_decisions: move tally.mind.events,
+    }
+}
+
+priv fn metrics(t: Vec<Token>, lang: Language, explain: bool = false) -> Vec<Function> {
+    let scopes = find_scopes(t, lang)
+    let exits = ExitCheck {}
+    let result: Vec<Function> = []
+    for k in 0..scopes.len() { result.push(measure(t, scopes, k, lang, explain, mut exits)) }
+    result
+}
+
+priv fn score_scopes(mut report: Report, path: str, x: Lexed, scopes: Vec<Scope>, lang: Language, spans: Vec<BindingSpan>) -> Vec<Function> {
+    let result: Vec<Function> = []
+    for k in 0..scopes.len() {
+        let exits = ExitCheck {}
+        if report.checks.dead_code && !x.incomplete { exits.resume = 0 }
+        let f = measure(x.tokens, scopes, k, lang, report.explain, mut exits)
+        if !x.incomplete { profile_function(mut f, x.tokens, scopes, k, lang, spans) }
+        for e in exits.found { report_exit(mut report, path, f.name, x.tokens[e.cause], x.tokens[e.first]) }
+        check_function(mut report, path, f)
+        result.push(move f)
+    }
+    result
+}
+
+priv fn check_limit(mut findings: Vec<Finding>, path: str, f: Function, rule: str, value: u64, threshold: u64) {
+    if value <= threshold { return }
+    findings.push(Finding {
+        rule: rule.clone(), function: f.name.clone(), value: value, threshold: threshold,
+        location: Location { path: path.clone(), line: f.line, end_line: f.end_line },
+    })
+}
+
+priv fn check_function(mut report: Report, path: str, f: Function) {
+    let cfg = report.limits
+    check_limit(mut report.findings, path, f, "complexity", f.complexity, cfg.max_complexity)
+    check_limit(mut report.findings, path, f, "cognitive-complexity", f.cognitive, cfg.max_cognitive)
+    check_limit(mut report.findings, path, f, "function-lines", f.lines, cfg.max_lines)
+    check_limit(mut report.findings, path, f, "nesting", f.depth, cfg.max_depth)
+    check_limit(mut report.findings, path, f, "parameters", f.parameters, cfg.max_params)
+    check_limit(mut report.findings, path, f, "live-variables", f.variables.peak_live, cfg.max_live)
+    check_limit(mut report.findings, path, f, "mixed-effects", effect_groups(f.effects), cfg.max_effects)
+    report.summary.functions += 1
+    report.summary.max_cognitive = std.num.max(report.summary.max_cognitive, f.cognitive)
+    report.summary.max_complexity = std.num.max(report.summary.max_complexity, f.complexity)
+}
+
+test "inner functions keep their own decisions" {
+    let x = lex("function foo(x) { if (x) { return x.map(y => y ? 2 : 3) } return 0 }", .JavaScript)
+    let rows = metrics(x.tokens, .JavaScript)
+    assert rows.len() == 2
+    assert rows[0].complexity == 2
+    assert rows[1].complexity == 2
+    assert rows[0].depth == 1
+}
+
+test "JS switch excludes default, counts catch and short circuits" {
+    let x = lex("function go(a) { try { switch (a) { case 1: return a || 0; case 2: return b && c; default: return d ?? 4; } } catch { return 0 } }", .JavaScript)
+    let f = metrics(x.tokens, .JavaScript)
+    assert f[0].complexity == 7
+    assert f[0].depth == 2
+}
+
+test "TS optional access is not a ternary, punctuation in strings is inert" {
+    let x = lex("const sample = (x?: Foo) => x?.test && x.name ? 'if ||' : 'while'", .TypeScript)
+    let f = metrics(x.tokens, .TypeScript)
+    assert f[0].complexity == 3
+    assert f[0].name == "sample"
+}
+
+test "Rust scores match alternatives, guards, short circuit and propagation" {
+    let x = lex("fn run() -> Result<u8, E> { let n = read()?; match n { 0 => a(), 1 if x && y => b(), _ => c() } }", .Rust)
+    let f = metrics(x.tokens, .Rust)
+    assert f[0].complexity == 6
+    assert f[0].depth == 1
+}
+
+test "Blood distinguishes nested controls and ignores comment lines" {
+    let x = lex("fn a(x: u8) {\n// if b {}\nif x > 1 {\n for i in 0..x {\n if i == 0 { continue }\n }\n}\n}", .Blood)
+    let f = metrics(x.tokens, .Blood)
+    assert f[0].complexity == 4
+    assert f[0].depth == 3
+    assert f[0].lines == 7
+}
+
+test "type-level conditions and callbacks add no runtime decisions" {
+    let src = "function f(x: string) { type Choice<T> = T extends string ? 1 : 0; expect<X extends Y ? 1 : 0>(); return x ? 1 : 0 }"
+    let f = metrics(lex(src, .TypeScript).tokens, .TypeScript)
+    assert f[0].complexity == 2
+}
+
+test "Rust closures, impls and macro contents are not boolean operators" {
+    let src = "fn x() { check!(a && b); let f = move || 3; if !(a || b) { return } impl Trait for T { fn inner() { if a {} } } }"
+    let f = metrics(lex(src, .Rust).tokens, .Rust)
+    assert f.len() == 2
+    assert f[0].complexity == 3
+    assert f[1].complexity == 2
+}
+
+test "the complexity explanation adds up and names real lines" {
+    let x = lex("fn foo(x: u8) -> u8 {\n match x {\n 0 if is_ok() => 1,\n 3 => 9,\n _ => 0,\n }\n}", .Blood)
+    let rows = metrics(x.tokens, .Blood, true)
+    let f = rows[0]
+    assert f.complexity == 4
+    assert f.decisions.len() == 2
+    assert f.decisions[0].line == 2
+    assert f.decisions[0].token == "match"
+    assert f.decisions[0].points == 2
+    assert f.decisions[1].line == 3
+    let total: u64 = 1
+    for d in f.decisions { total += d.points }
+    assert total == f.complexity
+}

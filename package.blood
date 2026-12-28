@@ -1,0 +1,8 @@
+Package {
+    name: "jeny"
+    version: "0.9.0"
+    toolchain: "0.0.24"
+    src: "src"
+    entry: "jeny.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Net, .Clock]
+}

@@ -1,0 +1,51 @@
+namespace jeny
+
+// The six mutually exclusive counters sum to CC minus the entry point.
+// Nested is a separate observation and never increases the total.
+@derive(Copy, std.Json)
+priv struct Breakdown {
+    branches: u64 = 0,
+    guards: u64 = 0,
+    loops: u64 = 0,
+    logical: u64 = 0,
+    defaults: u64 = 0,
+    errors: u64 = 0,
+    nested: u64 = 0,
+}
+
+priv fn early_guard(t: Vec<Token>, i: u64, limit: u64, web: bool) -> bool {
+    let start = if web { after_group(t, i + 1) } else { native_control(t, i + 1, limit) }
+    let body = if word(t, start) == "{" { start + 1 } else { start }
+    if body >= limit { return false }
+    match t[body].text {
+        "return" | "throw" | "break" | "continue" | "fail" => true,
+        _ => false,
+    }
+}
+
+priv fn count_decision(mut b: Breakdown, t: Vec<Token>, i: u64, limit: u64, web: bool, n: u64) {
+    match t[i].text {
+        "??" | "??=" => b.defaults += n,
+        "||" | "&&" | "||=" | "&&=" => b.logical += n,
+        "catch" => b.errors += n,
+        "?" if !web => b.errors += n,
+        "while" | "for" | "loop" => b.loops += n,
+        "if" if early_guard(t, i, limit, web) => b.guards += n,
+        _ => b.branches += n,
+    }
+}
+
+priv fn show_breakdown(mut out: str, b: Breakdown) {
+    out.push("          Decisions   ${b.branches} branches   ${b.guards} guards   ${b.loops} loops   ${b.logical} logical   ${b.defaults} defaults   ${b.errors} error paths   (${b.nested} nested)\n")
+}
+
+test "decision kinds partition cyclomatic increments, and nesting is separate" {
+    let code = "function run(a,b) { if (!a) return 0; try { for (;;) { if (a && b) { x() } } } catch(e) { throw e } return b ?? 0; }"
+    let f = metrics(lex(code, .JavaScript).tokens, .JavaScript)[0]
+    let d = f.breakdown
+    assert f.complexity == 7
+    assert d.guards == 1 && d.loops == 1 && d.logical == 1 && d.defaults == 1
+    assert d.branches == 1 && d.errors == 1 && d.nested >= 2
+    let b = metrics(lex("fn a() { let x = call()?; match x { 1 => 2, _ => 0 } }", .Rust).tokens, .Rust)[0]
+    assert b.breakdown.branches == 1 && b.breakdown.errors == 1
+}

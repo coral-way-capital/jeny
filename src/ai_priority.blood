@@ -1,0 +1,87 @@
+namespace jeny
+
+// Ranking only. An identical token sequence does not prove identical
+// behavior (e.g. line-sensitive syntax), so preserve every static change.
+priv struct EditGroups {
+    named: Vec<EditFocus> = [],
+    code: Vec<EditFocus> = [],
+    other: Vec<EditFocus> = [],
+}
+
+priv fn token_digest(lexed: Lexed) -> [u8; 32] {
+    let digest = std.hash.Blake3.new()
+    for token in lexed.tokens {
+        digest.update(token.text)
+        digest.update("\u{0}")
+    }
+    for directive in lexed.directives {
+        digest.update(directive.name)
+        digest.update("\u{0}")
+    }
+    digest.finish()
+}
+
+priv fn intent_words(intent: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let s = std.text.ascii_lower_str(intent)
+    let i: u64 = 0
+    while i < s.len() {
+        if !id_part(s.byte(i)) { i += 1; continue }
+        let start = i
+        while i < s.len() && id_part(s.byte(i)) { i += 1 }
+        if i - start >= 3 { let _ = words.insert_str_view(s[start..i]) }
+    }
+    words
+}
+
+priv fn mentions_file(file: FileReport, words: Set<str>) -> bool {
+    if words.is_empty() { return false }
+    let name = std.text.ascii_lower_str(std.path.file_name(file.path) ?? file.path.clone())
+    let end = name.rfind(".") ?? name.len()
+    if words.contains_str(name[0..end]) { return true }
+    for f in file.functions {
+        if words.contains_str(std.text.ascii_lower_str(f.name)) { return true }
+    }
+    false
+}
+
+priv fn same_tokens(a: Analysis, b: Analysis, item: EditFocus) -> bool {
+    let .Some(x) = a.facts.token_digests.get_view(item.old) else { return false }
+    let .Some(y) = b.facts.token_digests.get_view(item.new) else { return false }
+    x == y
+}
+
+priv fn group_edits(a: Analysis, b: Analysis, intent: str) -> EditGroups {
+    let groups = EditGroups {}
+    let words = intent_words(intent)
+    for file in b.report.files {
+        let item = EditFocus { old: file.path.clone(), new: file.path.clone() }
+        if a.facts.review.single { item.old = a.report.files[0].path.clone() }
+        if !differing_files(a, b, item) { continue }
+        if mentions_file(file, words) { groups.named.push(move item) }
+        else if same_tokens(a, b, item) { groups.other.push(move item) }
+        else { groups.code.push(move item) }
+    }
+    if !a.facts.review.single { group_deletions(mut groups, a, b, words) }
+    groups
+}
+
+priv fn group_deletions(mut groups: EditGroups, a: Analysis, b: Analysis, words: Set<str>) {
+    for file in a.report.files {
+        let path = file.path
+        if b.facts.snapshots.contains(path) { continue }
+        let item = EditFocus { old: path.clone(), new: path.clone(), why: "File absent from newer snapshot" }
+        if mentions_file(file, words) { groups.named.push(move item) }
+        else { groups.code.push(move item) }
+    }
+}
+
+test "AI ranks named files and executable edits ahead of ordinary comment changes" {
+    let goals = intent_words("Preserve Cart discounts in `getPrice`.")
+    assert goals.contains_str("getprice") && goals.contains_str("cart")
+    let a = lex_source("return price(x, y); // old", .JavaScript, true)
+    let b = lex_source("return price(x, y); // new", .JavaScript, true)
+    let c = lex_source("return price(x, 0); // new", .JavaScript, true)
+    assert token_digest(a) == token_digest(b)
+    assert token_digest(b) != token_digest(c)
+}

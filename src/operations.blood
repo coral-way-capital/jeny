@@ -1,0 +1,103 @@
+namespace jeny
+
+// Syntactic evidence only. Call names do not establish what a library
+// does. Keep arithmetic separate from all possible effects.
+@derive(Copy, std.Json)
+priv struct Operations {
+    network: u64 = 0,
+    database_writes: u64 = 0,
+    filesystem: u64 = 0,
+    state_mutations: u64 = 0,
+    ui_updates: u64 = 0,
+    calculations: u64 = 0,
+}
+
+priv fn effect_groups(e: Operations) -> u64 {
+    let n: u64 = 0
+    for value in [e.network, e.database_writes, e.filesystem, e.state_mutations, e.ui_updates] {
+        if value > 0 { n += 1 }
+    }
+    n
+}
+
+priv fn operation_owner(t: Vec<Token>, i: u64) -> view str {
+    let k = i
+    while k >= 2 && i - k < 10 {
+        let dot = before(t, k)
+        if dot != "." && dot != "?." && dot != "::" { break }
+        if !(t[k - 2].kind is .Word) { break }
+        k -= 2
+        match t[k].text {
+            "db" | "prisma" | "database" | "sql" | "tx" | "fs" | "Fs" | "http" | "axios" | "reqwest" => break,
+            _ => {},
+        }
+    }
+    word(t, k)
+}
+
+priv fn ui_setter(name: str) -> bool {
+    if !name.starts_with("set") || name.len() <= 3 { return false }
+    if name == "setTimeout" || name == "setInterval" || name == "setImmediate" { return false }
+    std.text.is_ascii_upper(name.byte(3))
+}
+
+priv fn call_kind(name: str, owner: str) -> str {
+    match name {
+        "fetch" | "fetchJson" | "fetchJSON" | "XMLHttpRequest" | "axios" | "sendBeacon" => "network",
+        "get" | "put" | "delete" | "post" | "patch" | "request" if http_owner(owner) => "network",
+        "create" | "update" | "delete" | "insert" | "save" | "upsert" | "execute" |
+        "createMany" | "updateMany" | "deleteMany" if database_owner(owner) => "database",
+        "readFile" | "writeFile" | "readFileSync" | "writeFileSync" | "appendFile" | "unlink" => "file",
+        _ if owner == "fs" || owner == "Fs" => "file",
+        _ => mutation_kind(name, owner),
+    }
+}
+
+priv fn mutation_kind(name: str, owner: str) -> str {
+    match name {
+        "setState" | "dispatch" | "appendChild" | "removeChild" | "replaceChildren" | "setAttribute" => "ui",
+        "push" | "pop" | "splice" | "set" | "insert" | "remove" | "clear" | "add" if owner != name => "state",
+        _ if ui_setter(name) => "ui",
+        _ => "",
+    }
+}
+
+priv fn http_owner(owner: str) -> bool {
+    owner == "axios" || owner == "http" || owner == "reqwest"
+}
+
+priv fn database_owner(owner: str) -> bool {
+    match owner {
+        "db" | "database" | "prisma" | "sql" | "tx" => true,
+        _ => false,
+    }
+}
+
+priv fn record_call(mut e: Operations, kind: str) {
+    match kind {
+        "network" => e.network += 1,
+        "database" => e.database_writes += 1,
+        "file" => e.filesystem += 1,
+        "state" => e.state_mutations += 1,
+        "ui" => e.ui_updates += 1,
+        _ => {},
+    }
+}
+
+priv fn profile_operation(mut e: Operations, t: Vec<Token>, i: u64) {
+    let text = word(t, i)
+    match text {
+        "+" | "-" | "*" | "/" | "%" | "**" | "+=" | "-=" | "*=" | "/=" => e.calculations += 1,
+        _ => {},
+    }
+    if !(t[i].kind is .Word) { return }
+    let next = word(t, i + 1)
+    if next == "(" {
+        record_call(mut e, call_kind(text, operation_owner(t, i)))
+    } else if before(t, i) == "." && updating(next) {
+        match text {
+            "innerHTML" | "textContent" | "innerText" | "disabled" | "className" | "hidden" => e.ui_updates += 1,
+            _ => e.state_mutations += 1,
+        }
+    }
+}

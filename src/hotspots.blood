@@ -1,0 +1,125 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct Hotspot {
+    location: Location,
+    symbol: str,
+    complexity: u64,
+    cognitive: u64,
+    defaults: u64,
+    changes: u64 = 0,
+    dirty: bool = false,
+    score: u64 = 0,
+}
+
+priv fn history_add(mut h: History, prefix: str, file: FileReport) fails { GitIssue } {
+    let name = "${prefix}${file.path}"
+    if !safe_characters(name) || name.contains("\"") || name.contains("\\") {
+        fail git_issue("History cannot reliably trace quoted Git names. Exclude ${file.path} to continue.")
+    }
+    for f in file.functions {
+        let location = Location { path: file.path.clone(), line: f.line, end_line: f.end_line }
+        let row = Hotspot {
+            symbol: f.name.clone(), location: move location, complexity: f.complexity, cognitive: f.cognitive,
+            defaults: f.breakdown.defaults,
+        }
+        h.files.push_entry(name.clone(), h.rows.len())
+        h.rows.push(move row)
+        h.ranges.push(LineSpan { start: f.line - 1, end: f.end_line })
+    }
+}
+
+priv fn history_args(oid: str, days: u64, local: bool) -> Vec<str> {
+    let args: Vec<str> = ["-c", "core.quotePath=false", "-c", "diff.suppressBlankEmpty=false"]
+    if local { args.push("diff") }
+    else {
+        args.push("log")
+        args.push("--since=${days}.days.ago")
+        args.push("--first-parent")
+        args.push("--diff-merges=first-parent")
+        args.push("--format=")
+    }
+    for opt in ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"] {
+        args.push(opt.clone())
+    }
+    args.push(oid.clone())
+    args.push("--")
+    args
+}
+
+priv fn history_chunk(repo: GitRepo, mut h: History, paths: Vec<str>, start: u64, oid: str, days: u64) needs { std.sys.Process } fails { GitIssue } {
+    let end = std.num.min(paths.len(), start + 160)
+    for local in [true, false] {
+        let args = history_args(oid, days, local)
+        for i in start..end { args.push(":(top,literal)${paths[i]}") }
+        let result = git_run(repo, args, 67108864)?
+        if result.code != 0 { fail git_issue("Cannot read local Git history. Check the date range and repository.") }
+        trace_log(mut h, result.text, local)?
+    }
+}
+
+priv fn hotspot_order(a: Hotspot, b: Hotspot) -> Ordering {
+    if a.score != b.score { return b.score.cmp(a.score) }
+    if a.changes != b.changes { return b.changes.cmp(a.changes) }
+    if a.location.path != b.location.path { return std.text.cmp(a.location.path, b.location.path) }
+    a.location.line.cmp(b.location.line)
+}
+
+priv fn ranked_history(mut h: History, limit: u64) -> Vec<Hotspot> {
+    let ranked: Vec<Hotspot> = []
+    for item in h.rows {
+        if item.changes == 0 { continue }
+        let entry = item.clone()
+        entry.score = (entry.complexity - entry.defaults + entry.cognitive) * entry.changes
+        ranked.push(move entry)
+    }
+    ranked.sort_by { a, b => hotspot_order(a, b) }
+    if ranked.len() <= limit { return ranked }
+    let top: Vec<Hotspot> = []
+    for i in 0..limit { top.push(ranked[i].clone()) }
+    top
+}
+
+priv fn history_rows(a: Analysis, opts: Options) -> Vec<Hotspot> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } {
+    let dir = a.report.root
+    let repo = git_at(dir)?
+    let oid = resolve_revision(repo, "HEAD", false)?
+    let local = repo.clone()
+    local.root = dir.clone()
+    let folder = git_run(local, ["rev-parse", "--show-prefix"], 65536)?
+    if folder.code != 0 { fail git_issue("Cannot resolve the Git subdirectory.") }
+    let prefix = folder.text.strip_suffix("\n") ?? folder.text.clone()
+    let h = History {}
+    for file in a.report.files { history_add(mut h, prefix, file)? }
+    let paths = h.files.keys()
+    let first: u64 = 0
+    while first < paths.len() {
+        history_chunk(repo, mut h, paths, first, oid, opts.days)?
+        first += 160
+    }
+    ranked_history(mut h, opts.limit)
+}
+
+priv fn hotspots(a: Analysis, opts: Options) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let result = outcome(a.report, "hotspots")
+    result.days = .Some(opts.days)
+    result.hotspots = .Some([])
+    if !result.warnings.is_empty() { return result }
+    match try history_rows(a, opts) {
+        .Ok(rows) => result.hotspots = .Some(move rows),
+        .Err(e) => result.warnings.push(Notice { path: a.report.root.clone(), message: e.message.clone() }),
+    }
+    result
+}
+
+priv fn show_hotspots(mut out: str, result: Outcome) {
+    let .Some(days) = result.days else { return }
+    out.push("\nLast ${days} days of first-parent history   changes × (CC − defaults + cognitive)\n")
+    let .Some(rows) = result.hotspots else { return }
+    if rows.is_empty() { out.push("  No ranked changes in the selected window.\n"); return }
+    for item in rows {
+        let suffix = if item.dirty { "   local edits" } else { "" }
+        out.push("  ${item.score}   ${item.changes} commits   CC ${item.complexity}   Cog ${item.cognitive}   ${show_location(item.location)}   ${printable(item.symbol)}${suffix}\n")
+    }
+}
+

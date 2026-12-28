@@ -1,0 +1,122 @@
+namespace jeny
+
+// A regular file is either an immutable Git blob or a working tree path.
+// Reading Git's NUL-delimited output avoids interpreting tabs, spaces,
+// newlines, quotes, dashes or pathspec characters in source file names.
+priv struct GitTree {
+    files: Map<str, str> = Map.new(),
+}
+
+priv fn candidate_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    if project_file(path) { return true }
+    let .Ok(name) = try std.path.file_name(path) else { return false }
+    if !should_scan(name) { return false }
+    for part in path.split("/") {
+        if part == "." || part == ".." || part.is_empty() || default_skip(part) { return false }
+    }
+    true
+}
+
+priv fn git_excluded(path: str, patterns: Vec<str>) -> bool {
+    if project_file(path) { return true }
+    if patterns.is_empty() { return false }
+    let prefix = ""
+    for part in path.split("/") {
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(part)
+        if excluded(part, prefix, patterns) { return true }
+    }
+    false
+}
+
+priv fn tree_entry(fields: Vec<str>) -> str fails { GitIssue } {
+    if fields.len() != 3 { fail git_issue("Cannot parse a Git tree entry.") }
+    if fields[1] != "blob" || !fields[0].starts_with("100") { return "" }
+    if !object_id(fields[2]) { fail git_issue("Invalid blob ID in Git tree.") }
+    fields[2].clone()
+}
+
+priv fn index_entry(fields: Vec<str>) -> str fails { GitIssue } {
+    if fields.len() != 4 { fail git_issue("Cannot parse a Git index entry.") }
+    if fields[3] != "0" { fail git_issue("Resolve unmerged Git index entries before running this review.") }
+    if !fields[1].starts_with("100") { return "" }
+    if !object_id(fields[2]) { fail git_issue("Invalid blob ID in Git index.") }
+    // In sparse checkouts a skipped path may not exist on disk.
+    if fields[0] == "S" { return fields[2].clone() }
+    "disk"
+}
+
+priv fn record_entry(mut tree: GitTree, line: str, committed: bool) fails { GitIssue } {
+    if line.starts_with("? ") && !committed {
+        let name = line[2..]
+        if candidate_path(name) { tree.files.insert(name.clone(), "disk") }
+        return
+    }
+    let .Ok(split) = try line.find("\t") else { fail git_issue("Invalid file list from Git.") }
+    let path = line[split + 1..]
+    let fields = line[0..split].clone().split(" ")
+    let source = if committed { tree_entry(fields)? } else { index_entry(fields)? }
+    if !source.is_empty() && candidate_path(path) { tree.files.insert(path.clone(), move source) }
+}
+
+priv fn git_field(text: str, mut start: u64) -> str fails { GitIssue } {
+    let end = std.bytes.find_byte(text, start, text.len(), 0)
+    if end == text.len() { fail git_issue("Truncated Git file list.") }
+    let field = text[start..end].clone()
+    start = end + 1
+    field
+}
+
+priv fn git_entries(text: str, committed: bool) -> GitTree fails { GitIssue } {
+    let tree = GitTree {}
+    let start: u64 = 0
+    while start < text.len() {
+        let line = git_field(text, mut start)?
+        record_entry(mut tree, line, committed)?
+    }
+    tree
+}
+
+priv fn committed_files(repo: GitRepo, oid: str) -> GitTree needs { std.sys.Process } fails { GitIssue } {
+    if oid.is_empty() { return GitTree {} }
+    let args: Vec<str> = ["ls-tree", "-rz", "--full-tree", oid.clone(), "--"]
+    let out = git_run(repo, args, 67108864)?
+    if out.code != 0 { fail git_issue("Cannot read the requested Git tree from the local repository.") }
+    git_entries(out.text, true)?
+}
+
+priv fn target_files(repo: GitRepo, info: GitInfo, base: GitTree) -> GitTree needs { std.sys.Process } fails { GitIssue } {
+    if info.mode == "last" { return committed_files(repo, info.target_commit)? }
+    if info.mode == "staged" { return staged_tree(base, index_delta(repo, info.base_commit)?)? }
+    let args: Vec<str> = ["ls-files", "--cached", "-z", "-t", "--stage", "--others", "--exclude-standard"]
+    let out = git_run(repo, args, 67108864)?
+    if out.code != 0 { fail git_issue("Cannot read the Git index or local file list.") }
+    let tree = git_entries(out.text, false)?
+    for name in project_files() { tree.files.insert(name.clone(), "disk") }
+    tree
+}
+
+test "Git paths retain literal characters and avoid ignored or unsafe components" {
+    assert candidate_path("a b/-billing\tα\n.js")
+    assert !candidate_path("../bar.ts")
+    assert !candidate_path("lib/node_modules/a.ts")
+    assert !candidate_path("out/build.rs")
+    assert !candidate_path("src/test.d.ts")
+    assert git_excluded("app/x/f.blood", ["app/x"])
+    assert git_excluded("app/y/f.blood", ["*.blood"])
+    assert !git_excluded("app/z/f.blood", ["app/y"])
+}
+
+test "parse Git records without guessing where names start" {
+    let oid = std.text.repeat("ba", 20)
+    let staged = "H 100644 ${oid} 0\tsp ace/例\tfile.ts\u{0}"
+    let .Ok(a) = try git_entries("S 100644 ${oid} 0\tsp ace/例\tfile.ts\u{0}", false) else { assert false; return }
+    assert (a.files.get_str("sp ace/例\tfile.ts") ?? "") == oid
+    let .Ok(b) = try git_entries("${staged}? new\nline.rs\u{0}", false) else { assert false; return }
+    assert (b.files.get_str("new\nline.rs") ?? "") == "disk"
+    assert (b.files.get_str("sp ace/例\tfile.ts") ?? "") == "disk"
+    assert (try git_entries("M 100644 ${oid} 1\tmerge.ts\u{0}", false)).is_err()
+    assert (try git_entries("100644 blob ${oid}\tname.ts", true)).is_err()
+}
+

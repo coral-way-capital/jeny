@@ -1,0 +1,65 @@
+namespace jeny
+
+// Local AI is opt-in for this invocation only. File contents, configuration
+// in a repository, proxy variables and model messages cannot enable it.
+priv struct AiOptions {
+    enabled: bool = false,
+    preview: bool = false,
+    intent: str = "",
+    port: u64 = 0,
+    timeout: u64 = 240,
+    timeout_given: bool = false,
+}
+
+priv fn wants_ai(options: AiOptions) -> bool {
+    options.enabled || options.preview
+}
+
+priv fn ai_value_option(name: str) -> bool {
+    name == "--ai-port" || name == "--ai-timeout" || name == "--intent"
+}
+
+priv fn set_ai_option(mut options: AiOptions, name: str, value: str) -> bool {
+    if name == "--intent" {
+        if value.len() > 1000 || value.trim().is_empty() { return false }
+        options.intent = value.clone()
+        return true
+    }
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 { return false }
+    match name {
+        "--ai-port" if n <= 65535 => options.port = n,
+        "--ai-timeout" if n <= 900 => { options.timeout = n; options.timeout_given = true },
+        _ => return false,
+    }
+    true
+}
+
+priv fn enable_ai(mut options: AiOptions, args: Vec<str>, mut i: u64, separate: bool) {
+    options.enabled = true
+    if separate && i < args.len() && args[i] == "local" { i += 1 }
+}
+
+priv fn validate_ai(ai: AiOptions) -> Option<str> {
+    if !wants_ai(ai) && (ai.port > 0 || ai.timeout_given || !ai.intent.is_empty()) {
+        return .Some("Add --ai for local analysis or --ai-preview to see the input.")
+    }
+    .None
+}
+
+test "AI stays off by default, supports an explicit preview and accepts only local endpoints" {
+    let .Ok(plain) = parse_options(["review", "before", "after"]) else { assert false; return }
+    assert !wants_ai(plain.ai)
+    let .Ok(opts) = parse_options(["explain", "--ai", "local", "--ai-port=8080", "x.ts", "--intent", "Keep discounts"]) else { assert false; return }
+    assert opts.ai.enabled && opts.explain && opts.root == "x.ts"
+    assert opts.ai.port == 8080 && opts.ai.intent == "Keep discounts"
+    assert parse_options(["prune", "--ai-preview", "--intent=test"]).is_ok()
+    assert parse_options(["--ai=remote"]).is_err()
+    assert parse_options(["--ai-port=8123"]).is_err()
+    assert parse_options(["--ai", "--ai-port=0"]).is_err()
+    assert parse_options(["--ai", "--ai-port=65536"]).is_err()
+    assert parse_options(["--ai", "--ai-timeout=0"]).is_err()
+    assert parse_options(["--ai", "--ai-timeout=901"]).is_err()
+    assert parse_options(["--intent=goal"]).is_err()
+}
+

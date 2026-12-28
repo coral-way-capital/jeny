@@ -1,0 +1,161 @@
+namespace jeny
+
+priv struct InputUse {
+    name: str,
+    line: u64,
+    read_line: u64 = 0,
+    returned: bool = false,
+}
+
+priv struct ReturnShape {
+    call: str = "",
+    args: Vec<str> = [],
+    names: Vec<str> = [],
+    line: u64 = 0,
+    literal: str = "",
+}
+
+priv fn atomic_value(t: Vec<Token>, i: u64) -> bool {
+    if i >= t.len() { return false }
+    if t[i].kind is .Literal { return true }
+    match t[i].text {
+        "true" | "false" | "null" | "undefined" | "None" => true,
+        _ => false,
+    }
+}
+
+priv fn call_arguments(mut shape: ReturnShape, t: Vec<Token>, start: u64, stop: u64) {
+    let open = start + 1
+    if word(t, open) != "(" || !paired(t, open) || t[open].mate + 1 != stop { return }
+    shape.call = t[start].text.clone()
+    let i = open + 1
+    while i < stop - 1 {
+        let end = after_group(t, i)
+        if end + 1 != stop && word(t, end) != "," { shape.args.clear(); return }
+        shape.args.push(if atomic_value(t, i) { t[i].text.clone() } else { "" })
+        shape.names.push(if t[i].kind is .Word { t[i].text.clone() } else { "" })
+        i = end + 1
+    }
+}
+
+priv fn last_return(t: Vec<Token>, s: Scope) -> u64 {
+    let first = s.first
+    let i = s.first
+    while i < s.limit {
+        if word(t, i) == "return" { first = i + 1 }
+        i = after_group(t, i)
+    }
+    first
+}
+
+priv fn direct_result(t: Vec<Token>, s: Scope) -> ReturnShape {
+    let shape = ReturnShape {}
+    let start = last_return(t, s)
+    let stop = s.limit
+    if start < stop && before(t, stop) == ";" { stop -= 1 }
+    if word(t, start) == "await" { start += 1 }
+    if start >= stop { return shape }
+    shape.line = t[start].line
+    if start + 1 == stop && atomic_value(t, start) { shape.literal = t[start].text.clone() }
+    else { call_arguments(mut shape, t, start, stop) }
+    shape
+}
+
+priv fn input_use(t: Vec<Token>, span: BindingSpan, s: Scope, i: u64) -> InputUse {
+    let param = InputUse { name: t[i].text.clone(), line: t[i].line }
+    if span.read <= i || span.read >= s.limit { return param }
+    param.read_line = t[span.read].line
+    param.returned = before(t, span.read) == "return" || span.read + 1 == s.limit
+    param
+}
+
+priv fn collect_inputs(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    if s.parameters == 0 || s.params_at >= t.len() { return }
+    let limit = if paired(t, s.params_at) { t[s.params_at].mate } else { s.params_at + 1 }
+    let items: Vec<InputUse> = []
+    for i in s.params_at..limit {
+        if t[i].previous != std.u32.MAX { continue }
+        items.push(input_use(t, spans[i], s, i))
+    }
+    // Destructuring and nested defaults can make position ambiguous.
+    if items.len() != s.parameters { return }
+    rev.inputs = move items
+    rev.result_shape = direct_result(t, s)
+}
+
+priv fn replaced_slot(old: Revision, new: Revision, slot: u64) -> Option<u64> {
+    let a = old.result_shape
+    let b = new.result_shape
+    if a.call.is_empty() || a.call != b.call || a.args.len() != b.args.len() { return .None }
+    for i in 0..a.args.len() {
+        if a.names[i] == old.inputs[slot].name && !b.args[i].is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn input_change(old: Revision, new: Revision, slot: u64, mut loc: Location) -> str {
+    let value = new.result_shape
+    let index = replaced_slot(old, new, slot)
+    let arg = index ?? slot
+    if new.inputs[slot].read_line != 0 && index.is_none() {
+        if !old.inputs[slot].returned || value.literal.is_empty() { return "" }
+    }
+    if !value.literal.is_empty() {
+        loc.line = value.line
+        return "constant return ${value.literal}"
+    }
+    if arg < value.args.len() && !value.args[arg].is_empty() {
+        loc.line = value.line
+        return "${value.call} argument ${arg + 1} is ${value.args[arg]}"
+    }
+    "no observed read of ${new.inputs[slot].name}"
+}
+
+priv fn discard_input(mut out: Outcome, old: Revision, new: Revision, slot: u64) {
+    let a = old.inputs[slot]
+    let b = new.inputs[slot]
+    if a.read_line == 0 { return }
+    let loc = at_line(new.location.path, b.line)
+    let after = input_change(old, new, slot, mut loc)
+    if after.is_empty() { return }
+    loc.end_line = loc.line
+    let row = Insight {
+        rule: "lost-parameter", location: loc.clone(), symbol: new.name.clone(),
+        reason: "Input ${a.name} was read before. Check that ${b.name} still affects the result, including non-default values.",
+        before: "reads ${a.name}", after: move after,
+    }
+    cite(mut row, "before", at_line(old.location.path, a.read_line), "Previous input read")
+    cite(mut row, "after", loc, "Check use of parameter ${slot + 1}")
+    out.findings.push(move row)
+}
+
+// Report a deleted parameter only when the remaining names are intact and
+// in their original order. Give destructuring and renames the benefit of doubt.
+priv fn removed_inputs(mut out: Outcome, old: Revision, new: Revision) {
+    if new.inputs.len() != new.input_count || old.input_count <= new.input_count { return }
+    let kept: u64 = 0
+    let removed: Vec<u64> = []
+    for i in 0..old.inputs.len() {
+        if kept < new.inputs.len() && old.inputs[i].name == new.inputs[kept].name {
+            kept += 1
+        } else if old.inputs[i].read_line != 0 { removed.push(i) }
+    }
+    if kept != new.inputs.len() { return }
+    for i in removed {
+        let p = old.inputs[i]
+        let row = Insight {
+            rule: "lost-parameter", location: new.location.clone(), symbol: new.name.clone(),
+            reason: "The earlier function read ${p.name}. Check how callers supply this value now.",
+            before: "reads ${p.name}", after: "parameter removed",
+        }
+        cite(mut row, "before", at_line(old.location.path, p.read_line), "Previous input read")
+        cite(mut row, "after", new.location, "Changed declaration")
+        out.findings.push(move row)
+    }
+}
+
+priv fn compare_inputs(mut out: Outcome, old: Revision, new: Revision) {
+    if old.inputs.is_empty() { return }
+    if old.inputs.len() != new.inputs.len() { removed_inputs(mut out, old, new); return }
+    for k in 0..old.inputs.len() { discard_input(mut out, old, new, k) }
+}

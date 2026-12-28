@@ -1,0 +1,624 @@
+# Using Jeny 0.9.0
+
+The Blood executable reads local files, builds indexes in memory and prints
+a report. Jeny leaves the checkout untouched. Only an explicit `--test`
+runs a test command. Pathless `review`, pathless `verify` and `hotspots`
+use local Git. Other static checks work with just the executable.
+The [optional AI mode](#local-ai) sends selected excerpts to a local Inkling
+model for additional notes.
+
+Use `./bin/jeny explain demo` to see the measurements and their contributing
+decisions. This is shorthand for `./bin/jeny scan demo --explain`. Add `--ai`
+to either command to request model advice.
+
+## Agent workflow
+
+`jeny next [PATH] --json` returns `available` and an ordered `tasks` array.
+The default limit is 1. Use `--limit N` for a larger queue. An empty array
+on exit 0 means the scan has no ranked tasks. Exit 2 means the scan was
+incomplete. Manual tasks sort after eligible edits and carry `manual_reason`.
+Review uncertain deletions, silent errors, tests and unnamed functions by hand.
+
+For a provider-specific queue, run `jeny next --agent inkling --json`
+(or choose `codex`, `claude` or `antigravity`). This still works offline. It selects the
+same eligible tasks as `fix --agent inkling --preview` with the same
+options. It skips manual tasks and selects at most one per file. `available`
+counts all ranked tasks and `skipped` counts ranges passed over because of
+input limits. Requests are limited to 10,000 serialized bytes for Inkling
+and 32,768 for the CLI adapters. A pinned ID that exceeds the limit returns
+an incomplete result and never selects a substitute.
+
+Each task has a baseline ID, rule, symbol, path and inclusive line range,
+goal, constraints, target rules and evidence. Where applicable it includes
+the function measurements and a suggested delegation. The ID depends
+on the target and source digests, including related files cited as
+evidence. Absolute checkout paths and Git line-ending conversion do not
+change the ID. IDs identify work and are not credentials.
+
+### Try the included task without a provider
+
+```sh
+./bin/jeny next demo --json
+./bin/jeny fix JNY-5c70720e91d9dc7b demo --agent codex --preview --json
+./bin/jeny verify JNY-5c70720e91d9dc7b demo demo-ai --json
+```
+
+The last command deliberately exits 1. An eight-line reduction still
+drops a discount. To check a valid, single-file edit, make a disposable
+candidate with the corrected wrapper. The other files in `demo-after`
+contain unrelated edits and would fail the scope check.
+
+```sh
+candidate=$(mktemp -d)
+cp -R demo/. "$candidate/"
+cp demo-after/cart.ts "$candidate/cart.ts"
+./bin/jeny verify JNY-5c70720e91d9dc7b demo "$candidate" --json
+```
+
+That returns `static-pass`. If you have Bun, the following sample additionally
+checks three cart totals on independent copies of the original and candidate.
+
+```sh
+./bin/jeny verify JNY-5c70720e91d9dc7b demo "$candidate" \
+  --test bun --test-arg=-e \
+  --test-arg 'import {cartTotal} from "./cart.ts"; for(const [n,total] of [[5,25],[50,0],[-3,30]]) if(cartTotal([10,20],n)!==total) process.exit(1)' \
+  --json
+```
+
+### Request a patch from an installed agent
+
+```sh
+jeny next --limit 3 --json
+jeny fix --agent codex --preview
+jeny fix --agent codex --patch > cleanup.patch
+git apply --check cleanup.patch
+```
+
+Choose one provider per run. The three external adapters use the installed
+CLI on PATH with its own login, quota, data handling and network settings.
+Jeny has no model credentials and never silently switches providers.
+
+| Flag | Mechanism |
+| --- | --- |
+| `--agent codex` | `codex exec` in a temporary directory with a read-only sandbox, ephemeral mode, shell tools disabled and a JSON schema |
+| `--agent claude` | `claude -p` in a temporary directory with tools disabled, no saved session and a JSON schema |
+| `--agent antigravity` or `--agent agy` | [Google Antigravity CLI](#google-antigravity-cli) in a temporary directory with strict permissions and structured input and output |
+| `--agent inkling` | The local launcher described under [local AI](#local-ai), or a trusted local server selected by `--ai-port` |
+
+Use a current CLI with support for the requested flags. A missing or
+incompatible provider returns an incomplete result. Only intentionally
+invoking a provider can submit the selected code. `--preview` shows the
+structured request locally, including file paths, task evidence and the
+selected source range. Check for secrets first. `--intent` can add a goal.
+A provider CLI may add its own context and system instructions.
+
+Each agent supplies just one `replacement` string. Jeny constructs the edit
+in memory, rescans, checks for new review findings and requires measurable
+improvement on the task. A proposed delegation has to pass the original
+arguments in order. For ordinary imports, Jeny checks that the module
+and other names are preserved. Partial imports and complex forms may need
+manual review. A constrained patch can still contain faulty code. Inspect the
+diff and test it in a trusted environment before applying it.
+
+Use `fix ID [PATH]` or `--id ID` for a specific task. Without an ID, `--limit`
+selects up to 25 independent proposals, one per file. Each is evaluated
+against the same baseline. Run your full suite on the combined result.
+`--json` contains a result per attempt and a patch for each accepted
+proposal. `--patch` writes a unified diff only for a fully successful,
+nonempty batch. Use the scan root as the directory for `git apply`.
+The working tree, Git index and history stay unchanged.
+
+### Google Antigravity CLI
+
+Check the proposed input from your project directory. Both commands run
+offline, even before you install Antigravity.
+
+```sh
+jeny next --agent antigravity --json
+jeny fix --agent agy --preview
+```
+
+To request an edit, [install Antigravity CLI](https://antigravity.google/docs/getting-started/),
+make sure `agy` is on PATH and run `agy` once to [sign in](https://antigravity.google/docs/install/). Jeny was tested
+with `agy` 1.6.3. The short and long names both report `"agent":"antigravity"`
+in JSON. Pin a specific task by putting its ID after `fix`.
+
+```sh
+jeny fix --agent agy --patch > cleanup.patch && git apply --check cleanup.patch
+```
+
+This prints the proposed diff to a file and checks that Git can apply it.
+Review the diff before applying it. Run `jeny verify ID --json` after applying
+it to a clean Git baseline. Supply `--test` if you also want to run a trusted
+test. To diagnose a failed request, repeat the command without `--patch`,
+using `--json` to read the result and reason. A new request can use quota.
+
+Jeny sends the selected task, source range and optional intent over
+[structured stdin](https://antigravity.google/docs/cli/headless/) from a
+private temporary directory. It requests a separate CLI process, strict
+permissions and a terminal sandbox. The session
+[denies](https://antigravity.google/docs/permissions/) file reads and
+writes, commands, URL operations and MCP calls. Jeny accepts only the
+structured replacement in the successful final result. Tool activity,
+a missing result or an unavailable CLI gives `incomplete` and exit 2.
+Jeny does not switch providers or apply edits. Antigravity uses your own
+login and settings and may retain history and transmit code to its provider.
+
+### Verify an external edit
+
+Start with a clean Git root. Get the ID with `jeny next --json`. After
+your agent edits the selected range, run `jeny verify ID --json`. The
+default baseline is HEAD. Use the same selectors as Git review for
+`--staged`, `--last` or `--since REV`. For a dirty starting tree, keep
+a separate copy and pass `verify ID BEFORE AFTER`. Use the same scan root,
+limits and exclusions. Only the selected lines of one scanned file may
+change. Ignored or unsupported files are outside the comparison.
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `preview` | 0 | Jeny printed the selected input without invoking a provider. |
+| `empty` | 0 | No automatic task selected. An empty `--patch` request exits 1. |
+| `static-pass` | 0 | The target improved and static review found no regression. Runtime behavior remains unverified. |
+| `verified` | 0 | Static checks and the requested tests passed on both versions. |
+| `rejected` | 1 | No improvement, out-of-scope edits, a regression or failing candidate tests. |
+| `incomplete` | 2 | Missing or stale baseline, read error, unavailable agent, invalid output, timeout or failing baseline tests. |
+
+`--test PROGRAM` runs one trusted executable with literal, repeatable
+`--test-arg VALUE` arguments in separate temporary directories. Jeny does
+not construct a shell command. Those directories hold only supported scanned
+source files. The test environment has PATH, a private HOME and TMPDIR, LANG
+and CI. Manifests, installed dependencies, credentials and Git metadata
+are not copied. This is **not an OS sandbox**. A test can execute generated
+code with your permissions. Use a separate sandbox for untrusted changes.
+For projects needing full dependencies or fixtures, run the full suite
+in your own disposable checkout. The timeout per request or test is
+`--timeout N`, 1 to 900 seconds, default 240.
+
+## Metrics and silent failures
+
+```sh
+./bin/jeny metrics showcase/src/orders.ts --explain
+./bin/jeny check showcase --max-live 8 --max-effects 2 --json
+```
+
+`metrics` is a shortcut for `scan --functions`. Function JSON includes
+the following measurements.
+
+- `breakdown` partitions cyclomatic increments into branches, early guards,
+  loops, logical operators, nullish defaults and error paths. Sum those six
+  counts and add one for entry. `nested` overlaps those categories.
+- `variables` estimates simple lexical lifetimes from declaration to last
+  observed read. It records the peak overlap and line, the longest span
+  and the count of distinct reassigned locals. This is a reading aid,
+  independent of compiler liveness and heap use.
+- `effects` counts likely network calls, database writes, file operations,
+  state changes and UI updates from names and syntax. Arithmetic is reported
+  separately. A setter such as `setTotal` can do something else at runtime.
+  In the example, `saveOrder` crosses four effect categories.
+- `silent-failure` marks empty handlers and direct fallback values, including
+  simple `.catch` callbacks and ignored native `Err(_)` arms. The sample
+  returns `null` on both bad input and an exception. Decide whether the
+  caller needs a different recovery path.
+
+## Coupling, drift and hotspots
+
+```sh
+./bin/jeny coupling showcase --explain
+./bin/jeny drift showcase --json
+jeny hotspots --days 90 --limit 5 --json
+```
+
+`coupling` lists internal file dependencies. Fan-in counts importing files
+and fan-out counts imported files. Depth is the longest outgoing chain
+after collapsing cycles. Each cycle group gets a concrete closing path.
+The [showcase config](showcase/jeny.json) also forbids a domain-to-UI
+import. See [configuration](README.md#ignore-folders-and-set-boundaries)
+for matching rules. Resolution covers simple relative and unambiguous
+`@/` web imports, common Rust module paths and unique same-namespace Blood
+calls. External packages, custom resolvers and dynamic dispatch limit coverage.
+
+`drift` compares normalized function bodies and top-level calculations.
+It reports one changed operator, numeric value, boolean or recognized math
+method, with evidence from both copies. The sample formulas agree on 11 of 12
+tokens. At 104 × 0.16, `round` gives 17 and `floor` gives 16. This example
+isolates a subexpression. It cannot determine which policy is correct.
+The defaults are 8 tokens and 1 line, with a hard range of 5–4096 tokens.
+Very common patterns are sampled, with a notice in `uncertain`.
+
+`hotspots` traces current function lines back through local first-parent
+Git diffs. The default is 20 results over 90 days. The ranking is
+`changes × (complexity − defaults + cognitive)`. A commit counts once
+per function. Working edits set `dirty` and do not add a commit. A function
+with no matching committed history is omitted. Renames, moved lines, shallow
+clones and substantial rewrites can truncate or distort this estimate.
+
+## Improve · Find one change that addresses several issues
+
+```sh
+./bin/jeny improve demo --explain
+./bin/jeny improve demo --json
+```
+
+The first suggestion is for [cartTotal](demo/cart.ts#L3). A normal scan
+reports the unused `oldTotal` binding separately from the 67-token match
+with [receiptTotal](demo/receipt.js#L1). The import on line 1 connects those
+findings. Keep the public wrapper and consider replacing its body with
+
+```ts
+return oldTotal(prices, discount);
+```
+
+The [second snapshot](demo-after/cart.ts#L3) shows that edit. Nine executable
+body lines become one. Applying only this edit to a scratch copy takes the
+scan from 55 to 47 code lines and from five to three findings. The second
+snapshot also adds a Blood test and changes a Rust condition.
+
+### How the recommendation is checked
+
+1. Match duplicate regions using the same minimum token and line counts as
+   `scan`. Operators, method names and literals must agree.
+2. For JavaScript and TypeScript, follow a direct, named relative import to
+   one scanned file and one directly exported function. An alias is allowed.
+   An extensionless path must have exactly one matching file.
+3. Check that the match covers both executable bodies at the same offset.
+   Link parameters by position and locals by declaration. Exclude uncertain
+   captures, default arguments, async functions and unsupported calls.
+   The recognized operations include a small set of `Math` functions.
+4. Link the copy to an unused import only when these checks pass. Changing
+   `Math.round` to `Math.floor` still leaves 57 matching tokens in the demo.
+   In that case Jeny shows `review-duplicate` without proposing delegation.
+
+Check that both implementations should evolve together. Jeny has no type
+checker or knowledge of your bundler. Package resolution, re-exports, path
+aliases, dynamic imports and index-file lookup are outside this rule.
+
+Across all four languages, Jeny also groups excessive complexity, nesting,
+line count and parameter count for the same function. Direct reuse comes
+first. Other ties favor more underlying findings, then more estimated lines
+saved, then source order by path and line. Import-only and dead-code cleanup
+belong in `prune`. The raw scan findings remain available in JSON.
+
+## Git review
+
+Run Jeny inside the repository using `jeny` on PATH or an absolute path to
+the executable. It finds the working tree root even from a subdirectory.
+All four modes work locally. Choose one comparison per invocation.
+
+| Command | Before | After |
+| --- | --- | --- |
+| `jeny review` | HEAD | Current working tree |
+| `jeny review --staged` | HEAD | Staged index |
+| `jeny review --since <revision>` | The specified local commit | Current working tree |
+| `jeny review --last` | First parent of HEAD | HEAD |
+
+### Review what you’re about to commit
+
+Suppose you staged the [broken cart](demo-ai/cart.ts#L4), then fixed it in
+your editor. The working file passes `discount`, but the staged file still
+passes zero. Compare the two previews.
+
+```sh
+jeny review --staged --ai-preview --intent "Preserve cart discounts"
+jeny review --ai-preview --intent "Preserve cart discounts"
+```
+
+The first preview shows the staged change and selects the helper from the
+index. The second shows the local fix. To ask Inkling about the proposed
+commit, run `jeny review --staged --ai --intent "Preserve cart discounts"`.
+Jeny never stages the fix, updates a ref, changes branches or makes a commit.
+
+### Scope and history
+
+- The working tree includes staged and unstaged edits as they look on disk,
+  plus non-ignored untracked files. If you stage an edit and then restore
+  the original text on disk, plain `review` sees the original. Use `--staged`
+  to see the edit. A `git add -N` placeholder has no staged content.
+- `--since` accepts a local branch, tag, commit ID or revision such as
+  `HEAD~3`. It compares directly with that revision, including any subsequent
+  local edits. If you want a branch-point comparison, supply the merge base.
+  For example, `jeny review --since "$(git merge-base main HEAD)"`.
+- `--last` compares a merge commit with its first parent. Before the first
+  commit, ordinary and staged review use an empty starting tree. Reviewing
+  the first commit with `--last` also starts empty. A missing commit, shallow
+  boundary with unavailable parent, or conflicted index in an index-dependent
+  mode produces a warning and exit 2. Jeny does not fetch missing history.
+- Jeny reads eligible source on both sides so it can compare references,
+  tests and duplicates across files. It reads Git blobs in memory, without
+  creating a second checkout or persisting a snapshot. Files outside the
+  supported languages and generated files follow the usual exclusions.
+  Patterns in either snapshot’s root `jeny.json`, `.jeny.json` or `.jenyignore` apply to both sides.
+  `--exclude` applies to both as well. Symlinks and submodule trees are skipped.
+- Changes are based on source contents. LF and CRLF compare equally in Git
+  review. File mode changes alone do not count. Custom clean and smudge
+  filters are not run, so locally transformed source can differ from its
+  recorded blob. A rename appears as a deletion and an addition. To pair
+  renamed files directly, use the two-path form below.
+- Use `jeny review BEFORE AFTER` for existing directories or files without
+  Git. You cannot mix those paths with a Git selector. A clean Git comparison
+  or one with no supported sources is a valid empty result.
+
+### Reports
+
+Use `--explain` to list added, modified and deleted source paths. The final
+file count covers the entire analyzed newer snapshot. `--functions` includes
+its measurements. `--fail-on-findings` exits 1 for static findings. An added
+file, a deletion, an unmatched function or an AI note alone does not fail it.
+
+```sh
+jeny review --since main --explain
+jeny review --last --fail-on-findings --json
+jeny review --staged --json --ai-preview
+```
+
+A successful Git comparison adds a `git` object in JSON. `mode` is `worktree`,
+`staged`, `since` or `last`. `repository` is the working tree root. `base` and
+`target` label the two versions. Available full revision IDs appear in
+`base_commit` and `target_commit`. The `changes` array contains `path` and
+`status` for each changed source. Status is `added`, `modified` or `deleted`.
+The existing `findings`, `unmatched`, `warnings` and optional `ai` fields keep
+their meanings. Explicit comparisons omit `git`.
+
+## Review · Compare two snapshots
+
+```sh
+./bin/jeny review demo demo-after --explain
+./bin/jeny review demo/delivery.rs demo-after/delivery.rs --json
+./bin/jeny review demo demo-after --fail-on-findings
+```
+
+The final example intentionally exits with 1. Both versions of `delivery_fee`
+have the same complexity. The [old comparison](demo/delivery.rs#L6) and
+[new comparison](demo-after/delivery.rs#L6) disagree on one boundary.
+
+| Weight | `weight > 25` | `weight >= 25` |
+| --- | --- | --- |
+| 24 | false | false |
+| 25 | false | true |
+| 26 | true | true |
+
+For a useful regression test, pass a package weighing 25 and enable express
+delivery. Jeny evaluated the comparison in isolation. The surrounding
+branches determine whether the comparison runs and what the final fee is.
+
+### What did the refactor improve?
+
+`effectiveness` reports totals for changed files, before and after.
+Compare code lines, function counts, decisions excluding entry points,
+peak cyclomatic and cognitive complexity, nesting, overlapping locals
+and internal dependencies. `redistributed` flags a lower peak with
+the same or more decisions spread across more functions. Review also
+reports new cycles and boundary violations. `lost-parameter` identifies a
+formerly read input that was removed, no longer read or replaced by a
+literal in a recognized result. The analysis skips ambiguous functions
+and complex destructuring. It cannot prove behavior is unchanged.
+
+### What counts as a change
+
+- Directory scans pair functions by relative path, language or Blood
+  namespace, recognized enclosing scope and name. Two explicit files can
+  have different filenames. Line movement and comments do not determine
+  identity. Unmatched functions and ambiguous names appear separately.
+- For simple comparisons, Jeny pairs an identifier or dotted name with a
+  decimal integer literal on either side. Digit separators and common Rust
+  and Blood integer suffixes are supported. It checks the boundary
+  and adjacent values. It can also show a changed threshold when the
+  operand is unique, and a missing early exit when no simple comparison
+  remains. Repeated ambiguous conditions, calls, arithmetic expressions,
+  floats and magnitudes above 9,007,199,254,740,990 are skipped.
+- An explicitly public or exported function can produce a signature change,
+  including changed Blood effects. This is a comparison of declaration
+  tokens. It does not resolve types or infer API compatibility.
+- Jeny pairs uniquely named tests in the same language even across files.
+  It checks for skips, missing titles, fewer recognizable assertions and
+  a small set of JS and TypeScript matcher changes such as `toEqual` to
+  `toBeDefined`. A rename can appear as a missing test. Check the evidence.
+- Jeny also compares counts of issues per path, rule and symbol. It reports
+  new issues and growth above a configured limit. Duplicate counts are
+  compared per pair of paths, so replacing one copy with another on the same
+  paths can leave the count unchanged. New web suppression comments such as
+  `// @ts-ignore` or `// eslint-disable-next-line` are counted per file.
+  Only actual line comments count for that check.
+
+Use two complete trees with comparable ignore rules. A file excluded from
+one snapshot may look absent. Renamed functions and moved files do not get
+a behavior comparison in directory mode. A report with zero findings
+cannot establish that two programs behave identically.
+
+## Prune · Trace the callers before removing anything
+
+```sh
+./bin/jeny prune demo --explain
+./bin/jeny prune demo-after --explain
+```
+
+In the original snapshot, `retired_rate` has no observed caller. In the
+second snapshot a [historical test](demo-after/rates_test.blood#L3) calls
+it. The production path is unchanged.
+
+```text
+test "historical fee" -> retired_rate
+handling_fee          -> current_rate
+```
+
+| Classification | What the evidence supports |
+| --- | --- |
+| `unreferenced` | No observed entry point reaches this private helper. A closed cycle alone does not make it reachable. Check callers outside the scan. |
+| `test-only` | Follow the test path and check whether the behavior is still required. |
+| `keep` | A production reference reaches the helper. Use `--explain` to see the path, including callbacks. |
+| `unknown` | A possible string lookup, dynamic access or ambiguous definition makes removal advice unreliable. |
+| `unused-import` | The binding appears unused. Verify module side effects before removing an import. |
+| `unreachable` | A direct exit precedes the statement in the same block. |
+
+Public functions and protected entry points are excluded from private
+removal candidates. The graph tracks production, test and uncertain
+references separately. It stores one shortest path per origin, showing at
+most the last 32 references in a long chain. Private definitions in recognized
+test files are excluded from the shortlist.
+
+Jeny recognizes Blood test blocks, Rust test attributes and `cfg(test)`
+regions, common `test` and `it` calls and test filename conventions. Ordinary
+references outside candidate functions serve as entry points. Web modules
+are isolated. Plain scripts share a name index, Blood uses namespaces and
+Rust uses conservative name matching. Generated calls, frameworks, reflection,
+unrecognized test runners and files outside the selected tree can hide or
+misclassify callers. Scan the project root when possible.
+
+## Local AI
+
+Use `--ai` for one advisory pass after the static analysis. It accepts
+`--ai local` and `--ai=local` as aliases. No configuration file can turn on AI.
+You can always inspect the same inputs first.
+
+```sh
+./bin/jeny review demo demo-ai --ai-preview --intent "Preserve discounts"
+./bin/jeny review demo demo-ai --ai --intent "Preserve discounts" --json
+./bin/jeny improve demo --ai
+./bin/jeny prune demo-after --ai
+./bin/jeny explain examples/routing.rs --ai
+```
+
+### What the model can add
+
+In [demo-ai/cart.ts](demo-ai/cart.ts#L4), `cartTotal` still accepts a discount.
+It passes `0` into `oldTotal`, an alias for
+[receiptTotal](demo-ai/receipt.js#L1). The earlier code applies the discount.
+The wrapper is smaller. Static review flags `lost-parameter` at line 4. A local
+Inkling run cited line 4 and recommended forwarding `discount` and adding a
+positive-discount test. Try `cartTotal([10, 20], 5)`. The original returns
+`25` and the broken wrapper returns `30`. Compare the
+[corrected wrapper](demo-after/cart.ts#L4).
+
+| Command | How Jeny selects context |
+| --- | --- |
+| `review` | Starts with locations of static changes, then samples changed files, including changes without new findings. Keeps both versions together and uses spare room for a distant edit in the same file. For a direct named JS or TS import it can include an unchanged exported helper already inside the scan. |
+| `improve` | Starts with the highest-ranked refactorings and their supporting copies, imports or definitions. |
+| `prune` | Includes removal candidates, caller evidence and uncertain references. A missing caller in a sample never proves that deletion is safe. |
+| `scan`, `check`, `explain` | Samples findings and matching copies. If no findings were selected, these commands and `improve` can sample a function from the first file with code. |
+
+For a busy review, Jeny selects static findings first. It then gives
+priority to changed files or functions named in `--intent`, using
+case-insensitive matches on identifier words of at least three bytes.
+It favors edits that change the code tokens over edits to comments or
+spacing. This ranking affects only AI evidence. The static report still
+covers the full comparison.
+
+### Running Inkling
+
+**On demand** is the default for `--ai`. Jeny executes the trusted launcher
+`~/bin/inkling-server` using a private Unix socket in a temporary directory
+with mode `0700`. It waits for `GET /health`, sends one non-streaming request to
+`POST /v1/chat/completions`, then stops its child and removes the socket.
+A nonblocking lock on that launcher prevents simultaneous Jeny jobs from
+loading the same installation twice. Interrupting the request with Ctrl-C
+cancels AI and leaves the static report available.
+
+The tested installation uses Inkling 2 Mini IQ4_NL with llama.cpp
+`llama-server` build b12600. The executable, weights and launcher are
+separate from Jeny. Jeny downloads nothing. To use a different trusted
+launcher, set `JENY_INKLING_SERVER` to its absolute path. Jeny starts it
+from `/` with a small environment including `HOME`, a system `PATH`,
+`INKLING_HOST` (the Unix socket filename) and `INKLING_CTX=12288`.
+The launcher should `exec` the server in the foreground, use the model's
+chat template and pass on the flags supplied by Jeny. These include offline
+mode, disabled web UI and a short reasoning budget.
+
+For the tested file layout, a minimal launcher can look like this. Adapt
+the binary, local model path and GPU settings to your installation. Keep an
+existing working launcher in place.
+
+```sh
+#!/bin/sh
+set -eu
+exec "$HOME/.local/bin/llama-server" \
+  -m "$HOME/.local/share/llama/models/Inkling-2-Mini-IQ4_NL.gguf" \
+  --host "$INKLING_HOST" --alias inkling-2-mini --jinja \
+  -c "$INKLING_CTX" -np 1 -ngl 99 --fit off -ub 512 "$@"
+```
+
+**Reuse a server** with `--ai --ai-port 8080`. Set the port to your trusted
+Inkling instance. Jeny connects only to `127.0.0.1`, ignores HTTP proxy settings
+and never follows redirects. This mode does not start or stop a process.
+Use a server that handles the Inkling alias, JSON Schema output and
+non-streaming responses. Jeny accepts a content length or connection-close
+framing. It does not accept chunked transfer encoding.
+
+### What leaves the scanner
+
+- `--ai-preview` prints the selected evidence without starting a model or
+  opening a model connection. Git comparisons still read Git objects. Preview takes precedence even when `--ai` is present.
+  With `--json`, `ai.preview` contains the user data passed to the model.
+  `--intent` adds your goal, up to 1,000 UTF-8 bytes.
+- A request contains the command, intent, relative paths, brief finding
+  descriptions and at most six numbered excerpts. Each excerpt has up to
+  22 lines and 1,080 bytes of numbered code. Individual lines can be clipped
+  at 260 bytes. Jeny bounds the serialized user data at 7,300 bytes. It
+  rechecks selected files against the scan and skips changed content.
+  The [system prompt and schema](src/ai_chat.blood) are fixed by Jeny.
+- Code, comments, paths and goals can contain confidential text. Jeny
+  does not redact secrets. Check preview and use `--exclude`, `jeny.json` or `.jenyignore`
+  for directory scans. The local launcher or server must be trusted with
+  the request. Jeny has no cloud fallback, tools for the model, or chat
+  history. A separately managed server can have its own logging policy.
+- AI sees only a sample. A validated citation means the numbered line was in
+  the input. The interpretation can still be wrong. Check the suggestion and
+  run the relevant tests before applying it.
+
+### AI output and limits
+
+Ordinary JSON has no `ai` field. Opting in adds `ai.status`, `model`, `sources`
+(the excerpt count), `limited`, `notes` and sometimes a `message`. Each note
+has a `location`, `side`, quoted `evidence`, `observation` and `next_step`.
+Jeny derives locations and quotes from the selected source. It keeps at most
+two notes, drops duplicate citations and omits the reasoning field.
+
+| `ai.status` | Meaning |
+| --- | --- |
+| `preview` | Input shown. The model did not run. |
+| `ok` | A complete answer was parsed. The notes list can be empty. |
+| `skipped` | Incomplete scan or no eligible evidence, including identical review snapshots. |
+| `unavailable` | The local launcher or server could not complete the request. |
+| `timeout` | The request exceeded the startup and inference budget. Use `--ai-timeout N` for 1 to 900 seconds. The default is 240. |
+| `cancelled` | The user interrupted the local request. |
+| `invalid` | The response was malformed, truncated or lacked usable citations. |
+
+All AI statuses preserve static findings, summary counts and exit codes.
+Use `ai.status` to distinguish an empty model answer from a failed request.
+`--fail-on-findings` counts only static findings.
+
+## Reports and CI
+
+`--explain` includes evidence in the terminal. `--functions` adds measurements
+for the analyzed tree, or for the newer tree in `review`. Use `--json` for
+machine-readable output. File locations are one-based and inclusive.
+
+- `command`, `root`, `summary`, `findings` and `warnings` describe the run.
+  `review` also includes `before_root`. A location with `side: "before"`
+  belongs to the earlier snapshot.
+- Every result has a `rule`, `location` and `reason`. Optional fields include
+  `symbol`, `before`, `after`, `examples` and `evidence`. Suggested test
+  inputs are strings. Each evidence entry has a role, location and detail.
+- For `improve`, `addresses` contains zero-based indexes into `source_findings`.
+  In the demo, `[0, 4]` identifies the import and duplicate. A reuse suggestion
+  also includes `estimated_lines_saved`. The array order is the ranking.
+- `unmatched`, `uncertain` and `kept` are separate from actionable findings.
+  Empty optional lists are omitted. `prune --explain` includes the retained
+  paths in `kept`. These categories do not by themselves fail a CI check.
+
+`improve`, `review` and `prune` exit with 0 for a complete report by default. Add
+`--fail-on-findings` to return 1 for any actionable finding. Warnings take
+precedence and return 2. Incomplete scans withhold review comparisons and
+prune candidates. Improve can show partial metrics and copies while withholding
+delegation advice. Invalid arguments also return 2.
+
+## Follow the implementation
+
+The [scanner](src/scan.blood) shares a single analysis pass per snapshot.
+The [Git reader](src/git_analysis.blood) feeds those same checks, with
+[Git tests](tests/git_review.py) using temporary local repositories.
+[Reuse](src/improve.blood), [comparison](src/review.blood) and
+[reachability](src/prune.blood) consume different in-memory facts.
+The [command tests](src/commands_test.blood), [CLI suite](tests/cli.sh)
+and [Linux isolation test](tests/isolation.sh) cover the packaged behavior.
+The [AI integration suite](tests/local_ai.py) uses simulated servers to test
+launch, cleanup, interruptions, request boundaries and output validation.
+

@@ -1,0 +1,160 @@
+namespace jeny
+
+// Do not limit review to the existing warnings. A small edit can silently
+// change a discount, a default argument or an error result at identical CC.
+priv struct EditFocus {
+    old: str,
+    new: str,
+    line: u64 = 0,
+    new_line: u64 = 0,
+    why: str = "Changed source",
+}
+
+priv fn changed_from(a: str, b: str) -> u64 {
+    let bytes = std.bytes.common_prefix_len(a, b)
+    let end = std.text.floor_char_boundary(a, bytes)
+    std.bytes.count_byte(a[0..end], '\n') + 1
+}
+
+priv fn changed_text(a: Analysis, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !a.facts.snapshots.contains(path) { return .Some("") }
+    snapshot_text(a, path)
+}
+
+priv fn differing_files(a: Analysis, b: Analysis, item: EditFocus) -> bool {
+    let .Some(left) = a.facts.snapshots.get_view(item.old) else { return true }
+    let .Some(right) = b.facts.snapshots.get_view(item.new) else { return true }
+    left != right
+}
+
+priv fn include_pair(mut p: AiPacket, item: EditFocus, x: str, y: str) {
+    let line = if item.line > 0 { item.line } else { changed_from(x, y) }
+    let size = p.evidence.len()
+    let both = !x.is_empty() && !y.is_empty()
+    if both && size >= 5 { p.limited = true; return }
+    add_excerpt(mut p, item.old, "before", item.why, line, x)
+    let target = if item.new_line > 0 { item.new_line } else { line }
+    add_excerpt(mut p, item.new, "after", item.why, target, y)
+    // Keep before and after together. Avoid drawing conclusions from a
+    // one-sided sample when only one version fits the input budget.
+    if both && p.evidence.len() == size + 1 {
+        let .Ok(_) = try p.evidence.pop() else { return }
+        p.limited = true
+    }
+}
+
+priv fn review_excerpt(mut p: AiPacket, a: Analysis, b: Analysis, choice: EditFocus, mut seen: Set<str>) needs { std.sys.Fs, std.sys.Process } {
+    let item = choice.clone()
+    if a.facts.review.single {
+        item.old = a.report.files[0].path.clone()
+        item.new = b.report.files[0].path.clone()
+    }
+    if item.line == 0 && !differing_files(a, b, item) { return }
+    if !seen.insert_str_view(item.new) { return }
+    if seen.len() > 12 || p.evidence.len() >= 6 { p.limited = true; return }
+    let .Some(x) = changed_text(a, item.old) else { p.limited = true; return }
+    let .Some(y) = changed_text(b, item.new) else { p.limited = true; return }
+    include_input_change(mut p, item, x, y)
+}
+
+priv fn include_input_change(mut p: AiPacket, item: EditFocus, x: str, y: str) {
+    // Preserve an earlier import change when a new static finding near the
+    // end of the file would otherwise displace it from a bounded preview.
+    if item.why.starts_with("lost-parameter") && p.evidence.len() <= 2 {
+        let first = changed_from(x, y)
+        if first + 22 < item.line {
+            let earlier = EditFocus { old: item.old.clone(), new: item.new.clone(), line: first, why: "Earlier change" }
+            include_pair(mut p, earlier, x, y)
+        }
+    }
+    include_pair(mut p, item, x, y)
+}
+
+// An import edit at the top of a file can be far from the changed call.
+// Use any remaining room for a second pair at the last difference.
+priv fn last_edit(x: str, y: str) -> (u64, u64) {
+    let tail: u64 = 0
+    let length = std.num.min(x.len(), y.len())
+    while tail < length && x.byte(x.len() - tail - 1) == y.byte(y.len() - tail - 1) { tail += 1 }
+    let start = std.text.floor_char_boundary(x, x.len() - tail)
+    let end = std.text.floor_char_boundary(y, y.len() - tail)
+    (std.bytes.count_byte(x[0..start], '\n') + 1, std.bytes.count_byte(y[0..end], '\n') + 1)
+}
+
+priv fn secondary_pair(mut p: AiPacket, a: Analysis, b: Analysis, i: u64) needs { std.sys.Fs, std.sys.Process } {
+    if p.evidence[i].side != "before" || p.evidence[i + 1].side != "after" { return }
+    let old = p.evidence[i].path.clone()
+    let new = p.evidence[i + 1].path.clone()
+    if old != new && !a.facts.review.single { return }
+    let .Some(x) = snapshot_text(a, old) else { return }
+    let .Some(y) = snapshot_text(b, new) else { return }
+    let last = last_edit(x, y)
+    if already_in(p, old, "before", last.0) || already_in(p, new, "after", last.1) { return }
+    let item = EditFocus { old: move old, new: move new, line: last.0, new_line: last.1, why: "Later change" }
+    include_pair(mut p, item, x, y)
+}
+
+priv fn other_edits(mut p: AiPacket, a: Analysis, b: Analysis) needs { std.sys.Fs, std.sys.Process } {
+    if !p.limited || p.evidence.len() < 2 { return }
+    let count = p.evidence.len()
+    for i in 0..count - 1 {
+        if p.evidence.len() > 4 { break }
+        secondary_pair(mut p, a, b, i)
+    }
+}
+
+priv fn review_packet(a: Analysis, b: Analysis, result: Outcome, ai: AiOptions) -> AiPacket needs { std.sys.Fs, std.sys.Process } {
+    let p = AiPacket { command: "review", intent: ai.intent.clone() }
+    let seen: Set<str> = Set.new()
+    if !result.warnings.is_empty() { return p }
+    for f in result.findings {
+        let item = EditFocus {
+            old: f.location.path.clone(), new: f.location.path.clone(),
+            line: f.location.line, why: short_fact(f.rule, f.symbol, f.reason),
+        }
+        review_excerpt(mut p, a, b, item, mut seen)
+    }
+    let edits = group_edits(a, b, ai.intent)
+    for item in edits.named { review_excerpt(mut p, a, b, item, mut seen) }
+    // A named wrapper's helper is more useful than an unrelated file.
+    if !edits.named.is_empty() { include_helpers(mut p, a, b) }
+    for item in edits.code { review_excerpt(mut p, a, b, item, mut seen) }
+    other_edits(mut p, a, b)
+    if edits.named.is_empty() { include_helpers(mut p, a, b) }
+    for item in edits.other { review_excerpt(mut p, a, b, item, mut seen) }
+    p
+}
+
+test "review passes both versions of an edit even without a structural finding" {
+    let packet = AiPacket { command: "review" }
+    let before = "export function charge(a,b) {\n  return total(a,b)\n}"
+    let after = "export function charge(a,b) {\n  return total(a,0)\n}"
+    include_pair(mut packet, EditFocus { old: "a.ts", new: "b.ts" }, before, after)
+    assert packet.evidence.len() == 2 && packet.evidence[1].id == 2
+    assert packet.evidence[0].side == "before"
+    assert packet.evidence[1].code.contains("2   return total(a,0)")
+}
+
+
+test "the first and last changes can have different line offsets and Unicode characters" {
+    let old = "import a\n// café\nreturn café(3)\n// same\n"
+    let new = "import b\n\n// café\nreturn cafè(3)\n// same\n"
+    assert changed_from(old, new) == 1
+    let ends = last_edit(old, new)
+    assert ends.0 == 3 && ends.1 == 4
+    assert changed_from("café", "cafè") == 1
+}
+
+test "a large pair that will not fit is omitted together" {
+    let p = AiPacket { command: "review" }
+    let text = std.text.repeat("<|", 100)
+    text.push("\n")
+    let long = std.text.repeat(text, 4)
+    add_excerpt(mut p, "one.js", "before", "change", 1, long)
+    add_excerpt(mut p, "one.js", "after", "change", 1, long)
+    let size = p.evidence.len()
+    assert size == 2
+    include_pair(mut p, EditFocus { old: "a.ts", new: "a.ts" }, "let x = 2", long)
+    assert p.evidence.len() == size && p.limited
+    assert chat_data(p).len() <= 7300
+}

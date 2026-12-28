@@ -1,0 +1,200 @@
+"""Scanner, configuration, graph and local Git integration tests."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = Path(os.environ.get("JENY_BIN", ROOT / "bin/jeny")).resolve()
+
+
+class QualityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def write(self, name, text):
+        file = self.dir / name
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_text(text)
+        return file
+
+    def run_cmd(self, *args, code=0, cwd=None):
+        result = subprocess.run(args, capture_output=True, cwd=cwd or self.dir, env=self.env, timeout=30)
+        self.assertEqual(result.returncode, code, (args,result.stderr,result.stdout[:1200]))
+        return result.stdout
+
+    def report(self, *args, **options):
+        return json.loads(self.run_cmd(APP, *args, "--json", **options))
+
+    def commit(self, text="step"):
+        self.run_cmd("git", "add", "-A")
+        self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
+
+    def test_ignore_configuration_stacks_and_prunes_subtrees(self):
+        self.write("jeny.json", json.dumps({"ignore":["cache/","./packages/*/generated/**","**/*.spec.ts"]}))
+        self.write(".jeny.json", '{"ignore":["lib/**/mocks","legacy/**/*.js"]}')
+        self.write(".jenyignore", "# Existing policy\nnever/\n")
+        for name in ("cache/f.ts", "a/cache/f.ts", "packages/foo/generated/deep/x.rs", "f.spec.ts",
+                     "ab/c.spec.ts", "lib/mocks/x.js", "lib/x/y/mocks/x.tsx", "legacy/top.js",
+                     "legacy/a/b/sample.js", "never/n.ts", "extra/u.blood", "storybook-static/demo.js"):
+            self.write(name, "invalid(")
+        self.write("packages/x/y/generated/a.ts", "export const x=0")
+        self.write("src/ok.ts", 'export const info = "@generated";')
+        self.write("src/server.rs", "// @generated\n invalid(")
+        self.write("src/client.js", "/* GENERATED CODE. Do not edit */\n invalid(")
+        flags = ["--exclude","extra/"]
+        paths = ["packages/x/y/generated/a.ts","src/ok.ts"]
+        for cmd in ["scan","metrics","check","improve","next","coupling","drift","prune"]:
+            data = self.report(cmd,*flags)
+            self.assertEqual(data["summary"]["files"],2,cmd)
+            if "files" in data:
+                self.assertEqual([f["path"] for f in data["files"]],paths)
+        self.assertEqual(self.report("next",*flags)["tasks"],[])
+        self.assertEqual(self.report("fix",*flags,"--preview")["results"],[])
+        self.assertEqual(self.report("scan","cache/f.ts",code=2)["summary"]["files"],1)
+
+    def test_config_rejected_before_scanning_or_sending_source(self):
+        self.write("x.ts","export const value = 'hidden_from_agent'")
+        for doc in ['{"ignor":["x"]}','{"ignore":["/machine"]}','{"ignore":["../x"]}',
+                    '{"ignore":["!allow"]}', '{"ignore":true}', '{"ignore":["./"]}',
+                    '{"boundaries":[{"from":"src"}]}', '{"boundaries":[{"from":"src","to":"api","typo":1}]}', '{"test":"malicious"}', " "*65537, "[]", "{"]:
+            self.write("jeny.json",doc)
+            r = self.report("scan", "--ai-preview",code=2)
+            self.assertEqual(r["summary"]["files"],0,doc[:200])
+            self.assertNotIn("hidden_from_agent",str(r))
+            self.assertEqual(self.report("fix","--preview",code=2)["results"],[])
+        (self.dir/"jeny.json").unlink()
+        (self.dir/"jeny.json").symlink_to(self.write("elsewhere.txt","{}"))
+        self.assertEqual(self.report("scan",code=2)["summary"]["files"],0)
+
+    def test_tsx_generics_and_literals(self):
+        self.write("card.tsx", """export const Card = <T,>(p: T) => <Box<T> /* leading */ key={'k'}>{'ok'}</Box>
+export const delimiter = 'a\x00b';""")
+        self.assertEqual(self.report("scan")["summary"]["warnings"],0)
+        self.write("binary.ts","const x = \x00;")
+        self.assertEqual(self.report("scan",code=2)["summary"]["warnings"],1)
+
+    def test_profiles_and_limits_across_languages(self):
+        self.write("a.ts","""export function save(x) {
+  if (!x) return false;
+  const a = x ?? 1;
+  let b = a + 2;
+  b += 1;
+  fetch(x); fs.writeFile(x); db.user.update(b); state.a = a; setId(b);
+  return a+b;
+}""")
+        self.write("b.js", "export function send(x) { try { call(x) } catch { return null; } }")
+        self.write("c.rs","pub fn read(a:u64) { let x = f(a)?; if x > 2 { use_x(x) } }")
+        self.write("d.blood","namespace j\npub fn read(a:u64) -> u64 { if a > 0 { return a }; 0 }")
+        report = self.report("metrics","--max-live=1","--max-effects=2")
+        self.assertEqual(len(report["files"]),4)
+        for file in report["files"]:
+            f = file["functions"][0]
+            d = f["breakdown"]
+            self.assertEqual(f["complexity"],1+sum(d.values())-d["nested"])
+        f = report["files"][0]["functions"][0]
+        self.assertEqual((f["breakdown"]["guards"],f["breakdown"]["defaults"]),(1,1))
+        self.assertEqual((f["variables"]["peak_live"], f["variables"]["reassigned"]),(2,1))
+        for kind in ["network","database_writes","ui_updates","filesystem","state_mutations"]:
+            self.assertEqual(f["effects"][kind],1,kind)
+        rules = {x["rule"] for x in report["findings"]}
+        self.assertTrue({"mixed-effects","live-variables","silent-failure"} <= rules)
+        self.report("check","--max-effects=2",code=1)
+        self.assertEqual(self.report("next","a.ts","--max-effects=2")["tasks"][0]["rule"],"simplify-function")
+
+    def test_graph_depth_cycles_aliases_boundaries_and_natives(self):
+        self.write("jeny.json",'{"boundaries":[{"from":"src/domain","to":"src/ui/**"}]}')
+        self.write("src/domain/fee.ts",'import "@/ui"; import "../ui/index";')
+        self.write("src/ui/index.tsx",'import "../domain/fee.js"; import "../common"; import "./missing";')
+        self.write("src/common/index.js","export const rate = 2;")
+        self.write("src/lib.rs","mod math;\npub fn run() { math::run() }")
+        self.write("src/math.rs","pub fn run() {}")
+        self.write("api.blood","namespace lib\npub fn run() { write_value() }")
+        self.write("io.blood","namespace lib\npriv fn write_value() {}")
+        d = self.report("coupling","--explain","--fail-on-findings",code=1)
+        mods = {item["path"]:item for item in d["modules"]}
+        self.assertEqual(mods["api.blood"]["imports"][0]["path"],"io.blood")
+        self.assertEqual(mods["src/lib.rs"]["imports"][0]["path"],"src/math.rs")
+        top = mods["src/domain/fee.ts"]
+        self.assertEqual([top[x] for x in ("depth","component_size","fan_out","fan_in")],[1,2,1,1])
+        self.assertEqual(mods["src/ui/index.tsx"]["unresolved"],1)
+        self.assertEqual(mods["src/common/index.js"]["depth"],0)
+        self.assertEqual({r["rule"] for r in d["findings"]},{"boundary-violation","dependency-cycle"})
+        self.assertEqual(self.report("coupling","--exclude","src/ui")["findings"],[])
+
+    def test_git_ignore_both_snapshots_and_git_boundary(self):
+        self.run_cmd("git","init","-q")
+        self.write("domain/fee.js","export const fee = 0")
+        self.write("ui/index.js","export const view = 1")
+        self.write("tmp/hide.ts","export const secretValue = 111")
+        self.commit()
+        policy = self.write("jeny.json",'{"ignore":["tmp"],"boundaries":[{"from":"domain","to":"ui"}]}')
+        self.write("domain/fee.js",'import "../ui"; export const fee = 1')
+        self.write("tmp/hide.ts","export const secretValue = 222")
+        for args in [(), ("--staged",), ("--last",), ("--since","HEAD^")]:
+            if args==("--staged",): self.run_cmd("git","add","-A")
+            if args==("--last",): self.commit()
+            r = self.report("review",*args,"--ai-preview")
+            self.assertEqual([x["path"] for x in r["git"]["changes"]],["domain/fee.js"])
+            self.assertNotIn("secretValue",str(r))
+            self.assertTrue(any("boundary-violation" in f["rule"] for f in r["findings"]))
+            self.assertEqual(r["effectiveness"]["added_dependencies"],1)
+        policy.unlink()
+        self.write("tmp/hide.ts","invalid(")
+        self.assertEqual(self.report("review")["git"]["changes"],[])
+        self.write("jeny.json",'{"unknown":3}')
+        self.assertTrue(self.report("review",code=2)["warnings"])
+
+    def test_rounding_drift_and_exact_repetitions(self):
+        for f in ["one.ts","two.js"]:
+            self.write(f,'export function tax(amount){ return Math.round(amount * 0.16) }')
+        self.assertEqual(self.report("drift")["findings"],[])
+        self.write("z.js",'export function vat(price){ return Math.floor(price * 0.16) }')
+        row=self.report("drift","--fail-on-findings",code=1)["findings"][0]
+        self.assertEqual((row["before"],row["after"],row["examples"]),("round","floor",["104"]))
+        self.assertIn("17",row["reason"])
+        self.assertEqual(self.report("drift","--min-lines=2")["findings"],[])
+        self.run_cmd(APP,"drift","--exact-only",code=2)
+
+    def test_lost_input_and_redistribution(self):
+        self.write("v1/calc.ts","export function f(x){ if(x) use(x); if(x) use(x); }")
+        self.write("v2/calc.ts","export function f(x){ if(x) use(x); g(x); } function g(x){ if(x) use(x); }")
+        delta=self.report("review","v1","v2")["effectiveness"]
+        self.assertEqual((delta["before"]["decisions"],delta["after"]["decisions"]),(2,2))
+        self.assertTrue(delta["redistributed"])
+        self.write("v1/calc.ts","export function f(x){return send(x)}")
+        self.write("v2/calc.ts","export function f(x){log(x); return send(0)}")
+        r=self.report("review","v1","v2","--fail-on-findings",code=1)
+        self.assertEqual(r["findings"][0]["rule"],"lost-parameter")
+
+    def test_history_counts_each_matching_commit_once_with_spaces_and_moves(self):
+        self.run_cmd("git","init","-q")
+        f="lib/x name.ts"
+        a="export function f(x){\n if (!x) return 1;\n return x+2;\n}\n"
+        b="export function g(x){ return x ?? 0; }\n"
+        self.write(f,a+b)
+        self.write("temp/skip.ts","export function skip(x){return x}")
+        self.write("jeny.json",'{"ignore":["temp"]}')
+        self.commit()
+        self.write(f,"// header\n"+a+b)
+        self.commit()
+        changed="// header\n"+a.replace("1","3").replace("+2","+4")+b
+        self.write(f,changed)
+        self.commit()
+        self.write(f,changed.replace("return 3","return 7"))
+        self.write("new.js","export function draft(){return 3}")
+        data = self.report("hotspots","--days=30")
+        self.assertEqual(data["days"],30)
+        self.assertEqual([(x["symbol"],x["changes"],x["dirty"]) for x in data["hotspots"]],
+                         [("f",2,True),("g",1,False)])
+        self.assertEqual(data["hotspots"][1]["score"],1)
+        self.assertEqual(self.report("hotspots","lib","--limit=1")["hotspots"][0]["location"]["path"],"x name.ts")
+        self.assertEqual(self.report("hotspots","new.js")["hotspots"],[])
+
+if __name__ == "__main__":
+    unittest.main()

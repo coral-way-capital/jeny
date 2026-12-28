@@ -1,0 +1,44 @@
+namespace jeny
+
+priv fn formula_word(f: Formula, i: u64, dict: Map<str, u8>) -> str {
+    if i >= f.tokens.len() || f.tokens[i].id % 2 != 0 { return "" }
+    let names = dict.keys_view()
+    names[f.tokens[i].id / 2].clone()
+}
+
+priv fn decimal_rate(f: Formula, i: u64, symbols: Map<str,u8>) -> str {
+    if formula_word(f, i + 1, symbols) != "(" || formula_word(f, i + 3, symbols) != "*" { return "" }
+    if formula_word(f, i + 4, symbols) != "0" || formula_word(f, i + 5, symbols) != "." { return "" }
+    if formula_word(f, i + 7, symbols) != ")" { return "" }
+    formula_word(f, i + 6, symbols)
+}
+
+// Show an isolated rounding calculation, never a prediction about a whole
+// function. Avoid half-way cases and binary floating-point assumptions.
+priv fn rounding_example(mut row: Insight, digits: str) {
+    if digits.is_empty() || digits.len() > 6 { return }
+    let rate = std.num.parse_u64(digits) ?? 0
+    if rate == 0 { return }
+    let power: u64 = 1
+    for _ in 0..digits.len() { power *= 10 }
+    for n in 101u64..201u64 {
+        let rem = (n * rate) % power
+        if rem * 10 < 6 * power || rem * 10 > 9 * power { continue }
+        let low = n * rate / power
+        row.reason.push(" For ${n} × 0.${digits}, round gives ${low + 1} and floor gives ${low}.")
+        row.examples.push("${n}")
+        return
+    }
+}
+
+priv fn formula_example(mut row: Insight, f: Formula, i: u64, symbols: Map<str,u8>) {
+    if comparison(row.before) && comparison(row.after) {
+        let n = std.num.parse_u64(formula_word(f, i + 1, symbols)) ?? std.u64.MAX
+        if n < 9007199254740991 { row.examples.push("${n}") }
+        return
+    }
+    if (row.before == "round" && row.after == "floor") || (row.before == "floor" && row.after == "round") {
+        rounding_example(mut row, decimal_rate(f, i, symbols))
+    }
+}
+

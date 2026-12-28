@@ -1,0 +1,256 @@
+namespace jeny
+
+priv fn release_version() -> str { "0.9.0" }
+
+// Preserve printable Unicode in the terminal without interpreting control bytes.
+priv fn printable(s: str) -> str {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return std.json.encode(s) }
+    }
+    s.clone()
+}
+
+priv fn show_points(mut out: str, title: str, items: Vec<Decision>) {
+    if items.is_empty() { return }
+    out.push("          $title")
+    let column = title.len() + 10
+    for d in items {
+        let line = "  +${d.points} ${d.token} (L${d.line})"
+        if column + line.len() > 98 { out.push("\n          "); column = 10 }
+        out.push(line)
+        column += line.len()
+    }
+    out.push("\n")
+}
+
+priv fn show_functions(mut out: str, file: FileReport) {
+    out.push("\n${printable(file.path)}  (${file.language})\n")
+    if file.functions.is_empty() { out.push("  No functions recognized.\n"); return }
+    out.push("    Line    CC   Cog   Lines   Depth   Params   Function\n")
+    for f in file.functions {
+        std.text.push_u64_pad_start(mut out, f.line, 8, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, f.complexity, 6, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, f.cognitive, 6, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, f.lines, 8, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, f.depth, 8, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut out, f.parameters, 9, std.text.Char(' '))
+        out.push("   ${printable(f.name)}\n")
+        show_breakdown(mut out, f.breakdown)
+        show_profile(mut out, f)
+        show_points(mut out, "CC    1 entry", f.decisions)
+        show_points(mut out, "Cog   0 base", f.cognitive_decisions)
+    }
+}
+
+priv fn show_location(loc: Location) -> str {
+    let path = printable(loc.path)
+    if loc.line == loc.end_line { "$path:${loc.line}" } else { "$path:${loc.line}-${loc.end_line}" }
+}
+
+priv fn show_copy(mut out: str, f: Finding, other: Location) {
+    out.push("${show_location(f.location)}  (${f.value} tokens)\n")
+    out.push("                        also at ${show_location(other)}\n")
+    if !f.renames.is_empty() {
+        out.push("                        ")
+        for k in 0..f.renames.len() {
+            if k > 0 { out.push(", ") }
+            let r = f.renames[k]
+            out.push("${printable(r.original)} -> ${printable(r.replacement)}")
+        }
+        out.push("\n")
+    }
+}
+
+priv fn show_finding(mut out: str, f: Finding) {
+    out.push("  ")
+    std.text.push_pad_end(mut out, f.rule, 22, std.text.Char(' '))
+    if f.original is .Some(other) {
+        show_copy(mut out, f, other)
+    } else if !f.reason.is_empty() {
+        out.push("${show_location(f.location)}  ${printable(f.symbol)}\n")
+        out.push("                        ${printable(f.reason)}\n")
+    } else {
+        out.push("${show_location(f.location)}  ${printable(f.function)}  ${f.value} > ${f.threshold}\n")
+    }
+}
+
+priv fn label_count(n: u64, unit: str) -> str {
+    if n == 1 { return "1 ${unit}" }
+    "${n} ${unit}s"
+}
+
+priv fn scan_summary(report: Report, check: bool) -> str {
+    let state = if report.warnings.is_empty() { "Analysis complete" } else { "Analysis incomplete" }
+    let out = "\n${state}   "
+    out.push(label_count(report.warnings.len(), "scanner warning"))
+    out.push("\n")
+    if check {
+        let verdict = match status(report, true) {
+            0 => "passed",
+            1 => "failed",
+            _ => "inconclusive",
+        }
+        out.push("Quality check ${verdict}   ")
+    }
+    out.push(label_count(report.findings.len(), "finding"))
+    out.push("   ")
+    out.push(label_count(report.summary.duplicated_blocks, "duplicate block"))
+    out.push("\n")
+    out
+}
+
+priv fn render(report: Report, show_all: bool, check: bool) -> str {
+    let s = report.summary
+    let out = "Jeny 0.9.0  |  Your favorite code janitor\n"
+    out.push("${s.files} files   ${s.code_lines} code lines   ${s.functions} functions   max CC ${s.max_complexity}   max Cog ${s.max_cognitive}\n")
+    if show_all {
+        for file in report.files { show_functions(mut out, file) }
+    }
+    if !report.warnings.is_empty() {
+        out.push("\nScan warnings\n")
+        for w in report.warnings { out.push("  ${printable(w.path)}  ${w.message}\n") }
+    }
+    if !report.findings.is_empty() {
+        out.push("\nFindings\n")
+        for f in report.findings { show_finding(mut out, f) }
+    }
+    if report.ai is .Some(ai) { out.push(show_ai(ai)) }
+    if !report.duplicates_enabled { out.push("\nDuplicate detection disabled.\n") }
+    out.push(scan_summary(report, check))
+    out
+}
+
+priv fn help_requested(args: Vec<str>) -> bool {
+    if args.is_empty() || args[0] == "help" { return true }
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if help_requested(args) {
+        std.sys.Stdio.write_out(help_text())?
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        std.sys.Stdio.write_out("jeny 0.9.0\n")?
+        return 0
+    }
+    let parsed = parse_options(args)
+    if parsed is .Err(reason) {
+        std.sys.Stdio.eprintln("jeny: ${printable(reason)} See jeny --help.")
+        return 2
+    }
+    let .Ok(opts) = parsed else { return 2 }
+    run_scan(opts)?
+}
+
+priv fn incomplete_ai() -> AiReport {
+    AiReport { status: "skipped", message: "Incomplete input. No model request was made." }
+}
+
+priv fn reviewed(before: Analysis, after: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
+    let result = review(before, after, opts)
+    if wants_ai(opts.ai) {
+        let notes = if result.warnings.is_empty() {
+            local_notes(review_packet(before, after, result, opts.ai), opts)
+        } else { incomplete_ai() }
+        result.ai = .Some(move notes)
+    }
+    result
+}
+
+priv fn git_review(opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
+    match try git_pair(opts) {
+        .Err(issue) => {
+            let report = empty_report(opts)
+            warn(mut report, opts.root, issue.message)
+            let result = outcome(report, "review")
+            if wants_ai(opts.ai) { result.ai = .Some(incomplete_ai()) }
+            complete(mut result, mut report, opts)
+            result
+        },
+        .Ok(pair) => {
+            let result = reviewed(pair.before, pair.after, opts)
+            result.root = pair.info.repository.clone()
+            result.before_root = pair.info.base.clone()
+            result.git = .Some(move pair.info)
+            complete(mut result, mut pair.after.report, opts)
+            result
+        },
+    }
+}
+
+priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
+    if opts.command is .Next { return next_tasks(analysis, opts) }
+    if opts.command is .Hotspots { return hotspots(analysis, opts) }
+    if opts.command is .Coupling { return coupling(analysis) }
+    if opts.command is .Drift { return drift(analysis) }
+    if opts.command is .Review {
+        let original = opts.clone()
+        original.root = opts.before.clone()
+        let before = analyze_project(original)
+        return reviewed(before, analysis, opts)
+    }
+    let result = if opts.command is .Prune { prune(mut analysis) } else { improve(analysis) }
+    if wants_ai(opts.ai) {
+        let notes = if result.warnings.is_empty() {
+            local_notes(advice_packet(analysis, result, opts.ai), opts)
+        } else { incomplete_ai() }
+        result.ai = .Some(move notes)
+    }
+    result
+}
+
+priv fn advisory_command(cmd: Command) -> bool {
+    cmd is .Improve | .Review | .Prune | .Coupling | .Drift | .Hotspots | .Next
+}
+
+priv fn run_scan(opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.command is .Verify { return emit_batch(verify_task(opts), opts)? }
+    if !(opts.git.mode is .Off) { return emit_outcome(git_review(opts), opts)? }
+    let analysis = analyze_project(opts)
+    if opts.command is .Fix { return emit_batch(fix_tasks(analysis, opts), opts)? }
+    finish_command(mut analysis, opts)?
+}
+
+priv fn finish_command(mut analysis: Analysis, opts: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if advisory_command(opts.command) {
+        let result = advice(mut analysis, opts)
+        complete(mut result, mut analysis.report, opts)
+        return emit_outcome(result, opts)?
+    }
+    if wants_ai(opts.ai) {
+        let notes = if analysis.report.warnings.is_empty() {
+            local_notes(scan_packet(analysis, opts), opts)
+        } else { incomplete_ai() }
+        analysis.report.ai = .Some(move notes)
+    }
+    emit_report(analysis.report, opts)?
+}
+
+priv fn write_json(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn emit_report(report: Report, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let check = opts.command is .Check || opts.fail_on_findings
+    if opts.json {
+        write_json(std.json.encode(report))?
+    } else {
+        std.sys.Stdio.write_out(render(report, opts.functions || opts.explain, check))?
+    }
+    status(report, check)
+}
+
+test "report output preserves evidence and escapes control characters" {
+    let report = Report { limits: Limits {}, duplicates_enabled: true }
+    warn(mut report, "a\nb", "skipped")
+    assert render(report, false, false).contains("a\\nb")
+    assert status(report, false) == 2
+    assert std.json.encode(report).contains("warnings")
+}

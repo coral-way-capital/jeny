@@ -1,0 +1,81 @@
+namespace jeny
+
+priv fn unpaired(mut out: Outcome, rev: Revision, side: str, why: str) {
+    if rev.name == "<module>" { return }
+    let row = Insight {
+        rule: "unmatched", location: rev.location.clone(), symbol: rev.name.clone(),
+        reason: "${side} · ${why}",
+    }
+    out.unmatched.push(move row)
+}
+
+priv fn compare_surface(mut out: Outcome, old: Revision, new: Revision) {
+    if !old.visible || old.signature.is_empty() { return }
+    if new.visible && (new.signature == old.signature || new.signature.is_empty()) { return }
+    let row = Insight {
+        rule: "public-signature", location: new.location.clone(), symbol: new.name.clone(),
+        reason: "Check callers of this changed public declaration.",
+        before: old.signature.clone(), after: if new.visible { new.signature.clone() } else { "no longer explicitly public" },
+    }
+    cite(mut row, "before", old.location, "Previous declaration")
+    cite(mut row, "after", new.location, "Updated declaration")
+    out.findings.push(move row)
+}
+
+priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewIndex) {
+    let a = left.revisions
+    let b = right.revisions
+    for key in a.keys_view() {
+        let .Some(old) = a.get_view(key) else { continue }
+        let .Some(new) = b.get_view(key) else {
+            unpaired(mut out, old[0], "before", "No counterpart with this path and name.")
+            continue
+        }
+        if old.len() != 1 || new.len() != 1 {
+            unpaired(mut out, old[0], "before", "Ambiguous name (${old.len()} before, ${new.len()} after).")
+            continue
+        }
+        compare_conditions(mut out, old[0], new[0])
+        compare_surface(mut out, old[0], new[0])
+        compare_inputs(mut out, old[0], new[0])
+    }
+    for key in b.keys_view() {
+        if a.contains(key) { continue }
+        let .Some(new) = b.get_view(key) else { continue }
+        unpaired(mut out, new[0], "after", "No counterpart with this path and name.")
+    }
+}
+
+priv fn snapshot_notices(mut out: Outcome, report: Report, side: str) {
+    for w in report.warnings {
+        out.warnings.push(Notice { path: w.path.clone(), message: "${side} · ${w.message}" })
+    }
+}
+
+priv fn review(before: Analysis, after: Analysis, opts: Options) -> Outcome {
+    let result = outcome(after.report, "review")
+    result.before_root = opts.before.clone()
+    result.root = opts.root.clone()
+    if !before.report.warnings.is_empty() || !after.report.warnings.is_empty() {
+        result.warnings.clear()
+        snapshot_notices(mut result, before.report, "Before")
+        snapshot_notices(mut result, after.report, "After")
+    }
+    if !result.warnings.is_empty() { return result }
+    let left = before.facts.review
+    let right = after.facts.review
+    if left.single != right.single {
+        result.warnings.push(Notice { path: opts.root.clone(), message: "Compare two files or two directories." })
+        return result
+    }
+    if left.single && before.report.files[0].language != after.report.files[0].language {
+        result.warnings.push(Notice { path: opts.root.clone(), message: "Use two files in the same language." })
+        return result
+    }
+    compare_revisions(mut result, left, right)
+    compare_tests(mut result, left, right)
+    compare_findings(mut result, before, after)
+    compare_work(mut result, before, after)
+    result
+}
+

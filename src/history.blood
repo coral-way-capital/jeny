@@ -1,0 +1,119 @@
+namespace jeny
+
+// Use half-open, zero-based line intervals. A zero-length hunk starts at
+// the gap *after* Git's line number. Walk all changes back towards HEAD's
+// ancestors, once per file per commit.
+@derive(Copy)
+priv struct LineSpan {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct PatchHunk {
+    old: LineSpan,
+    new: LineSpan,
+}
+
+priv fn hunk_number(s: str) -> Option<LineSpan> {
+    if s.len() < 2 { return .None }
+    let fields = s[1..].clone().split(",")
+    let first = std.num.parse_u64(fields[0]) ?? std.u64.MAX
+    let size = if fields.len() == 1 { 1u64 } else { std.num.parse_u64(fields[1]) ?? std.u64.MAX }
+    if first > 1000000000 || size > 1000000000 { return .None }
+    if size == 0 { return .Some(LineSpan { start: first, end: first }) }
+    if first == 0 { return .None }
+    .Some(LineSpan { start: first - 1, end: first - 1 + size })
+}
+
+priv fn read_hunk(line: str) -> Option<PatchHunk> {
+    let fields = line.split(" ")
+    if fields.len() < 4 { return .None }
+    let .Some(a) = hunk_number(fields[1]) else { return .None }
+    let .Some(b) = hunk_number(fields[2]) else { return .None }
+    .Some(PatchHunk { old: a, new: b })
+}
+
+priv fn overlaps(span: LineSpan, h: PatchHunk) -> bool {
+    h.new.start < span.end && h.new.end > span.start
+}
+
+priv fn translate_line(pos: u64, h: PatchHunk, right: bool) -> u64 {
+    if right && pos == h.new.start { return h.old.start }
+    if pos >= h.new.end { return h.old.end + (pos - h.new.end) }
+    if right { h.old.end } else { h.old.start }
+}
+
+priv struct History {
+    rows: Vec<Hotspot> = [],
+    ranges: Vec<LineSpan> = [],
+    files: Map<str, Vec<u64>> = Map.new(),
+    hunks: Vec<PatchHunk> = [],
+    path: str = "",
+    pending: bool = false,
+    worktree: bool = false,
+}
+
+priv fn trace_range(mut h: History, k: u64) {
+    let span = h.ranges[k]
+    if span.start >= span.end { return }
+    let mapped = span
+    let touched = false
+    for change in h.hunks {
+        if change.new.start >= span.end { break }
+        if overlaps(span, change) { touched = true }
+        if change.new.start <= span.start { mapped.start = translate_line(span.start, change, false) }
+        mapped.end = translate_line(span.end, change, true)
+    }
+    h.ranges[k] = mapped
+    if !touched { return }
+    if h.worktree { h.rows[k].dirty = true } else { h.rows[k].changes += 1 }
+}
+
+priv fn flush_history(mut h: History) {
+    if h.path.is_empty() { return }
+    let ids = h.files.get_str(h.path) ?? []
+    for k in ids { trace_range(mut h, k) }
+    h.hunks.clear()
+    h.path = ""
+}
+
+priv fn history_line(mut h: History, line: str) fails { GitIssue } {
+    if line.starts_with("diff --git ") {
+        flush_history(mut h)
+        h.pending = true
+    } else if h.pending && line.starts_with("+++ ") {
+        h.pending = false
+        let file = line.strip_prefix("+++ b/") ?? ""
+        let path = file.strip_suffix("\t") ?? file.clone()
+        if h.files.contains(path) { h.path = move path }
+    } else if !h.path.is_empty() && line.starts_with("@@ ") {
+        let .Some(change) = read_hunk(line) else { fail git_issue("Unexpected Git hunk range.") }
+        h.hunks.push(change)
+    }
+}
+
+priv fn trace_log(mut h: History, text: str, local: bool) fails { GitIssue } {
+    h.worktree = local
+    // Keep memory proportional to file and function counts, not line count.
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        history_line(mut h, text[start..end])?
+        start = end + 1
+    }
+    flush_history(mut h)
+}
+
+test "map changed function lines across insertions and multiple hunks" {
+    let h = History {}
+    let .Some(shift) = read_hunk("@@ -4,0 +5,8 @@") else { assert false; return }
+    let .Some(edit) = read_hunk("@@ -10 +18 @@ fn") else { assert false; return }
+    h.hunks = [shift, edit]
+    h.rows.push(Hotspot { location: at_line("a", 16), symbol: "x", complexity: 3, cognitive: 1, defaults: 0 })
+    h.ranges.push(LineSpan { start: 15, end: 19 })
+    trace_range(mut h, 0)
+    assert h.rows[0].changes == 1
+    assert h.ranges[0].start == 7 && h.ranges[0].end == 11
+}
+

@@ -1,0 +1,166 @@
+namespace jeny
+
+// Index both halves. A one-token substitution leaves at least one half
+// unchanged. Hashes only nominate candidates, never prove a match.
+@derive(Copy)
+priv struct DriftToken {
+    id: u64,
+    line: u64,
+    comparable: bool,
+}
+
+priv struct Formula {
+    label: str,
+    path: str,
+    family: Language,
+    tokens: Vec<DriftToken> = [],
+}
+
+priv struct DriftIndex {
+    symbols: Map<str, u8> = Map.new(),
+    rows: Vec<Formula> = [],
+    heads: Map<u64, Vec<u64>> = Map.new(),
+    tails: Map<u64, Vec<u64>> = Map.new(),
+    results: Vec<Insight> = [],
+    limited: bool = false,
+}
+
+priv fn numeric_method(t: Vec<Token>, i: u64) -> bool {
+    if word(t, i + 1) != "(" { return false }
+    if before(t, i) != "." && before(t, i) != "::" { return false }
+    match word(t, i) {
+        "round" | "floor" | "ceil" | "trunc" | "min" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn replaceable_token(t: Vec<Token>, i: u64) -> bool {
+    let name = t[i].text
+    if comparison(name) || math_method(t, i) || numeric_method(t, i) { return true }
+    if atomic_value(t, i) { return std.text.is_ascii_digit(at(name, 0)) || name == "true" || name == "false" }
+    match name {
+        "+" | "-" | "*" | "/" | "%" | "&&" | "||" | "??" | "+=" | "-=" => true,
+        _ => false,
+    }
+}
+
+priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols: Map<str, u8>, spans: Vec<BindingSpan>) -> Formula {
+    let family = if is_web(lang) { Language.JavaScript } else { lang }
+    let f = Formula { path: path.clone(), label: s.name.clone(), family: family }
+    let names: Map<u64, u64> = Map.new()
+    for i in s.params_at..s.first {
+        if t[i].previous == std.u32.MAX { let id = names.len(); names.insert(i, id) }
+    }
+    for i in s.first..s.limit {
+        let id: u64 = 0
+        if t[i].previous > 0 && spans[i].declaration >= s.params_at {
+            let k = spans[i].declaration
+            let n = names.len()
+            id = (names.get(k) ?? n) * 2 + 1
+            if !names.contains(k) { names.insert(k, n) }
+        } else { id = symbols.ensure_str(t[i].text, 0) * 2 }
+        let comparable = id % 2 == 0 && replaceable_token(t, i)
+        f.tokens.push(DriftToken { id: id, line: t[i].line, comparable: comparable })
+    }
+    f
+}
+
+@overflow(wrap)
+priv fn half_key(f: Formula, from: u64, to: u64) -> u64 {
+    let hash = f.tokens.len()
+    for i in from..to { hash = hash * 1000003 + f.tokens[i].id }
+    hash
+}
+
+priv fn one_difference(a: Formula, b: Formula) -> Option<u64> {
+    if a.family != b.family || a.tokens.len() != b.tokens.len() { return .None }
+    let position = a.tokens.len()
+    for i in 0..a.tokens.len() {
+        if a.tokens[i].id == b.tokens[i].id { continue }
+        if position < a.tokens.len() || !a.tokens[i].comparable || !b.tokens[i].comparable { return .None }
+        position = i
+    }
+    if position == a.tokens.len() { return .None }
+    .Some(position)
+}
+
+priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insight {
+    let names = symbols.keys_view()
+    let left = names[a.tokens[i].id / 2]
+    let right = names[b.tokens[i].id / 2]
+    let size = b.tokens.len()
+    let pct = (size - 1) * 100 / size
+    let row = Insight {
+        rule: "inconsistent-duplicate", symbol: b.label.clone(), location: at_line(b.path, b.tokens[i].line),
+        before: left.clone(), after: right.clone(), similarity_percent: .Some(pct),
+        reason: "${size - 1} of ${size} normalized tokens match (${pct}%). Check whether these calculations should differ.",
+    }
+    cite(mut row, "other copy", at_line(a.path, a.tokens[i].line), "${a.label} uses ${left}")
+    cite(mut row, "difference", row.location, "${b.label} uses ${right}")
+    formula_example(mut row, b, i, symbols)
+    row
+}
+
+priv fn drift_match(rows: Vec<Formula>, bucket: Map<u64, Vec<u64>>, key: u64, f: Formula, symbols: Map<str,u8>) -> Option<Insight> {
+    let .Some(ids) = bucket.get_view(key) else { return .None }
+    for id in ids {
+        let .Some(offset) = one_difference(rows[id], f) else { continue }
+        return .Some(drift_row(rows[id], f, offset, symbols))
+    }
+    .None
+}
+
+priv fn save_formula(mut idx: DriftIndex, move f: Formula) {
+    let half = f.tokens.len() / 2
+    let left = half_key(f, 0, half)
+    let right = half_key(f, half, f.tokens.len())
+    let hit = drift_match(idx.rows, idx.heads, left, f, idx.symbols)
+    if hit.is_none() { hit = drift_match(idx.rows, idx.tails, right, f, idx.symbols) }
+    if hit is .Some(row) { idx.results.push(row.clone()) }
+    let keep = false
+    if bucket_has_room(idx.heads, left) { idx.heads.push_entry(left, idx.rows.len()); keep = true }
+    if bucket_has_room(idx.tails, right) { idx.tails.push_entry(right, idx.rows.len()); keep = true }
+    if keep { idx.rows.push(move f) } else { idx.limited = true }
+}
+
+priv fn bucket_has_room(bucket: Map<u64, Vec<u64>>, key: u64) -> bool {
+    let .Some(ids) = bucket.get_view(key) else { return true }
+    ids.len() < 32
+}
+
+priv fn drift_scope(t: Vec<Token>, s: Scope, limits: Limits) -> bool {
+    if s.first >= s.limit || s.limit - s.first > 4096 { return false }
+    let n = s.limit - s.first
+    n >= std.num.max(5u64, limits.min_tokens) && t[s.limit - 1].ordinal - t[s.first].ordinal + 1 >= limits.min_lines
+}
+
+priv fn collect_drift(mut idx: DriftIndex, path: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>, limits: Limits) {
+    let spans = binding_spans(t)
+    for s in scopes {
+        if !drift_scope(t, s, limits) { continue }
+        let f = formula(t, s, path, lang, mut idx.symbols, spans)
+        save_formula(mut idx, move f)
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        if variable(t, i, lang) is .Some(name) && word(t, name + 1) == "=" {
+            let start = name + 2
+            let end = expression_end(t, start)
+            let s = Scope { name: t[name].text.clone(), head: i, last: end, first: start, limit: end, parameters: 0, params_at: i }
+            if drift_scope(t, s, limits) {
+                let f = formula(t, s, path, lang, mut idx.symbols, spans)
+                save_formula(mut idx, move f)
+            }
+        }
+        i = after_group(t, i)
+    }
+}
+
+priv fn drift(a: Analysis) -> Outcome {
+    let result = outcome(a.report, "drift")
+    if result.warnings.is_empty() { result.findings = a.facts.drift.results.clone() }
+    if a.facts.drift.limited {
+        result.uncertain.push(Insight { rule: "drift-limit", location: at_line(a.report.root, 1), reason: "Very common patterns were sampled. Each half keeps at most 32 candidates." })
+    }
+    result
+}

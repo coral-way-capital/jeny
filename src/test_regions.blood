@@ -1,0 +1,132 @@
+namespace jeny
+
+// Test regions are used by prune for provenance and review for test edits.
+// An explicit test declaration takes precedence over a filename convention.
+priv struct TestSpan {
+    first: u64,
+    last: u64,
+    title: str,
+    title_at: u64 = std.u64.MAX,
+    group: bool = false,
+    skipped: bool = false,
+}
+
+priv fn test_stem(stem: str) -> bool {
+    stem.ends_with(".spec") || stem.ends_with(".test") || stem.ends_with("_test") ||
+        stem.ends_with("_tests") || stem == "tests" || stem == "test"
+}
+
+priv fn test_file(path: str) -> bool {
+    let normalized = "/${std.text.ascii_lower_str(path)}"
+    if normalized.contains("/__tests__/") || normalized.contains("/tests/") || normalized.contains("/test/") { return true }
+    let name = std.path.file_name(normalized) ?? normalized.clone()
+    let .Ok(ext) = try std.path.extension(name) else { return test_stem(name) }
+    test_stem(name[0..name.len() - ext.len() - 1])
+}
+
+priv fn web_test_name(text: str) -> bool {
+    match text {
+        "test" | "it" | "describe" | "suite" | "xit" | "xtest" | "xdescribe" => true,
+        _ => false,
+    }
+}
+
+priv fn web_test_head(t: Vec<Token>, i: u64) -> bool {
+    if !web_test_name(t[i].text) { return false }
+    before(t, i) != "." || (i >= 2 && t[i - 2].text == "Deno")
+}
+
+priv fn web_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
+    if !web_test_head(t, i) { return .None }
+    let name = t[i].text
+    let p = i + 1
+    let skipped = name.starts_with("x")
+    if word(t, p) == "." {
+        match word(t, p + 1) {
+            "skip" | "todo" => skipped = true,
+            "only" | "concurrent" => {},
+            _ => return .None,
+        }
+        p += 2
+    }
+    if word(t, p) != "(" || !paired(t, p) || !(t[p + 1].kind is .Literal) { return .None }
+    let group = name == "describe" || name == "suite" || name == "xdescribe"
+    .Some(TestSpan {
+        first: i, last: t[p].mate, title: t[p + 1].text.clone(), title_at: p + 1, group: group, skipped: skipped,
+    })
+}
+
+priv fn blood_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
+    if t[i].text != "test" || word(t, i + 2) != "{" || !paired(t, i + 2) { return .None }
+    if !(t[i + 1].kind is .Literal) { return .None }
+    .Some(TestSpan { first: i, last: t[i + 2].mate, title: t[i + 1].text.clone(), title_at: i + 1 })
+}
+
+priv fn attr_start(t: Vec<Token>, head: u64) -> u64 {
+    let i = head
+    while i > 0 {
+        match t[i - 1].text {
+            "pub" | "async" | "unsafe" | "const" => i -= 1,
+            ")" if rust_public(t, i) => i = t[i - 1].mate - 1,
+            _ => break,
+        }
+    }
+    i
+}
+
+priv fn cfg_test(t: Vec<Token>, open: u64) -> bool {
+    word(t, open + 1) == "cfg" && word(t, open + 2) == "(" &&
+        word(t, open + 3) == "test" && word(t, open + 4) == ")"
+}
+
+priv fn rust_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
+    if t[i].text != "fn" && t[i].text != "mod" { return .None }
+    let k = attr_start(t, i)
+    let test_case = false
+    let conditional = false
+    let skipped = false
+    while attributed(t, k) {
+        let open = t[k - 1].mate
+        if before(t, k - 1) == "test" { test_case = true }
+        if cfg_test(t, open) { conditional = true }
+        if word(t, open + 1) == "ignore" { skipped = true }
+        k = open - 1
+    }
+    if !test_case && !conditional { return .None }
+    let .Some(body) = trait_body(t, i + 2) else { return .None }
+    .Some(TestSpan {
+        first: i, last: t[body].mate, title: t[i + 1].text.clone(), group: !test_case, skipped: skipped,
+    })
+}
+
+priv fn test_regions(t: Vec<Token>, lang: Language) -> Vec<TestSpan> {
+    let regions: Vec<TestSpan> = []
+    for i in 0..t.len() {
+        if !(t[i].kind is .Word) { continue }
+        let span = match lang {
+            .Blood => blood_test(t, i),
+            .Rust => rust_test(t, i),
+            _ => web_test(t, i),
+        }
+        if span is .Some(r) { regions.push(r.clone()) }
+    }
+    regions
+}
+
+test "test regions ignore strings and ordinary member calls" {
+    let x = lex("const s = 'test(1)'; expr.test('a'); describe('b', () => it.skip('c', fn));", .JavaScript)
+    let spans = test_regions(x.tokens, .JavaScript)
+    assert spans.len() == 2 && spans[0].group && spans[1].skipped
+    assert test_file("src/utils.test.ts") && test_file("tests/fee.rs")
+    assert !test_file("src/testing/contest.js")
+}
+
+test "native test regions recognize positive cfg, test attributes and Blood blocks" {
+    let rust = "#[cfg(not(test))] fn real() {} #[cfg(test)] mod tests { #[tokio::test] #[ignore] async fn fee() {} }"
+    let spans = test_regions(lex(rust, .Rust).tokens, .Rust)
+    assert spans.len() == 2 && spans[0].group
+    assert spans[1].skipped && spans[1].title == "fee"
+    let b = lex("test \"fee\" { assert old() == 3 }", .Blood)
+    assert test_regions(b.tokens, .Blood).len() == 1
+}
+

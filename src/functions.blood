@@ -1,0 +1,484 @@
+namespace jeny
+
+// Body indices are half-open. Head and last include the signature and braces.
+priv struct Scope {
+    name: str,
+    head: u64,
+    first: u64,
+    limit: u64,
+    last: u64,
+    parameters: u64,
+    params_at: u64,
+}
+
+priv fn paired(t: Vec<Token>, i: u64) -> bool {
+    i < t.len() && t[i].mate > i && t[i].mate < t.len()
+}
+
+priv fn after_group(t: Vec<Token>, i: u64) -> u64 {
+    if paired(t, i) { t[i].mate + 1 } else { i + 1 }
+}
+
+// Only used where a generic parameter list is legal.
+priv fn after_generics(t: Vec<Token>, start: u64) -> u64 {
+    if word(t, start) != "<" { return start }
+    let i = start + 1
+    let depth: u64 = 1
+    while i < t.len() && i - start < 1024 {
+        match t[i].text {
+            "<" => depth += 1,
+            ">" => {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            },
+            ";" | ")" | "}" | "]" => break,
+            _ => {},
+        }
+        i = after_group(t, i)
+    }
+    start
+}
+
+priv fn count_params(t: Vec<Token>, open: u64) -> u64 {
+    if !paired(t, open) { return 0 }
+    let i = open + 1
+    let count: u64 = 0
+    let seen = false
+    while i < t[open].mate {
+        if t[i].text == "," {
+            seen = false
+        } else if !seen {
+            count += 1
+            seen = true
+        }
+        let g = after_generics(t, i)
+        i = if g > i { g } else { after_group(t, i) }
+    }
+    count
+}
+
+priv fn param_count(t: Vec<Token>, pos: u64) -> u64 {
+    if word(t, pos) == "(" { count_params(t, pos) } else { 1 }
+}
+
+priv fn brace_scope(t: Vec<Token>, head: u64, open: u64, name: str, params_at: u64) -> Option<Scope> {
+    if word(t, open) != "{" || !paired(t, open) { return .None }
+    .Some(Scope {
+        name: name.clone(), head: head, first: open + 1, limit: t[open].mate,
+        last: t[open].mate, parameters: param_count(t, params_at), params_at: params_at,
+    })
+}
+
+priv fn effect_block(p: str) -> bool {
+    match p {
+        "needs" | "fails" | "ensures" | "requires" | "from" => true,
+        _ => false,
+    }
+}
+
+priv fn type_brace(t: Vec<Token>, i: u64, lang: Language) -> bool {
+    if !paired(t, i) { return false }
+    let prev = before(t, i)
+    if lang is .Blood { return effect_block(prev) }
+    if !(lang is .TypeScript) { return false }
+    match prev {
+        ":" | "&" | "|" | "=>" => true,
+        _ => false,
+    }
+}
+
+priv fn body_after(t: Vec<Token>, params: u64, lang: Language) -> u64 {
+    let start = t[params].mate + 1
+    if word(t, start) == "{" { return start }
+    if lang is .JavaScript || (lang is .TypeScript && word(t, start) != ":") { return t.len() }
+    typed_body(t, start, lang)
+}
+
+priv fn typed_body(t: Vec<Token>, start: u64, lang: Language) -> u64 {
+    let i = start
+    while i < t.len() && i - start < 2048 {
+        match t[i].text {
+            "{" if !type_brace(t, i, lang) => return i,
+            "}" | "]" | ")" | ";" | "=" | "fn" | "function" => break,
+            "<" => {
+                let g = after_generics(t, i)
+                if g > i { i = g; continue }
+            },
+            _ => {},
+        }
+        i = after_group(t, i)
+    }
+    t.len()
+}
+
+priv fn binding(t: Vec<Token>, head: u64) -> str {
+    let i = head
+    if before(t, i) == "async" { i -= 1 }
+    if i >= 2 && (before(t, i) == "=" || before(t, i) == ":") && t[i - 2].kind is .Word {
+        if before(t, i) == "=" && i >= 4 && t[i - 3].text == ":" && t[i - 4].kind is .Word {
+            return t[i - 4].text.clone()
+        }
+        return t[i - 2].text.clone()
+    }
+    "<anonymous>"
+}
+
+priv fn declaration(t: Vec<Token>, start: u64, lang: Language) -> Option<Scope> {
+    let i = start + 1
+    if word(t, i) == "*" { i += 1 }
+    let name = binding(t, start)
+    if i < t.len() && t[i].kind is .Word {
+        name = t[i].text.clone()
+        i += 1
+        if lang is .Blood { i = dotted_name(t, i, mut name) }
+    } else if !is_web(lang) { return .None }
+    let params = after_generics(t, i)
+    if word(t, params) != "(" || !paired(t, params) { return .None }
+    let body = body_after(t, params, lang)
+    brace_scope(t, start, body, name, params)
+}
+
+priv fn dotted_name(t: Vec<Token>, start: u64, mut name: str) -> u64 {
+    let i = start
+    while word(t, i) == "." && i + 1 < t.len() && t[i + 1].kind is .Word {
+        name.push(".")
+        name.push(t[i + 1].text)
+        i += 2
+    }
+    i
+}
+
+priv fn reserved_method(s: str) -> bool {
+    match s {
+        "if" | "switch" | "for" | "while" | "function" |
+        "return" | "throw" | "typeof" | "new" | "do" | "else" | "await" |
+        "import" | "super" | "extends" | "yield" | "try" | "finally" => true,
+        _ => false,
+    }
+}
+
+priv fn method_candidate(t: Vec<Token>, start: u64) -> bool {
+    match before(t, start) {
+        "function" | "." | "?." | "new" | "extends" | "await" | "?" | "=" | "(" | "return" => return false,
+        "*" if start >= 2 && t[start - 2].text == "function" => return false,
+        "}" if t[start].text == "catch" && before(t, t[start - 1].mate) == "try" => return false,
+        _ => {},
+    }
+    !reserved_method(t[start].text)
+}
+
+priv fn method(t: Vec<Token>, start: u64, lang: Language) -> Option<Scope> {
+    if !method_candidate(t, start) { return .None }
+    let end = after_group(t, start)
+    let args = after_generics(t, end)
+    if word(t, args) != "(" || !paired(t, args) { return .None }
+    let body = body_after(t, args, lang)
+    if body >= t.len() { return .None }
+    let name = if end == start + 3 { t[start + 1].text.clone() } else { t[start].text.clone() }
+    brace_scope(t, start, body, name, args)
+}
+
+priv fn previous_group(t: Vec<Token>, i: u64) -> u64 {
+    if t[i].text == ">" {
+        let open = generic_head(t, i + 1)
+        if open <= i { return open }
+    }
+    if closer(t[i].text) && t[i].mate < i { t[i].mate } else { i }
+}
+
+priv fn typed_arrow_args(t: Vec<Token>, arrow: u64) -> Option<u64> {
+    let i = arrow - 1
+    while i > 0 && arrow - i < 256 {
+        let x = t[i].text
+        match x {
+            ":" if t[i - 1].text == ")" && t[i - 1].mate < i => return .Some(t[i - 1].mate),
+            "=" | "=>" | ";" | "(" | "{" | "," | "?" => break,
+            _ => {},
+        }
+        i = previous_group(t, i)
+        if i == 0 { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn arrow_args(t: Vec<Token>, arrow: u64, lang: Language) -> Option<u64> {
+    if arrow == 0 { return .None }
+    let i = arrow - 1
+    if t[i].text == ")" && t[i].mate < i { return .Some(t[i].mate) }
+    if lang is .TypeScript {
+        if typed_arrow_args(t, arrow) is .Some(index) { return .Some(index) }
+    }
+    if t[i].kind is .Word { .Some(i) } else { .None }
+}
+
+priv fn starts_statement(s: str) -> bool {
+    match s {
+        "const" | "let" | "var" | "class" | "function" | "export" | "import" | "return" |
+        "throw" | "if" | "switch" | "for" | "while" | "interface" | "type" | "async" => true,
+        _ => false,
+    }
+}
+
+priv fn continued_arrow(t: Vec<Token>, start: u64, i: u64) -> bool {
+    t[start].text == "(" && paired(t, start) && t[start].mate + 1 == i
+}
+
+priv fn statement_boundary(t: Vec<Token>, start: u64, i: u64) -> bool {
+    i > start && t[i].line > t[i - 1].last && starts_statement(t[i].text)
+}
+
+// A new identifier after a complete expression can start a statement without
+// a semicolon. Continuation operators and multiline operands stay attached.
+priv fn new_expression(t: Vec<Token>, start: u64, i: u64) -> bool {
+    if i <= start || t[i].line <= t[i - 1].last || !(t[i].kind is .Word) { return false }
+    match t[i].text {
+        "as" | "satisfies" | "in" | "instanceof" | "of" | "is" => return false,
+        _ => {},
+    }
+    match t[i - 1].text {
+        "typeof" | "await" | "new" | "in" | "instanceof" | "as" | "satisfies" |
+        "void" | "delete" | "is" | "of" | "yield" | "throw" => return false,
+        _ => {},
+    }
+    !(t[i - 1].kind is .Punct) || closer(t[i - 1].text)
+}
+
+priv fn expression_end(t: Vec<Token>, start: u64) -> u64 {
+    let i = start
+    let questions: u64 = 0
+    while i < t.len() {
+        let s = t[i].text
+        match s {
+            "?" => questions += 1,
+            ":" if questions > 0 => questions -= 1,
+            ":" if continued_arrow(t, start, i) => {},
+            ":" | ";" | "," | "}" | "]" | ")" => break,
+            _ => {},
+        }
+        if new_expression(t, start, i) { break }
+        i = after_group(t, i)
+    }
+    i
+}
+
+priv fn generic_head(t: Vec<Token>, start: u64) -> u64 {
+    if before(t, start) != ">" { return start }
+    let i = start - 1
+    let depth: u64 = 1
+    while i > 0 && start - i < 256 {
+        i -= 1
+        if t[i].text == ">" { depth += 1 }
+        if t[i].text == "<" {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    start
+}
+
+priv fn arrow_scope(t: Vec<Token>, arrow: u64, lang: Language) -> Option<Scope> {
+    let .Some(args) = arrow_args(t, arrow, lang) else { return .None }
+    let head = generic_head(t, args)
+    let i = arrow + 1
+    if lang is .TypeScript && t[args].text == "(" && type_arrow(t, head) { return .None }
+    let name = binding(t, head)
+    if word(t, i) == "{" { return brace_scope(t, head, i, name, args) }
+    let end = expression_end(t, i)
+    if end <= i { return .None }
+    .Some(Scope { name: move name, head: head, first: i, limit: end, last: end - 1, parameters: param_count(t, args), params_at: args })
+}
+
+priv fn type_arrow(t: Vec<Token>, head: u64) -> bool {
+    let i = head
+    while before(t, i) == "(" { i -= 1 }
+    if i < head && union_member(t, i) { return true }
+    match before(t, i) {
+        "as" | "new" | "|" | "&" | "extends" | "type" | "infer" | "<" => true,
+        ":" if i >= 2 => t[i - 2].text == "?" || typed_binding(t, i - 2),
+        "," => in_type_list(t, i - 1, false),
+        _ => false,
+    }
+}
+
+priv fn union_member(t: Vec<Token>, i: u64) -> bool {
+    before(t, i) == ":" && paired(t, i) && word(t, t[i].mate + 1) == "|"
+}
+
+priv fn typed_binding(t: Vec<Token>, i: u64) -> bool {
+    match before(t, i) {
+        "const" | "let" | "var" | "readonly" | "private" | "public" | "(" => true,
+        "," => in_type_list(t, i - 1, true),
+        _ => false,
+    }
+}
+
+priv fn typed_parameters(t: Vec<Token>, i: u64, binding_position: bool) -> bool {
+    if !paired(t, i) { return false }
+    let p = word(t, t[i].mate + 1)
+    p == "=>" || (p == ":" && binding_position)
+}
+
+priv fn in_type_list(t: Vec<Token>, end: u64, binding_position: bool) -> bool {
+    let i = end
+    while i > 0 && end - i < 512 {
+        i -= 1
+        let x = t[i].text
+        match x {
+            "{" | ";" | "=" | "=>" => return false,
+            "<" if !binding_position => return true,
+            "[" => return before(t, i) == ":",
+            "(" => return typed_parameters(t, i, binding_position),
+            _ => {},
+        }
+        if closer(x) && t[i].mate < i { i = t[i].mate }
+    }
+    false
+}
+
+priv fn skip_type(t: Vec<Token>, i: u64) -> u64 {
+    match t[i].text {
+        "type" | "interface" => declaration_end(t, i),
+        "<" if i > 0 && t[i - 1].kind is .Word => {
+            let end = after_generics(t, i)
+            if end > i && word(t, end) == "(" { return end }
+            i
+        },
+        "{" if before(t, i) == "as" || before(t, i) == "&" => after_group(t, i),
+        _ => i,
+    }
+}
+
+priv fn declaration_end(t: Vec<Token>, i: u64) -> u64 {
+    if i + 1 >= t.len() || !(t[i + 1].kind is .Word) { return i }
+    let after_name = after_generics(t, i + 2)
+    if t[i].text == "type" && word(t, after_name) != "=" { return i }
+    type_end(t, after_name, t[i].text == "interface")
+}
+
+priv fn type_end(t: Vec<Token>, start: u64, interface_def: bool) -> u64 {
+    let i = start
+    while i < t.len() {
+        let s = t[i].text
+        if s == ";" || closer(s) { return i + 1 }
+        if interface_def && s == "{" { return after_group(t, i) }
+        if statement_boundary(t, start, i) { break }
+        i = after_group(t, i)
+    }
+    i
+}
+
+priv fn web_scope(t: Vec<Token>, i: u64, lang: Language) -> Option<Scope> {
+    let s = t[i].text
+    if s == "function" { return declaration(t, i, lang) }
+    if s == "=>" { return arrow_scope(t, i, lang) }
+    if t[i].kind is .Punct && s != "[" { return .None }
+    let next = word(t, after_group(t, i))
+    if next == "(" || next == "<" { return method(t, i, lang) }
+    .None
+}
+
+priv fn skip_declaration(t: Vec<Token>, i: u64, lang: Language) -> u64 {
+    if lang is .TypeScript { return skip_type(t, i) }
+    if lang is .Rust && t[i].text == "macro_rules" && word(t, i + 1) == "!" && paired(t, i + 3) {
+        return after_group(t, i + 3)
+    }
+    i
+}
+
+priv fn defaults(t: Vec<Token>, start: u64, end: u64, lang: Language, mut scopes: Vec<Scope>) {
+    for i in start..end {
+        if t[i].text != "=>" { continue }
+        let .Some(child) = arrow_scope(t, i, lang) else { continue }
+        if child.last < end && before(t, child.head) == "=" { scopes.push(child.clone()) }
+    }
+}
+
+priv fn find_scopes(t: Vec<Token>, lang: Language) -> Vec<Scope> {
+    let scopes: Vec<Scope> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let next = skip_declaration(t, i, lang)
+        if next > i { i = next; continue }
+        let scope: Option<Scope> = if is_web(lang) { web_scope(t, i, lang) }
+            else if t[i].text == "fn" { declaration(t, i, lang) }
+            else { .None }
+        if scope is .Some(f) {
+            scopes.push(f.clone())
+            if is_web(lang) && t[i].text != "=>" { defaults(t, i, f.first, lang, mut scopes) }
+            i = f.first
+        } else { i += 1 }
+    }
+    scopes
+}
+
+test "TypeScript parses methods, generic arrows and object return types" {
+    let x = lex("class A { async add<T>(x: Map<X,Y>, y: T): Promise<{n: number}> { return {n: 2} } } const ok = <T,>(v: T): boolean => !!v;", .TypeScript)
+    let scopes = find_scopes(x.tokens, .TypeScript)
+    assert scopes.len() == 2
+    assert scopes[0].name == "add"
+    assert scopes[0].parameters == 2
+    assert scopes[1].name == "ok"
+}
+
+test "named JavaScript declarations and inner callbacks occur once" {
+    let x = lex("function outer(a, b = fn(1, 2)) { if (a) { return b.map(x => x || 0) } }", .JavaScript)
+    let scopes = find_scopes(x.tokens, .JavaScript)
+    assert scopes.len() == 2
+    assert scopes[0].parameters == 2
+    assert scopes[1].parameters == 1
+}
+
+test "Rust ignores trait signatures, parses impls and lifetimes" {
+    let x = lex("trait T { fn a(&self); } impl T for X { fn a<'b>(&self, s: &'b str) -> u64 { 2 } }", .Rust)
+    let scopes = find_scopes(x.tokens, .Rust)
+    assert scopes.len() == 1
+    assert scopes[0].name == "a"
+    assert scopes[0].parameters == 2
+}
+
+test "Blood skips effects before the function body" {
+    let x = lex("pub fn Row.new(a: u64) needs { std.sys.Fs } fails { E } { if a > 1 { 1 } else { 0 } }", .Blood)
+    let scopes = find_scopes(x.tokens, .Blood)
+    assert scopes.len() == 1
+    assert scopes[0].name == "Row.new"
+    assert x.tokens[scopes[0].first].text == "if"
+}
+
+test "type arrows, interfaces and overloads are not executable bodies" {
+    let src = "type F<T> = (v: T) => void; interface Box { cb: () => number } function f(): { ok: boolean }; function f(): { ok: boolean } { return { ok: true } }"
+    let x = lex(src, .TypeScript)
+    let f = metrics(x.tokens, .TypeScript)
+    assert f.len() == 1
+    assert f[0].name == "f"
+}
+
+test "object arrows survive preceding comparisons and generic calls" {
+    let x = lex("const obj = { a: () => fn<T>(42), b: v => v < 5, c: (s) => s.x, 'render'() {} };", .TypeScript)
+    let f = metrics(x.tokens, .TypeScript)
+    assert f.len() == 4
+    assert f[2].name == "c"
+}
+
+test "evaluating a ternary does not turn a call into a method" {
+    let x = lex("function f(x) { return x ? load(x) : {}; } const g = x ? (a) => 1 : (b) => 2;", .JavaScript)
+    let f = metrics(x.tokens, .JavaScript)
+    assert f.len() == 3
+    assert f[0].complexity == 2
+    assert f[1].complexity == 1
+}
+
+test "a default callback has its own score, a parameter type has none" {
+    let x = lex("function f(mapper: (v: T) => U = (v: T) => v ? 1 : 2): () => number { return () => 1 }", .TypeScript)
+    let f = metrics(x.tokens, .TypeScript)
+    assert f.len() == 3
+    assert f[0].complexity == 1
+    assert f[1].complexity == 2
+}
+
+test "Rust macro templates are not function declarations" {
+    let x = lex("macro_rules! mk { () => { fn generated() { if ok {} } } } fn run() { mk!(); }", .Rust)
+    let f = metrics(x.tokens, .Rust)
+    assert f.len() == 1
+    assert f[0].name == "run"
+}

@@ -1,0 +1,95 @@
+namespace jeny
+
+// All repository reads use built-in Git plumbing with argv, never a shell.
+// Git does not need to run a diff driver, refresh the index or fetch objects.
+priv struct GitRepo {
+    binary: str,
+    root: str = ".",
+    env: Vec<str> = [],
+}
+
+priv struct GitIssue { message: str }
+priv struct GitOutput { code: u8, text: str }
+
+priv fn git_issue(message: str) -> GitIssue {
+    GitIssue { message: message.clone() }
+}
+
+priv fn git_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0",
+        "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=",
+    ]
+    for key in ["HOME", "XDG_CONFIG_HOME", "GIT_INDEX_FILE"] {
+        if std.sys.Env.var_non_empty(key) is .Some(value) {
+            if value.starts_with("/") { env.push("${key}=${value}") }
+        }
+    }
+    env
+}
+
+priv fn git_command(repo: GitRepo, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(repo.binary)
+    command.cwd = repo.root.clone()
+    command.env = .Some(repo.env.clone())
+    command.args = [
+        "--no-pager", "--no-replace-objects",
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "submodule.recurse=false", "-c", "core.untrackedCache=false",
+    ]
+    for arg in args { command.args.push(arg.clone()) }
+    command.stdout = .Capture
+    command.stderr = .Null
+    command
+}
+
+priv fn git_child(repo: GitRepo, args: Vec<str>, input: std.sys.StdinMode) -> std.sys.IoChild needs { std.sys.Process } fails { GitIssue } {
+    let options = std.sys.SpawnOptions {
+        stdin: input, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }
+    let cmd = git_command(repo, args)
+    let .Ok(child) = try std.sys.spawn_io(cmd, options) else {
+        fail git_issue("Cannot run Git. Check your PATH or pass two explicit paths.")
+    }
+    move child
+}
+
+priv fn git_chunk(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes) -> u64 fails { GitIssue } {
+    let .Ok(n) = try child.read_stdout_within(mut bytes, 30000000000) else {
+        fail git_issue("Git read failed or timed out.")
+    }
+    n
+}
+
+priv fn git_run(repo: GitRepo, args: Vec<str>, max_bytes: u64) -> GitOutput needs { std.sys.Process } fails { GitIssue } {
+    let child = git_child(repo, args, .Null)?
+    defer std.sys.IoChild.abort(move child)
+    let bytes = std.bytes.Bytes.new()
+    while git_chunk(mut child, mut bytes)? > 0 {
+        if bytes.len() > max_bytes { fail git_issue("Git output exceeds the size limit.") }
+    }
+    let .Ok(.Some(.Code(code))) = try child.wait_within(5000000000) else {
+        fail git_issue("Git did not exit normally.")
+    }
+    let .Ok(text) = try bytes.to_str() else {
+        fail git_issue("Git returned a name or object that is not valid UTF-8.")
+    }
+    GitOutput { code: code, text: text.clone() }
+}
+
+priv fn git_repository() -> GitRepo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } { git_at(".")? }
+
+priv fn git_at(dir: str) -> GitRepo needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } {
+    let path = std.sys.which("git", .BinaryOnly) ?? ""
+    if !path.starts_with("/") {
+        fail git_issue("Git is required for pathless review. Install Git on PATH or pass two explicit paths.")
+    }
+    let repo = GitRepo { binary: path.clone(), env: git_env(), root: dir.clone() }
+    let out = git_run(repo, ["rev-parse", "--show-toplevel"], 65536)?
+    if out.code != 0 || !out.text.starts_with("/") {
+        fail git_issue("Run jeny review inside a Git working tree or supply BEFORE and AFTER paths.")
+    }
+    repo.root = out.text.strip_suffix("\n") ?? out.text.clone()
+    repo
+}
+

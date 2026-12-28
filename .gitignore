@@ -1,0 +1,30 @@
+/.blood/
+/bin/
+/dist/
+/jeny
+
+# Local settings, credentials and key material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.kdbx
+*.credentials
+credentials.json
+secrets.json
+.secrets/
+
+# Local work, analysis output and release archives
+/IDEAS.md
+/tmp/
+/reports/
+/report.json
+*.log
+*.tar.gz
+*.zip
+__pycache__/
+*.py[cod]

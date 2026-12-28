@@ -1,0 +1,98 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct Assessment {
+    id: str,
+    rule: str,
+    location: Location,
+    status: str = "incomplete",
+    reason: str = "",
+    tests: str = "not-run",
+    @std.Json(omit_empty: true)
+    effectiveness: Option<Effectiveness> = .None,
+    findings: Vec<Insight> = [],
+    @std.Json(omit_empty: true)
+    patch: str = "",
+    @std.Json(omit_empty: true)
+    preview: Option<EditInput> = .None,
+}
+
+@derive(std.Json)
+priv struct Batch {
+    version: str,
+    command: str,
+    root: str,
+    status: str = "empty",
+    @std.Json(omit_empty: true)
+    agent: str = "",
+    available: u64 = 0,
+    manual: u64 = 0,
+    skipped: u64 = 0,
+    accepted: u64 = 0,
+    rejected: u64 = 0,
+    results: Vec<Assessment> = [],
+    warnings: Vec<Notice> = [],
+}
+
+priv fn assessment(task: Task) -> Assessment {
+    Assessment { id: task.id.clone(), rule: task.rule.clone(), location: task.location.clone() }
+}
+
+priv fn incomplete_task(task: Task, issue: str) -> Assessment {
+    let result = assessment(task)
+    result.reason = issue.clone()
+    result
+}
+
+priv fn batch_error(mut b: Batch, message: str) {
+    b.warnings.push(Notice { path: b.root.clone(), message: message.clone() })
+}
+
+priv fn batch_code(mut b: Batch) -> u8 {
+    let incomplete = !b.warnings.is_empty()
+    for r in b.results {
+        match r.status {
+            "verified" | "static-pass" => b.accepted += 1,
+            "rejected" => b.rejected += 1,
+            "preview" => {},
+            _ => incomplete = true,
+        }
+    }
+    if incomplete { b.status = "incomplete"; return 2 }
+    if b.rejected > 0 { b.status = "rejected"; return 1 }
+    if !b.results.is_empty() { b.status = b.results[0].status.clone() }
+    0
+}
+
+priv fn batch_text(batch: Batch) -> str {
+    let text = "Jeny ${batch.version}  |  ${batch.command}  |  ${printable(batch.root)}\n"
+    if !batch.agent.is_empty() { text.push("Agent   ${batch.agent}\n") }
+    for w in batch.warnings { text.push("  warning   ${printable(w.path)}   ${printable(w.message)}\n") }
+    for r in batch.results {
+        text.push("\n${r.id}   ${r.status}   ${show_location(r.location)}   ${r.rule}\n")
+        text.push("  ${printable(r.reason)}   Tests ${r.tests}\n")
+        for row in r.findings { show_insight(mut text, row, true) }
+        if r.preview is .Some(input) { text.push("${std.json.encode(input)}\n") }
+        if !r.patch.is_empty() { text.push("\n${r.patch}") }
+    }
+    if batch.command == "fix" {
+        text.push("\n${batch.available} tasks   ${batch.manual} manual   ${batch.skipped} over input limit   ${batch.accepted} accepted   ${batch.rejected} rejected\n")
+    }
+    text.push("No working tree changes applied.\n")
+    text
+}
+
+priv fn emit_batch(move batch: Batch, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code = batch_code(mut batch)
+    if opts.json { write_json(std.json.encode(batch))? }
+    else if opts.work.patch {
+        if code == 0 && batch.accepted > 0 {
+            for r in batch.results { std.sys.Stdio.write_out(r.patch)? }
+        } else {
+            std.sys.Stdio.eprintln("jeny: No complete patch set. Run without --patch to see the results.")
+            if code == 0 { return 1 }
+        }
+    } else { std.sys.Stdio.write_out(batch_text(batch))? }
+    code
+}
+

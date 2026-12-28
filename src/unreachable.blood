@@ -1,0 +1,148 @@
+namespace jeny
+
+// A direct exit in a block is enough evidence to flag the next statement.
+// Avoid speculating about all paths through a conditional, loop or switch.
+priv fn exit_keyword(s: str, lang: Language) -> bool {
+    match s {
+        "return" | "break" | "continue" => true,
+        "throw" => is_web(lang),
+        "fail" => lang is .Blood,
+        _ => false,
+    }
+}
+
+priv fn unconditional(t: Vec<Token>, i: u64, lang: Language) -> bool {
+    match before(t, i) {
+        "{" | "}" | ";" => true,
+        ")" if is_web(lang) && t[i].line > t[i - 1].last => {
+            let open = t[i - 1].mate
+            if open >= i { return false }
+            match before(t, open) {
+                "if" | "while" | "for" | "with" => false,
+                _ => true,
+            }
+        },
+        _ => !(lang is .Rust) && new_expression(t, 0, i) && before(t, i) != "else",
+    }
+}
+
+priv fn implicit_end(t: Vec<Token>, start: u64, i: u64, lang: Language) -> bool {
+    if lang is .Rust || t[i - 1].last == t[i].line { return false }
+    if i > start + 1 { return new_expression(t, start + 1, i) && t[i].text != "else" }
+    if lang is .Blood { return starts_statement(t[i].text) }
+    t[start].text != "throw"
+}
+
+priv fn after_exit(t: Vec<Token>, start: u64, end: u64, lang: Language) -> u64 {
+    let i = start + 1
+    while i < end {
+        match t[i].text {
+            ";" => return i + 1,
+            "}" | "]" | ")" | "," | "=>" => return end,
+            _ => {},
+        }
+        if implicit_end(t, start, i, lang) { return i }
+        i = after_group(t, i)
+    }
+    end
+}
+
+priv fn executable(t: Vec<Token>, i: u64) -> bool {
+    match t[i].text {
+        "}" | ")" | "]" | "," | ";" | "=>" | "else" | "catch" | "finally" |
+        "case" | "default" | "function" | "fn" | "type" | "interface" | "struct" |
+        "enum" | "impl" | "use" | "mod" | "trait" | "pub" | "#" | "@" => false,
+        "async" if word(t, i + 1) == "function" => false,
+        _ => true,
+    }
+}
+
+priv fn unreachable_after(t: Vec<Token>, i: u64, end: u64, lang: Language) -> Option<u64> {
+    if !exit_keyword(t[i].text, lang) || !unconditional(t, i, lang) { return .None }
+    if word(t, i + 1) == ":" { return .None }
+    let k = after_exit(t, i, end, lang)
+    while k < end && t[k].text == ";" { k += 1 }
+    if k >= end || !executable(t, k) { return .None }
+    .Some(k)
+}
+
+// Report the first affected statement per run. A new switch arm can be live.
+priv fn next_block(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        match t[i].text {
+            "}" | "case" | "default" => break,
+            _ => i = after_group(t, i),
+        }
+    }
+    i
+}
+
+priv fn report_exit(mut report: Report, path: str, name: str, cause: Token, first: Token) {
+    report.summary.unreachable_statements += 1
+    report.findings.push(Finding {
+        rule: "unreachable", symbol: name.clone(), function: name.clone(), value: 0, threshold: 0,
+        location: Location { path: path.clone(), line: first.line, end_line: first.line },
+        reason: "Statement follows an unconditional ${cause.text} on line ${cause.line}.",
+    })
+}
+
+@derive(Copy)
+priv struct Exit { cause: u64, first: u64 }
+
+priv struct ExitCheck {
+    resume: u64 = std.u64.MAX,
+    found: Vec<Exit> = [],
+}
+
+priv fn check_exit(mut exits: ExitCheck, t: Vec<Token>, i: u64, end: u64, lang: Language) {
+    let .Some(n) = unreachable_after(t, i, end, lang) else { return }
+    exits.found.push(Exit { cause: i, first: n })
+    exits.resume = next_block(t, n, end)
+}
+
+test "a direct exit reports the next statement once and names its cause" {
+    let source = "export function query() {\n return run();\n cleanup();\n return 1;\n send();\n}"
+    let rows = dead_in(source, "", .JavaScript)
+    assert rows.len() == 1 && rows[0].rule == "unreachable"
+    assert rows[0].location.line == 3
+    assert rows[0].reason.contains("return on line 2")
+}
+
+test "braceless guards, switch arms, properties and hoisted functions are safe" {
+    let code = r#"export function read(x) {
+    if (x)
+        return x;
+    log(x);
+    if (y) throw new Error('bad');
+    switch (x) { case 1: break; case 2: { return 4; } default: return 5; }
+    const obj = { return: 5, throw: 2 };
+    return inner();
+    function inner() { return 2; }
+}"#
+    assert dead_in(code, "", .TypeScript).is_empty()
+}
+
+test "unreachable code is scoped to the nested function and block" {
+    let src = "export function run(){ if (x) { throw err; log(); } return items.map(x => { return x\n send(x) }); }"
+    let rows = dead_in(src, "", .JavaScript)
+    assert rows.len() == 2
+    assert rows[0].reason.contains("throw") && rows[1].reason.contains("return")
+    assert rows[1].function == "<anonymous>"
+}
+
+test "Rust loop exits and Blood failures make the next statement unreachable" {
+    let rust = "pub fn scan() { loop { if ok { continue; other(); } break; unused(); } }"
+    assert dead_in(rust, "", .Rust).len() == 2
+    let b = "pub fn f() fails { Err } {\n fail Err { x: 1 }\n let n = 5\n}"
+    let rows = dead_in(b, "", .Blood)
+    assert rows.len() == 1 && rows[0].location.line == 3
+}
+
+test "multi-line expressions after exits are part of the returned value" {
+    let js = "export function go() { return foo\n .map(x => x)\n .join('') }"
+    let b = "pub fn bar() -> u64 { return if ok { 1 }\n else { 2 } }"
+    assert dead_in(js, "", .JavaScript).is_empty()
+    assert dead_in(b, "", .Blood).is_empty()
+}
+

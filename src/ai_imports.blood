@@ -1,0 +1,85 @@
+namespace jeny
+
+// A wrapper may have moved its validation into an unchanged helper. When
+// a named local import is called in the new excerpt, look for that export
+// among files already scanned. No module loading or additional discovery.
+priv fn direct_import(t: Vec<Token>, sample: AiSnippet) -> Option<NamedImport> {
+    let idx = ReuseIndex {}
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i].text == "import" { remember_import(mut idx, sample.path, t, i) }
+        i = after_group(t, i)
+    }
+    let .Some(links) = idx.imports.get_view(sample.path) else { return .None }
+    let slots: Map<str, u64> = Map.new()
+    for k in 0..links.len() {
+        let name = links[k].local
+        let n = if slots.contains(name) { links.len() } else { k }
+        slots.insert(name.clone(), n)
+    }
+    direct_call(t, sample, slots, links)
+}
+
+priv fn direct_call(t: Vec<Token>, sample: AiSnippet, slots: Map<str, u64>, imports: Vec<NamedImport>) -> Option<NamedImport> {
+    for i in 0..t.len() {
+        if t[i].line < sample.first { continue }
+        if t[i].line > sample.last { break }
+        if word(t, i + 1) != "(" || !identifier_at(t, i) { continue }
+        match before(t, i) {
+            "." | "?." | "function" | "new" => continue,
+            _ => {},
+        }
+        let n = slots.get_str(t[i].text) ?? imports.len()
+        if n < imports.len() { return .Some(imports[n].clone()) }
+    }
+    .None
+}
+
+priv fn helper_location(b: Analysis, files: Set<str>, link: NamedImport) -> Option<Location> {
+    let .Some(path) = resolve_module(files, link.source) else { return .None }
+    let .Some(lang) = language(path) else { return .None }
+    let id = reuse_key(path, language_name(lang), link.exported)
+    let .Some(defs) = b.facts.review.revisions.get_view(id) else { return .None }
+    if defs.len() != 1 || !defs[0].visible { return .None }
+    .Some(defs[0].location.clone())
+}
+
+priv fn called_helper(b: Analysis, sample: AiSnippet) -> Option<NamedImport> needs { std.sys.Fs, std.sys.Process } {
+    if sample.side != "after" { return .None }
+    let .Some(lang) = language(sample.path) else { return .None }
+    if !is_web(lang) { return .None }
+    let .Some(source) = snapshot_text(b, sample.path) else { return .None }
+    let jsx = lang is .JavaScript || std.text.ascii_lower_str(sample.path).ends_with(".tsx")
+    let x = lex_source(source, lang, jsx)
+    direct_import(x.tokens, sample)
+}
+
+priv fn include_helpers(mut p: AiPacket, a: Analysis, b: Analysis) needs { std.sys.Fs, std.sys.Process } {
+    if b.facts.review.single || p.evidence.is_empty() || p.evidence.len() >= 6 { return }
+    let files: Set<str> = Set.new()
+    for file in b.report.files { let _ = files.insert_str_view(file.path) }
+    let count = p.evidence.len()
+    for i in 0..count {
+        if p.evidence.len() >= 6 { break }
+        let .Some(link) = called_helper(b, p.evidence[i]) else { continue }
+        let .Some(loc) = helper_location(b, files, link) else { continue }
+        if differing_files(a, b, EditFocus { old: loc.path.clone(), new: loc.path.clone() }) { continue }
+        let .Some(source) = snapshot_text(b, loc.path) else { p.limited = true; continue }
+        let label = clipped("Unchanged export ${link.exported}, imported as ${link.local}", 200)
+        add_excerpt(mut p, loc.path, "context", label, loc.line, source)
+    }
+}
+
+test "review recognizes a directly called relative import inside a selected window" {
+    let text = r#"import {receipt as total} from "./price.js";
+const count = other.total(x);
+export function cart(x) { return total(x, 0) }"#
+    let x = lex_source(text, .JavaScript, true)
+    let p = AiPacket { command: "review" }
+    add_excerpt(mut p, "src/cart.js", "after", "change", 2, text)
+    let sample = p.evidence[0].clone()
+    let .Some(link) = direct_import(x.tokens, sample) else { assert false; return }
+    assert link.source == "src/price.js" && link.exported == "receipt" && link.local == "total"
+    sample.last = 2
+    assert direct_import(x.tokens, sample).is_none()
+}

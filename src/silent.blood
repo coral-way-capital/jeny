@@ -1,0 +1,64 @@
+namespace jeny
+
+// Only report bodies with no action or exactly one sentinel. A log,
+// retry, other handler call or explanatory expression makes it ineligible.
+priv fn fallback(t: Vec<Token>, first: u64, last: u64) -> str {
+    let start = first
+    let end = last
+    if start < end && before(t, end) == ";" { end -= 1 }
+    if start < end && word(t, start) == "return" { start += 1 }
+    if start == end { return "empty handler" }
+    if start + 1 == end {
+        match word(t, start) {
+            "false" | "true" | "null" | "undefined" | "None" | "0" | "''" | "\"\"" => return "fallback ${t[start].text}",
+            _ => {},
+        }
+    }
+    if start + 2 == end && paired(t, start) { return "empty ${t[start].text}${t[start + 1].text} fallback" }
+    ""
+}
+
+priv fn fallback_expression(t: Vec<Token>, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    if t[start].text == "{" && paired(t, start) { return fallback(t, start + 1, t[start].mate) }
+    fallback(t, start, end)
+}
+
+priv fn web_failure(t: Vec<Token>, i: u64) -> str {
+    let open = i + 1
+    let end = if word(t, open) == "(" { after_group(t, open) } else { open }
+    if before(t, i) != "." && before(t, i) != "?." {
+        if word(t, end) != "{" { return "" }
+        return fallback_expression(t, end, t.len())
+    }
+    if !paired(t, open) { return "" }
+    let arrow = after_group(t, open + 1)
+    if word(t, arrow) != "=>" { return "" }
+    fallback_expression(t, arrow + 1, t[open].mate)
+}
+
+priv fn native_failure(t: Vec<Token>, i: u64) -> str {
+    if word(t, i + 1) != "(" || word(t, i + 2) != "_" || word(t, i + 3) != ")" { return "" }
+    if word(t, i + 4) != "=>" { return "" }
+    let k = i + 5
+    let end = after_group(t, k)
+    if word(t, end) != "," && word(t, end) != "}" { return "" }
+    fallback_expression(t, k, end)
+}
+
+priv fn silent_failures(mut report: Report, path: str, lang: Language, t: Vec<Token>) {
+    for i in 0..t.len() {
+        let kind = match t[i].text {
+            "catch" if is_web(lang) => web_failure(t, i),
+            "Err" if !is_web(lang) => native_failure(t, i),
+            _ => continue,
+        }
+        if kind.is_empty() { continue }
+        report.findings.push(Finding {
+            rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
+            reason: "Possible swallowed error (${kind}). Confirm the caller can distinguish failure from a valid result.",
+            value: 1, threshold: 0,
+        })
+    }
+}
+

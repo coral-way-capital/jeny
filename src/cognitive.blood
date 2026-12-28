@@ -1,0 +1,131 @@
+namespace jeny
+
+// A separate measure of reading effort. Only nesting that changes the
+// reader's control-flow context adds a structural penalty.
+priv struct Cognitive {
+    score: u64 = 0,
+    events: Vec<Decision> = [],
+    ends: Vec<u64> = [],
+    run: str = "",
+    function: str,
+    recursive: bool = false,
+    explain: bool,
+}
+
+priv fn add_cost(mut c: Cognitive, token: Token, label: str, points: u64) {
+    c.score += points
+    if c.explain {
+        c.events.push(Decision { line: token.line, token: label.clone(), points: points })
+    }
+}
+
+priv fn age_controls(mut c: Cognitive, i: u64) {
+    while !c.ends.is_empty() && i >= c.ends[c.ends.len() - 1] {
+        let _ = c.ends.pop() ?? 0
+    }
+}
+
+priv fn logical_cost(mut c: Cognitive, t: Vec<Token>, i: u64) {
+    let s = t[i].text
+    match s {
+        "&&" | "||" => {
+            if c.run != s { add_cost(mut c, t[i], s, 1) }
+            c.run = s.clone()
+        },
+        "&&=" | "||=" => {
+            add_cost(mut c, t[i], s, 1)
+            c.run = ""
+        },
+        "?" | ":" | ";" | "," | "=" | "=>" | "{" | "}" | "let" | "const" | "var" |
+        "return" | "case" | "throw" | "else" | "if" | "while" | "for" | "match" => c.run = "",
+        "!" if word(t, i + 1) == "(" => c.run = "",
+        _ => {},
+    }
+}
+
+priv fn fundamental_cost(mut c: Cognitive, t: Vec<Token>, i: u64) {
+    logical_cost(mut c, t, i)
+    let s = t[i].text
+    if !c.recursive && s == c.function && word(t, i + 1) == "(" {
+        add_cost(mut c, t[i], "recursion", 1)
+        c.recursive = true
+    }
+    if (s == "break" || s == "continue") && i + 1 < t.len() {
+        if t[i + 1].kind is .Word && t[i].line == t[i + 1].line {
+            add_cost(mut c, t[i], s, 1)
+        }
+    }
+}
+
+priv fn closes_do(t: Vec<Token>, i: u64) -> bool {
+    if before(t, i) != "}" { return false }
+    let open = t[i - 1].mate
+    open < i && before(t, open) == "do"
+}
+
+priv fn body_limit(t: Vec<Token>, i: u64, limit: u64, body: u64) -> u64 {
+    if body < limit { return t[body].mate }
+    let next = i + 1
+    if word(t, next) == "(" { next = after_group(t, next) }
+    std.num.min(limit, expression_end(t, next))
+}
+
+priv fn structural_cost(mut c: Cognitive, t: Vec<Token>, i: u64, end: u64) {
+    let x = t[i].text
+    let chain = x == "if" && before(t, i) == "else"
+    if chain {
+        add_cost(mut c, t[i], "else if", 1)
+    } else {
+        let n = if x == "else" { 1 } else { 1 + c.ends.len() }
+        add_cost(mut c, t[i], x, n)
+    }
+    if end > i { c.ends.push(end) }
+}
+
+priv fn control_cost(mut c: Cognitive, t: Vec<Token>, i: u64, limit: u64, body: u64) {
+    match t[i].text {
+        "try" => return,
+        "else" if word(t, i + 1) == "if" => return,
+        "while" if closes_do(t, i) => return,
+        _ => {},
+    }
+    structural_cost(mut c, t, i, body_limit(t, i, limit, body))
+}
+
+priv fn cognitive_token(mut c: Cognitive, t: Vec<Token>, i: u64, limit: u64, web: bool) {
+    age_controls(mut c, i)
+    fundamental_cost(mut c, t, i)
+    if web && t[i].text == "?" && web_question(t, i) {
+        structural_cost(mut c, t, i, std.num.min(limit, expression_end(t, i)))
+    }
+}
+
+test "nesting makes equal cyclomatic scores cost more to read" {
+    let flat = metrics(lex("function paid(a,b) { if (!a) return 0; if (!b) return 0; return 1; }", .JavaScript).tokens, .JavaScript)
+    let nested = metrics(lex("fn paid() { if a { if b { work(); } } }", .Rust).tokens, .Rust, true)
+    assert flat[0].complexity == nested[0].complexity
+    assert flat[0].cognitive == 2
+    assert nested[0].cognitive == 3
+    assert nested[0].cognitive_decisions[1].points == 2
+}
+
+test "boolean runs, else-if chains and recursion have independent increments" {
+    let x = lex("function f(x) { if (x && y && z || b) { return f(z) } else if (b) { return f(x) } else { return 2 } }", .JavaScript)
+    let f = metrics(x.tokens, .JavaScript, true)
+    assert f[0].cognitive == 6
+    assert f[0].cognitive_decisions.len() == 6
+}
+
+test "switch and match cost once while their bodies retain nesting" {
+    let x = lex("fn f(x: u8) { match x { 0 => a(), 1 => b(), _ => { if ok { c() } } } }", .Blood)
+    assert metrics(x.tokens, .Blood)[0].cognitive == 3
+    let js = lex("function x(s) { switch(s) { case 1: return 2; case 2: return 5; default: return 0 } }", .JavaScript)
+    assert metrics(js.tokens, .JavaScript)[0].cognitive == 1
+}
+
+test "optional access and propagation are not cognitive branches" {
+    let x = lex("const foo = (x?: X) => x?.value ?? 0;", .TypeScript)
+    assert metrics(x.tokens, .TypeScript)[0].cognitive == 0
+    let b = lex("fn a() fails { E } { get()? }", .Blood)
+    assert metrics(b.tokens, .Blood)[0].cognitive == 0
+}

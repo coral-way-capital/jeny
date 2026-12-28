@@ -1,0 +1,241 @@
+namespace jeny
+
+// Only a simple numeric comparison has a witness we can show without
+// evaluating the user's program. Arithmetic, calls and chained comparisons
+// are deliberately excluded.
+priv struct Condition {
+    operand: str,
+    operator: str,
+    value: i64,
+    literal: str = "",
+    line: u64,
+    early: bool = false,
+    reversed: bool = false,
+}
+
+priv fn comparison(text: str) -> bool {
+    match text {
+        ">" | ">=" | "<" | "<=" | "==" | "===" | "!=" | "!==" => true,
+        _ => false,
+    }
+}
+
+priv fn left_boundary(text: str) -> bool {
+    match text {
+        "" | "(" | "if" | "while" | "return" | "=>" | "=" | "&&" | "||" | "{" |
+        "," | "?" | ":" | ";" | "assert" | "when" => true,
+        _ => false,
+    }
+}
+
+priv fn right_boundary(text: str) -> bool {
+    match text {
+        "" | ")" | "{" | "}" | "&&" | "||" | ";" | "," | "?" | ":" | "]" | "=>" => true,
+        _ => false,
+    }
+}
+
+priv fn comparison_name(t: Vec<Token>, op: u64) -> Option<str> {
+    if op == 0 || !identifier_at(t, op - 1) { return .None }
+    let first = op - 1
+    while first >= 2 && before(t, first) == "." && identifier_at(t, first - 2) { first -= 2 }
+    if !left_boundary(before(t, first)) { return .None }
+    let name = t[first].text.clone()
+    for i in first + 1..op { name.push(t[i].text) }
+    .Some(move name)
+}
+
+priv fn exits_early(t: Vec<Token>, start: u64) -> bool {
+    let i = start
+    if word(t, i) == ")" { i += 1 }
+    if word(t, i) == "{" { i += 1 }
+    match word(t, i) {
+        "return" | "throw" | "break" | "continue" => true,
+        _ => false,
+    }
+}
+
+priv fn reverse_comparison(op: str) -> str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op.clone(),
+    }
+}
+
+priv fn decimal_part(raw: str) -> str {
+    let end: u64 = 0
+    while end < raw.len() && (std.text.is_ascii_digit(raw.byte(end)) || raw.byte(end) == '_') {
+        end += 1
+    }
+    match raw[end..] {
+        "" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" |
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => std.text.replace(raw[0..end].clone(), "_", ""),
+        _ => "",
+    }
+}
+
+priv fn threshold_number(t: Vec<Token>, k: u64, negative: bool) -> Option<i64> {
+    if k >= t.len() || !(t[k].kind is .Literal) { return .None }
+    if t[k].text.len() > 64 { return .None }
+    let n = std.num.parse_i64(decimal_part(t[k].text)) ?? -1i64
+    // The boundary and adjacent witnesses must be exact JS integers.
+    if n < 0 || n > 9007199254740990 { return .None }
+    .Some(if negative { -n } else { n })
+}
+
+priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
+    let negative = i >= 2 && t[i - 2].text == "-"
+    let start = if negative { i - 2 } else { i - 1 }
+    if !left_boundary(before(t, start)) || !identifier_at(t, i + 1) { return .None }
+    let .Some(value) = threshold_number(t, i - 1, negative) else { return .None }
+    let name = t[i + 1].text.clone()
+    let end = i + 2
+    while word(t, end) == "." && identifier_at(t, end + 1) {
+        name.push(".${t[end + 1].text}")
+        end += 2
+    }
+    if !right_boundary(word(t, end)) { return .None }
+    .Some(Condition {
+        operand: move name, operator: reverse_comparison(t[i].text), value: value,
+        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[i - 1].text.clone(),
+    })
+}
+
+priv fn simple_condition(t: Vec<Token>, i: u64) -> Option<Condition> {
+    if i > 0 && t[i - 1].kind is .Literal { return literal_first(t, i) }
+    let .Some(name) = comparison_name(t, i) else { return .None }
+    let negative = word(t, i + 1) == "-"
+    let k = if negative { i + 2 } else { i + 1 }
+    let .Some(value) = threshold_number(t, k, negative) else { return .None }
+    if !right_boundary(word(t, k + 1)) { return .None }
+    .Some(Condition {
+        operand: name.clone(), operator: t[i].text.clone(), value: value,
+        line: t[i].line, early: exits_early(t, k + 1), literal: t[k].text.clone(),
+    })
+}
+
+priv fn condition_text(c: Condition) -> str {
+    let n = if c.value < 0 { "-${c.literal}" } else { c.literal.clone() }
+    if c.reversed { return "${n} ${reverse_comparison(c.operator)} ${c.operand}" }
+    "${c.operand} ${c.operator} ${n}"
+}
+
+priv fn holds(c: Condition, x: i64) -> bool {
+    match c.operator {
+        ">" => x > c.value,
+        ">=" => x >= c.value,
+        "<" => x < c.value,
+        "<=" => x <= c.value,
+        "==" | "===" => x == c.value,
+        _ => x != c.value,
+    }
+}
+
+priv fn distinguishing_value(a: Condition, b: Condition) -> Option<i64> {
+    for n in [b.value, a.value, b.value + 1, b.value - 1, a.value + 1, a.value - 1] {
+        if holds(a, n) != holds(b, n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn witnesses(a: Condition, b: Condition) -> Vec<str> {
+    let result: Vec<str> = []
+    let first = std.num.min(a.value, b.value)
+    let last = std.num.max(a.value, b.value)
+    let distinguishing = distinguishing_value(a, b) ?? first
+    let prev = first - 2
+    for n in [first - 1, first, first + 1, last - 1, last, last + 1] {
+        if n <= prev || (first == 0 && n < 0 && n != distinguishing) { continue }
+        result.push("${n}")
+        prev = n
+    }
+    result
+}
+
+priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Condition) -> Insight {
+    let before = condition_text(a)
+    let after = condition_text(b)
+    let detail = "The operator changed. Check the operand type and equality behavior."
+    let examples: Vec<str> = []
+    if distinguishing_value(a, b) is .Some(n) {
+        detail = "At ${a.operand} = ${n}, the comparison changes from ${holds(a, n)} to ${holds(b, n)}."
+        if n < 0 { detail.push(" Verify that this input can be negative.") }
+        examples = witnesses(a, b)
+    }
+    let row = Insight {
+        rule: if a.value == b.value { "boundary-change" } else { "threshold-change" },
+        symbol: new.name.clone(), reason: move detail, location: at_line(new.location.path, b.line),
+        before: before.clone(), after: after.clone(), examples: move examples,
+    }
+    cite(mut row, "before", at_line(old.location.path, a.line), before)
+    cite(mut row, "after", at_line(new.location.path, b.line), after)
+    row
+}
+
+priv fn index_condition(mut ids: Map<str, u64>, key: str, i: u64) {
+    if ids.contains(key) { ids.insert(key.clone(), std.u64.MAX) }
+    else { ids.insert(key.clone(), i) }
+}
+
+priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let c = entries[i]
+        index_condition(mut ids, c.operand, i)
+        index_condition(mut ids, "${c.operand}\u{0}${c.value}", i)
+    }
+    ids
+}
+
+priv fn counterpart(a: Condition, old: Map<str, u64>, new: Map<str, u64>) -> Option<u64> {
+    let key = "${a.operand}\u{0}${a.value}"
+    if !new.contains(key) { key = a.operand.clone() }
+    if (old.get_str(key) ?? std.u64.MAX) == std.u64.MAX { return .None }
+    let k = new.get_str(key) ?? std.u64.MAX
+    if k == std.u64.MAX { return .None }
+    .Some(k)
+}
+
+priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision) {
+    if old.conditions.is_empty() { return }
+    let previous = condition_index(old.conditions)
+    let current = condition_index(new.conditions)
+    for a in old.conditions {
+        if counterpart(a, previous, current) is .Some(i) {
+            let b = new.conditions[i]
+            if a.value == b.value && a.operator == b.operator { continue }
+            out.findings.push(changed_condition(old, new, a, b))
+        } else if a.early && !current.contains(a.operand) && new.conditions.is_empty() {
+            let row = Insight {
+                rule: "guard-removed", symbol: new.name.clone(), location: new.location.clone(),
+                reason: "An early exit no longer has a matching simple comparison. Check the former boundary.",
+                before: condition_text(a), after: "no matching condition", examples: witnesses(a, a),
+            }
+            cite(mut row, "before", at_line(old.location.path, a.line), condition_text(a))
+            out.findings.push(move row)
+        }
+    }
+}
+
+
+test "test inputs always include a distinguishing value when one exists" {
+    let ops = [">", ">=", "<", "<=", "==", "!=", "===", "!=="]
+    let checked: u64 = 0
+    for left in ops {
+        for right in ops {
+            let a = Condition { operand: "x", operator: left.clone(), value: 0, line: 1 }
+            let b = Condition { operand: "x", operator: right.clone(), value: 0, line: 1 }
+            if distinguishing_value(a, b) is .Some(n) {
+                assert holds(a, n) != holds(b, n)
+                assert witnesses(a, b).contains("${n}")
+                checked += 1
+            }
+        }
+    }
+    // Eight equal pairs and four loose/strict numeric equivalents.
+    assert checked == 52
+}
+

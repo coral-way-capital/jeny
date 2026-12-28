@@ -1,0 +1,352 @@
+namespace jeny
+
+// File-local modules can be resolved and released after a single pass. Blood
+// namespaces, Rust modules and ordinary browser scripts may span files.
+priv struct Reachability {
+    shared: Vec<Graph> = [],
+    domains: Map<str, u8> = Map.new(),
+}
+
+priv struct Graph {
+    names: Map<str, u64> = Map.new(),
+    nodes: Vec<Node> = [],
+    definitions: Vec<Definition> = [],
+    local: bool = false,
+}
+
+priv struct Node {
+    live: bool = false,
+    defined: bool = false,
+    uses: Vec<u64> = [],
+}
+
+priv struct Definition {
+    id: u64,
+    location: Location,
+}
+
+@derive(Copy)
+priv struct Target {
+    id: u64,
+    first: u64,
+    last: u64,
+}
+
+priv fn module_marker(t: Vec<Token>, i: u64) -> bool {
+    match t[i].text {
+        "export" => true,
+        "import" => word(t, i + 1) != "(",
+        "module" => word(t, i + 1) == "." && word(t, i + 2) == "exports",
+        "exports" => word(t, i + 1) == ".",
+        _ => false,
+    }
+}
+
+priv fn module_scope(t: Vec<Token>, path: str) -> bool {
+    match std.path.extension(path) ?? "" {
+        "mjs" | "cjs" | "mts" | "cts" => return true,
+        _ => {},
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        if module_marker(t, i) { return true }
+        i = after_group(t, i)
+    }
+    false
+}
+
+priv fn blood_namespace(t: Vec<Token>) -> str {
+    let name = "blood/"
+    if word(t, 0) == "namespace" {
+        name.push(word(t, 1))
+        let _ = dotted_name(t, 2, mut name)
+    }
+    name
+}
+
+priv fn rust_private(t: Vec<Token>, head: u64) -> bool {
+    let i = head
+    while i > 0 {
+        match t[i - 1].text {
+            "unsafe" | "const" | "async" => i -= 1,
+            "extern" => return false,
+            _ if t[i - 1].kind is .Literal => return false,
+            _ => break,
+        }
+    }
+    !rust_public(t, i) && !attributed(t, i)
+}
+
+priv fn assigned_function(t: Vec<Token>, eq: u64) -> Option<u64> {
+    if eq < 2 { return .None }
+    let name = eq - 1
+    if name >= 3 && t[name - 1].text == ":" { name -= 2 }
+    if !identifier_at(t, name) || before(t, name - 1) == "export" { return .None }
+    match before(t, name) {
+        "var" | "let" | "const" => .Some(name),
+        _ => .None,
+    }
+}
+
+priv fn standalone_declaration(t: Vec<Token>, i: u64) -> bool {
+    match before(t, i) {
+        "export" | "default" | "return" | ":" | "." => false,
+        "" | "}" | ";" => true,
+        _ => t[i - 1].last < t[i].line,
+    }
+}
+
+priv fn web_private(t: Vec<Token>, s: Scope) -> Option<u64> {
+    let start = s.head
+    if before(t, start) == "async" { start -= 1 }
+    if word(t, s.last + 1) == "(" { return .None }
+    let prev = before(t, start)
+    if prev == "=" { return assigned_function(t, start - 1) }
+    if t[s.head].text != "function" { return .None }
+    if !standalone_declaration(t, start) { return .None }
+    let name = s.head + 1
+    if word(t, name) == "*" { name += 1 }
+    if identifier_at(t, name) { .Some(name) } else { .None }
+}
+
+// Derive templates and foreign callbacks are invoked by generated code.
+priv fn blood_entry(t: Vec<Token>, head: u64) -> bool {
+    let i = head
+    while i > 1 {
+        let p = previous_group(t, i - 1)
+        if p < i - 1 { i = p }
+        if i < 2 || t[i - 2].text != "@" { break }
+        match t[i - 1].text {
+            "derive" | "c_fn" | "export" | "test" | "deriver" => return true,
+            _ => i -= 2,
+        }
+    }
+    false
+}
+
+priv fn candidate(t: Vec<Token>, s: Scope, lang: Language) -> Option<u64> {
+    if is_web(lang) { return web_private(t, s) }
+    if s.name == "main" || s.name.contains(".") { return .None }
+    match lang {
+        .Rust if !s.name.starts_with("_") && rust_private(t, s.head) => .Some(s.head + 1),
+        .Blood if before(t, s.head) == "priv" && !blood_entry(t, s.head - 1) => .Some(s.head + 1),
+        _ => .None,
+    }
+}
+
+priv fn node_for(mut graph: Graph, name: str) -> u64 {
+    let id = graph.names.ensure_str(name, graph.nodes.len())
+    if id == graph.nodes.len() { graph.nodes.push(Node {}) }
+    id
+}
+
+priv fn define(mut graph: Graph, path: str, t: Vec<Token>, k: u64, s: Scope) -> Target {
+    let id = node_for(mut graph, t[k].text)
+    // Ambiguous names might be overloads or definitions in sibling modules.
+    if graph.nodes[id].defined { graph.nodes[id].live = true }
+    graph.nodes[id].defined = true
+    let loc = Location { path: path.clone(), line: t[k].line, end_line: t[s.last].last }
+    graph.definitions.push(Definition { id: id, location: move loc })
+    Target { id: id, first: k, last: s.last }
+}
+
+priv fn top_level(mut graph: Graph, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) -> Vec<Target> {
+    let targets: Vec<Target> = []
+    let cursor: u64 = 0
+    for s in scopes {
+        while cursor < s.head { cursor = after_group(t, cursor) }
+        if cursor != s.head { continue }
+        cursor = s.last + 1
+        let .Some(k) = candidate(t, s, lang) else { continue }
+        targets.push(define(mut graph, path, t, k, s))
+    }
+    targets
+}
+
+priv fn reference(mut graph: Graph, source: u64, name: str) {
+    let id = if graph.local { graph.names.get_str(name) ?? std.u64.MAX }
+        else { node_for(mut graph, name) }
+    if id == std.u64.MAX || id == source || graph.nodes[id].live { return }
+    if source == std.u64.MAX { graph.nodes[id].live = true }
+    else { graph.nodes[source].uses.push(id) }
+}
+
+priv fn namespace_tail(t: Vec<Token>) -> str {
+    if word(t, 0) != "namespace" || !identifier_at(t, 1) { return "" }
+    let i: u64 = 1
+    while word(t, i + 1) == "." && identifier_at(t, i + 2) { i += 2 }
+    t[i].text.clone()
+}
+
+priv fn local_reference(t: Vec<Token>, i: u64, qualifier: str) -> bool {
+    if named_reference(t, i) { return true }
+    i >= 2 && !qualifier.is_empty() && t[i - 1].text == "." && t[i - 2].text == qualifier && t[i].kind is .Word
+}
+
+priv fn references(mut graph: Graph, t: Vec<Token>, targets: Vec<Target>) {
+    if targets.is_empty() && graph.local { return }
+    let qualifier = namespace_tail(t)
+    let source = std.u64.MAX
+    let next: u64 = 0
+    let end: u64 = 0
+    for i in 0..t.len() {
+        if i > end { source = std.u64.MAX }
+        if next < targets.len() && i == targets[next].first {
+            source = targets[next].id
+            end = targets[next].last
+            next += 1
+            continue
+        }
+        if local_reference(t, i, qualifier) {
+            reference(mut graph, source, t[i].text)
+        } else if t[i].kind is .Markup {
+            for name in component_names(t[i].text) { reference(mut graph, source, name) }
+        }
+    }
+}
+
+// Starting outside private functions is important. A self-call or a cycle of
+// helpers with no external callers cannot make a function reachable.
+priv fn trace(mut graph: Graph) {
+    let pending: Vec<u64> = []
+    for d in graph.definitions {
+        if graph.nodes[d.id].live { pending.push(d.id) }
+    }
+    while !pending.is_empty() {
+        let id = pending.pop() ?? 0
+        let edges = std.mem.take(mut graph.nodes[id].uses)
+        for k in edges {
+            if graph.nodes[k].live { continue }
+            graph.nodes[k].live = true
+            pending.push(k)
+        }
+    }
+}
+
+priv fn report_dead(mut graph: Graph, mut report: Report) {
+    trace(mut graph)
+    for d in graph.definitions {
+        if graph.nodes[d.id].live { continue }
+        let name = graph.names.keys_view()[d.id]
+        report.summary.dead_functions += 1
+        report.findings.push(Finding {
+            rule: "dead-code", location: d.location.clone(), value: 0, threshold: 0,
+            function: name.clone(), symbol: name.clone(),
+            reason: "No call or reference from reachable code in the selected files.",
+        })
+    }
+}
+
+priv fn shared_domain(t: Vec<Token>, lang: Language) -> str {
+    match lang {
+        .Blood => blood_namespace(t),
+        .Rust => "rust",
+        _ => "web",
+    }
+}
+
+priv fn track_functions(mut reach: Reachability, mut report: Report, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
+    if is_web(lang) && module_scope(t, path) {
+        let graph = Graph { local: true }
+        let targets = top_level(mut graph, path, t, scopes, lang)
+        references(mut graph, t, targets)
+        report_dead(mut graph, mut report)
+        return
+    }
+    let domain = shared_domain(t, lang)
+    let k = reach.domains.ensure_str(domain, 0)
+    if k == reach.shared.len() { reach.shared.push(Graph {}) }
+    let targets = top_level(mut reach.shared[k], path, t, scopes, lang)
+    references(mut reach.shared[k], t, targets)
+}
+
+priv fn resolve_shared(mut reach: Reachability, mut report: Report) {
+    if !report.warnings.is_empty() { return }
+    for i in 0..reach.shared.len() { report_dead(mut reach.shared[i], mut report) }
+}
+
+
+priv fn dead_in(a: str, b: str, lang: Language) -> Vec<Finding> {
+    let out = Report { limits: Limits {}, duplicates_enabled: false, checks: Checks { unused_imports: false } }
+    let corpus = Corpus {}
+    analyze(mut out, mut corpus, "first", lang, a)
+    analyze(mut out, mut corpus, "second", lang, b)
+    resolve_shared(mut corpus.reach, mut out)
+    assert out.warnings.is_empty()
+    move out.findings
+}
+
+test "unreferenced helpers include recursion and closed dependency cycles" {
+    let src = r#"function unused(n) { return n ? unused(n - 1) : 0 }
+function a() { b() }
+function b() { a() }
+function lookup() { return 2 }
+const keep = () => lookup()
+export function entry() { return [1].map(keep) }"#
+    let rows = dead_in(src, "", .JavaScript)
+    assert rows.len() == 3
+    assert rows[0].symbol == "unused"
+    assert rows[1].symbol == "a" && rows[2].symbol == "b"
+    assert rows[0].location.line == 1 && rows[0].location.path == "first"
+}
+
+test "only top-level private declarations are considered" {
+    let code = r#"export default async function api() { function local() {} }
+const exposed = (x: number) => x * 3
+export { exposed }
+export const visible = () => 4
+class Cart { add() {} }
+const x = { method() {}, onOpen: () => {} }
+items.map(function transform(x) { return x })
+const stale = async (x: number) => x
+const other = function impl() {}
+const handle = () => null
+module.exports.handler = handle"#
+    let rows = dead_in(code, "", .TypeScript)
+    assert rows.len() == 2
+    assert rows[0].symbol == "stale" && rows[1].symbol == "other"
+}
+
+test "Blood follows references across files sharing a namespace" {
+    let a = "namespace box\npriv fn drive() { step() }\npriv fn step() {}\npriv fn stale() {}\npriv fn Box.foo() {}"
+    let b = "namespace box\npub fn run() { drive() }"
+    let rows = dead_in(a, b, .Blood)
+    assert rows.len() == 1 && rows[0].function == "stale"
+    assert dead_in(a, "namespace other\npub fn run() { drive() }", .Blood).len() == 3
+}
+
+test "web modules isolate names, browser scripts share them" {
+    let a = "function render() { mount() }"
+    let b = "render()"
+    assert dead_in(a, b, .JavaScript).is_empty()
+    assert dead_in(a, "export const page = render()", .JavaScript).len() == 1
+    assert dead_in("const Panel = () => 4; export const v = <Panel/>", "", .JavaScript).is_empty()
+}
+
+test "Rust protects public, attributed and implementation functions" {
+    let a = r#"fn gone() {} pub(crate) fn ok() {} pub unsafe fn api() {}
+#[test] fn smoke() { helper() }
+impl Foo { fn method() {} }
+fn main() {} fn helper() {} fn from_child() {}"#
+    let b = "pub fn call() { super::from_child() }"
+    let rows = dead_in(a, b, .Rust)
+    assert rows.len() == 1 && rows[0].symbol == "gone"
+}
+
+
+test "qualified Blood references, derived functions and foreign callbacks are entry points" {
+    let a = r#"namespace pkg.logic
+@c_fn("cb")
+priv fn callback() { apply() }
+@derive(Tags)
+priv fn template() {}
+priv fn apply() {}
+priv fn build() { other() }
+priv fn other() {}
+@inline
+priv fn stale() {}"#
+    let b = "namespace pkg.logic\npub fn entry() { pkg.logic.build() }"
+    let rows = dead_in(a, b, .Blood)
+    assert rows.len() == 1 && rows[0].symbol == "stale"
+}
+

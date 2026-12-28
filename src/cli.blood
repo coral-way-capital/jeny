@@ -1,0 +1,288 @@
+namespace jeny
+
+priv fn help_text() -> str {
+    let text = r#"Jeny 0.9.0  |  Your favorite code janitor
+
+  jeny scan  [PATH] [OPTIONS]      Inspect a directory or file without edits
+  jeny check [PATH] [OPTIONS]      Exit 1 if the scan finds issues
+  jeny explain [PATH] [OPTIONS]    Explain a scan, with optional local AI notes
+  jeny metrics [PATH] [OPTIONS]    Show decisions, lifetimes and visible operations
+  jeny coupling [PATH] [OPTIONS]   Map dependencies, cycles and boundaries
+  jeny drift [PATH] [OPTIONS]      Find near-duplicates with a changed calculation
+  jeny hotspots [PATH] [OPTIONS]   Rank functions by local Git changes and complexity
+  jeny next [PATH] [OPTIONS]       Return a ranked task with a stable baseline ID
+  jeny fix [ID] [PATH] [OPTIONS]   Request a patch without applying it
+  jeny verify ID [BEFORE AFTER]    Verify against a Git or explicit baseline
+  jeny improve [PATH] [OPTIONS]    Rank refactoring opportunities
+  jeny review [OPTIONS]            Compare Git HEAD with the working tree
+  jeny review BEFORE AFTER [OPTIONS]  Compare two files or directories without Git
+  jeny prune [PATH] [OPTIONS]      Trace private code and review removal candidates
+
+TypeScript, JavaScript, Rust and Blood are built in.
+PATH defaults to the current directory. Ordinary scans require only Jeny.
+
+"#
+    text.push(workflow_help())
+    text.push(r#"Reports
+  --functions                     Show every function and its measurements
+  --explain                       Explain the evidence behind each result
+  --fail-on-findings              Return 1 for findings, useful in CI
+  --json                          Emit a machine-readable report
+  --format text|json              Choose the report format
+  --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --no-duplicates                 Skip clone detection (always skipped by prune)
+  --exact-only                    Match duplicates without variable renaming
+  --no-dead-code                  Skip private function and unreachable checks
+  --no-unused-imports             Skip import checks
+
+Limits
+  --max-complexity N              Maximum cyclomatic complexity             10
+  --max-cognitive N               Maximum cognitive complexity              15
+  --max-lines N                   Maximum code lines per function          60
+  --max-depth N                   Maximum control nesting                   4
+  --max-params N                  Maximum number of parameters              6
+  --max-live N                    Maximum overlapping local lifetimes     10
+  --max-effects N                 Maximum groups of visible side effects   3
+  --min-tokens N                  Minimum tokens in a duplicate block     50 (drift 8)
+  --min-lines N                   Minimum code lines in each copy           5 (drift 1)
+
+"#)
+    text.push(help_examples())
+    text
+}
+
+priv fn workflow_help() -> str {
+    r#"Project files
+  jeny.json or .jeny.json         {"ignore":["tmp","packages/*/generated/**"]}
+  .jenyignore                     One pattern per line, # for comments
+  Directory scans load config at the scan root. A direct file bypasses ignores.
+
+Agent workflow
+  --limit N                       next and fix default to 1. hotspots defaults to 20.
+  --days N                        Local history window in days (default 90)
+  --agent NAME                    Filter next locally or choose a provider for fix
+                                  codex, claude, antigravity (agy) or inkling
+  --preview                       Display fix input without calling an agent
+  --patch                         Output accepted unified diffs only
+  --id JNY-...                    Select one task for fix or verify
+  --timeout N                     Agent or test timeout in seconds (default 240)
+  --test PROGRAM                  Run a trusted program on two source-only copies
+  --test-arg VALUE                One literal argument to --test (repeatable)
+Cloud CLIs can send the selected source to their provider. Tests execute code.
+Only static checks run by default. No patch is applied to the working tree.
+
+Git review or verify (choose one, omit both paths)
+  --staged                        Compare HEAD with the staged index only
+  --since REV                     Compare REV with the working tree
+  --last                          Compare the first parent of HEAD with HEAD
+Working tree reviews include non-ignored untracked files.
+
+Optional local AI
+  --ai [local]                    Start Inkling on demand for one advisory review
+  --intent TEXT                   State the goal for the model (up to 1000 bytes)
+  --ai-preview                    Show selected evidence without running AI
+  --ai-port N                     Use a running server on 127.0.0.1 instead
+  --ai-timeout N                  Seconds for startup and inference (default 240)
+AI requires a local model. AI notes do not affect the static exit status.
+
+"#
+}
+
+priv fn help_examples() -> str {
+    r#"Examples
+  jeny next demo --json
+  jeny fix demo --agent codex --preview
+  jeny next demo --agent antigravity --json
+  jeny fix demo --agent agy --preview
+  jeny hotspots --days 90 --limit 5
+  jeny coupling src --explain
+  jeny drift src --json
+  jeny review --staged --ai
+  jeny review --since main --fail-on-findings
+  jeny improve demo --ai
+  jeny review old/ new/ --ai --intent "Preserve discount behavior"
+  jeny improve src --explain
+  jeny review old/ new/ --json
+  jeny prune . --explain
+  jeny scan src --functions
+  jeny scan . --min-tokens 35 --min-lines 4
+  jeny check . --json --max-complexity 12
+
+Use --version for the version or --help for this screen.
+Exit 1 also indicates a rejected fix or verify. Exit 2 indicates an invalid or incomplete run.
+"#
+}
+
+priv fn set_limit(mut limits: Limits, name: str, value: str) -> bool {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n > 1000000 { return false }
+    assign_limit(mut limits, name, n)
+}
+
+priv fn assign_limit(mut limits: Limits, name: str, n: u64) -> bool {
+    match name {
+        "--max-complexity" | "--complexity" => limits.max_complexity = n,
+        "--max-cognitive" | "--max-cognitive-complexity" => limits.max_cognitive = n,
+        "--max-lines" => limits.max_lines = n,
+        "--max-depth" => limits.max_depth = n,
+        "--max-params" => limits.max_params = n,
+        _ => return assign_extra_limit(mut limits, name, n),
+    }
+    true
+}
+
+priv fn assign_extra_limit(mut limits: Limits, name: str, n: u64) -> bool {
+    match name {
+        "--max-live" => limits.max_live = n,
+        "--max-effects" => limits.max_effects = n,
+        "--min-tokens" if n > 0 => limits.min_tokens = n,
+        "--min-lines" if n > 0 => limits.min_lines = n,
+        _ => return false,
+    }
+    true
+}
+
+priv fn set_option(mut opts: Options, name: str, value: str) -> bool {
+    if value.is_empty() { return false }
+    if name == "--exclude" {
+        let pattern = pattern_text(value)
+        if !valid_pattern(pattern) { return false }
+        opts.excludes.push(move pattern)
+        return true
+    }
+    if name == "--format" {
+        if value != "text" && value != "json" { return false }
+        opts.json = value == "json"
+        return true
+    }
+    set_measurement(mut opts, name, value)
+}
+
+priv fn set_measurement(mut opts: Options, name: str, value: str) -> bool {
+    if name == "--days" || name == "--limit" { return set_count(mut opts, name, value) }
+    if task_value(mut opts.work, name, value) { return true }
+    if name == "--since" { return since_revision(mut opts.git, value) }
+    if ai_value_option(name) { return set_ai_option(mut opts.ai, name, value) }
+    set_limit(mut opts.limits, name, value)
+}
+
+priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
+    let arg = args[i]
+    i += 1
+    match arg {
+        "--json" => opts.json = true,
+        "--explain" => opts.explain = true,
+        "--fail-on-findings" => opts.fail_on_findings = true,
+        "--functions" | "--all" => opts.functions = true,
+        "--no-duplicates" => opts.duplicates = false,
+        "--no-dead-code" => opts.checks.dead_code = false,
+        "--no-unused-imports" => opts.checks.unused_imports = false,
+        "--exact-only" => opts.checks.renamed = false,
+        _ => return extra_option(mut opts, args, mut i, arg),
+    }
+    .None
+}
+
+priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
+    match arg {
+        "--preview" => opts.work.preview = true,
+        "--patch" => opts.work.patch = true,
+        "--staged" => return git_choice(mut opts.git, .Staged),
+        "--last" => return git_choice(mut opts.git, .Last),
+        "--ai" | "--ai=local" => enable_ai(mut opts.ai, args, mut i, arg == "--ai"),
+        "--ai-preview" => opts.ai.preview = true,
+        _ => return value_option(mut opts, args, mut i, arg),
+    }
+    .None
+}
+
+priv fn value_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
+    let split = arg.find("=") ?? arg.len()
+    let name = arg[0..split]
+    let value = if split < arg.len() { arg[split + 1..].clone() }
+        else if i < args.len() { i += 1; args[i - 1].clone() }
+        else { return .Some("Missing value or unknown flag $arg.") }
+    if !set_option(mut opts, name, value) {
+        return .Some("Invalid option or value for $name.")
+    }
+    .None
+}
+
+priv fn command_offset(args: Vec<str>, mut opts: Options) -> u64 {
+    let command = args.get(0) ?? ""
+    if extra_command(command, mut opts) { return 1 }
+    opts.command = match command {
+        "scan" => .Scan,
+        "check" => .Check,
+        "explain" => { opts.explain = true; .Scan },
+        "improve" => .Improve,
+        "review" => .Review,
+        "prune" => .Prune,
+        _ => return 0,
+    }
+    1
+}
+
+priv fn path_arg(mut opts: Options, arg: str, mut seen: bool) -> Option<str> {
+    if arg.is_empty() { return .Some("Expected a nonempty path.") }
+    if opts.command is .Verify && opts.work.id.is_empty() { opts.work.id = arg.clone(); return .None }
+    if opts.command is .Fix && arg.starts_with("JNY-") && opts.work.id.is_empty() { opts.work.id = arg.clone(); return .None }
+    if (opts.command is .Review | .Verify) && opts.before.is_empty() { opts.before = arg.clone(); return .None }
+    if seen { return .Some("Too many paths. Only review takes two paths.") }
+    opts.root = arg.clone()
+    seen = true
+    .None
+}
+
+priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
+    let opts = Options {}
+    let i = command_offset(args, mut opts)
+    let literal = false
+    let path_seen = false
+    while i < args.len() {
+        let arg = args[i]
+        if !literal && arg.starts_with("-") {
+            if arg == "--" { literal = true; i += 1; continue }
+            if flag(mut opts, args, mut i) is .Some(error) { return .Err(error.clone()) }
+            continue
+        }
+        if path_arg(mut opts, arg, mut path_seen) is .Some(error) { return .Err(error.clone()) }
+        i += 1
+    }
+    finish_options(move opts, path_seen)
+}
+
+priv fn finish_options(move opts: Options, path_seen: bool) -> Result<Options, str> {
+    if task_ai(mut opts) is .Some(issue) { return .Err(issue.clone()) }
+    if select_review(mut opts, path_seen) is .Some(issue) { return .Err(issue.clone()) }
+    if counts_valid(mut opts) is .Some(issue) { return .Err(issue.clone()) }
+    if task_flags(opts) is .Some(issue) { return .Err(issue.clone()) }
+    if opts.work.timeout == 0 { opts.work.timeout = 240 }
+    if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
+        return .Err("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
+    }
+    if opts.command is .Prune | .Coupling | .Drift | .Hotspots { opts.duplicates = false }
+    .Ok(move opts)
+}
+
+priv fn status(report: Report, check: bool) -> u8 {
+    if !report.warnings.is_empty() { return 2 }
+    if check && !report.findings.is_empty() { return 1 }
+    0
+}
+
+test "CLI accepts overrides before or after a path" {
+    let .Ok(opts) = parse_options(["check", "--max-complexity=4", "src", "--json", "--min-lines", "2", "--no-duplicates"]) else { assert false; return }
+    assert opts.command is .Check && opts.json && !opts.duplicates
+    assert opts.limits.max_complexity == 4 && opts.limits.min_lines == 2
+    assert opts.root == "src"
+}
+
+test "bad inputs cannot accidentally produce a passing CI result" {
+    assert parse_options(["--min-lines", "0"]).is_err()
+    assert parse_options(["--min-tokens", "0"]).is_err()
+    assert parse_options(["--max-complexity", "-1"]).is_err()
+    assert parse_options(["--max-depth"]).is_err()
+    assert parse_options(["--what"]).is_err()
+    assert parse_options(["x", "y"]).is_err()
+}

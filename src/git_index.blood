@@ -1,0 +1,58 @@
+namespace jeny
+
+// Construct the index from the pinned HEAD tree and Git's raw index delta.
+// An intent-to-add record (git add -N) is not a staged empty file. A raw
+// delta preserves that distinction without inspecting Git's index format.
+priv fn index_delta(repo: GitRepo, base: str) -> str needs { std.sys.Process } fails { GitIssue } {
+    let args: Vec<str> = [
+        "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
+        "--ita-invisible-in-index", "--no-ext-diff", "--no-textconv", "--no-color",
+    ]
+    if !base.is_empty() { args.push(base.clone()) }
+    args.push("--")
+    let out = git_run(repo, args, 67108864)?
+    if out.code != 0 { fail git_issue("Cannot compare the staged Git index with HEAD.") }
+    out.text.clone()
+}
+
+priv fn apply_staged(mut tree: GitTree, line: str, name: str) fails { GitIssue } {
+    let fields = line.split(" ")
+    if fields.len() != 5 || !fields[0].starts_with(":") { fail git_issue("Bad Git index change.") }
+    match fields[4] {
+        "U" => fail git_issue("Resolve unmerged Git index entries before running this review."),
+        "M" | "D" | "T" | "A" => {},
+        _ => fail git_issue("Unexpected Git index change type."),
+    }
+    if !candidate_path(name) { return }
+    if !fields[1].starts_with("100") {
+        let _ = tree.files.remove(name.clone())
+        return
+    }
+    if !object_id(fields[3]) { fail git_issue("Invalid staged blob ID.") }
+    tree.files.insert(name.clone(), fields[3].clone())
+}
+
+priv fn staged_tree(base: GitTree, changes: str) -> GitTree fails { GitIssue } {
+    let tree = base.clone()
+    let cursor: u64 = 0
+    while cursor < changes.len() {
+        let line = git_field(changes, mut cursor)?
+        let path = git_field(changes, mut cursor)?
+        apply_staged(mut tree, line, path)?
+    }
+    tree
+}
+
+test "staged changes keep unchanged context and distinguish deletions from new blobs" {
+    let before = GitTree {}
+    let old = std.text.repeat("ac", 20)
+    let new = std.text.repeat("89", 20)
+    before.files.insert("keep.rs", old.clone())
+    before.files.insert("remove.js", old.clone())
+    let raw = ":100644 000000 ${old} ${old} D\u{0}remove.js\u{0}:000000 100644 ${old} ${new} A\u{0}added.ts\u{0}"
+    let .Ok(after) = try staged_tree(before, raw) else { assert false; return }
+    assert (after.files.get_str("keep.rs") ?? "") == old
+    assert (after.files.get_str("added.ts") ?? "") == new
+    assert before.files.contains("remove.js") && !after.files.contains("remove.js")
+    assert (try staged_tree(before, ":100644 100644 x y M\u{0}missing_end.ts")).is_err()
+}

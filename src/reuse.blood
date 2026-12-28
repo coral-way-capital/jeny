@@ -1,0 +1,222 @@
+namespace jeny
+
+// Imported names and complete function bodies are retained only for improve.
+// Positions are token offsets in the source file, including its signature.
+priv struct ReuseIndex {
+    files: Set<str> = Set.new(),
+    imports: Map<str, Vec<NamedImport>> = Map.new(),
+    bodies: Map<str, Vec<Calculation>> = Map.new(),
+    pairs: Vec<Region> = [],
+    declarations: Map<str, u64> = Map.new(),
+}
+
+priv struct NamedImport {
+    source: str,
+    exported: str,
+    local: str,
+    line: u64,
+}
+
+priv struct Calculation {
+    name: str,
+    exported: bool,
+    location: Location,
+    params: Vec<str>,
+    first: u64,
+    limit: u64,
+    lines: u64,
+    bindings: Vec<u32>,
+}
+
+priv fn quoted_text(raw: str) -> Option<str> {
+    if raw.len() < 2 || raw.contains("\\") { return .None }
+    if raw.byte(0) != '"' && raw.byte(0) != '\'' { return .None }
+    if raw.byte(raw.len() - 1) != raw.byte(0) { return .None }
+    .Some(raw[1..raw.len() - 1].clone())
+}
+
+priv fn local_module(t: Vec<Token>, from: u64, path: str) -> Option<str> {
+    if from + 1 >= t.len() || !(t[from + 1].kind is .Literal) { return .None }
+    let .Some(name) = quoted_text(t[from + 1].text) else { return .None }
+    if !name.starts_with("./") && !name.starts_with("../") { return .None }
+    let dir = std.path.parent(path) ?? ""
+    .Some(std.path.normalize(std.path.join(dir, name)))
+}
+
+priv fn import_pair(t: Vec<Token>, i: u64, source: str) -> Option<NamedImport> {
+    if !identifier_at(t, i) { return .None }
+    let local = if word(t, i + 1) == "as" { i + 2 } else { i }
+    if !identifier_at(t, local) || !binding_end(word(t, local + 1)) { return .None }
+    .Some(NamedImport {
+        source: source.clone(), exported: t[i].text.clone(),
+        local: t[local].text.clone(), line: t[local].line,
+    })
+}
+
+priv fn remember_import(mut idx: ReuseIndex, path: str, t: Vec<Token>, i: u64) {
+    let from = import_end(t, i)
+    if from == i || word(t, i + 1) == "type" || before(t, from) != "}" { return }
+    let .Some(module) = local_module(t, from, path) else { return }
+    let open = t[from - 1].mate
+    if open >= from { return }
+    for k in open + 1..from - 1 {
+        if k > open + 1 && t[k - 1].text != "," { continue }
+        let .Some(link) = import_pair(t, k, module) else { continue }
+        idx.imports.push_entry(path.clone(), link.clone())
+    }
+}
+
+priv fn math_method(t: Vec<Token>, i: u64) -> bool {
+    if i < 2 || before(t, i) != "." || t[i - 2].text != "Math" { return false }
+    if word(t, i + 1) != "(" { return false }
+    match t[i].text {
+        "round" | "floor" | "ceil" | "min" | "max" | "abs" | "sqrt" | "trunc" | "pow" | "sign" => true,
+        _ => false,
+    }
+}
+
+// Narrow by design. A shared spelling does not prove that two captured
+// names, method calls, stores, callbacks or effects have the same meaning.
+priv fn plain_token(t: Vec<Token>, i: u64) -> bool {
+    if t[i].kind is .Markup { return false }
+    if t[i].kind is .Punct {
+        return match t[i].text {
+            "." => math_method(t, i + 1),
+            "?." | "=>" | "[" | "]" | "..." | ":" | "?" => false,
+            _ => true,
+        }
+    }
+    if t[i].kind is .Literal { return !t[i].text.starts_with("`") }
+    match t[i].text {
+        "return" | "let" | "const" | "if" | "else" | "for" | "of" | "while" |
+        "break" | "continue" | "true" | "false" | "null" => true,
+        "Math" => word(t, i + 1) == "." && math_method(t, i + 2),
+        _ => math_method(t, i),
+    }
+}
+
+priv fn parameter_slot(names: Vec<str>, name: str) -> u32 {
+    for k in 0..names.len() {
+        if names[k] == name { return (k + 1).to_u32() }
+    }
+    0
+}
+
+// Rename parameters by position and locals by declaration offset. This
+// rejects a match like (x,y) => x-y versus (a,b) => b-a even if the
+// match starts inside the body and the duplicate finder accepts it.
+priv fn binding_slot(t: Vec<Token>, i: u64, f: Calculation) -> u32 {
+    let gap = t[i].previous
+    if gap == std.u32.MAX { return (f.params.len() + i - f.first + 1).to_u32() }
+    if gap.to_u64() > i { return 0 }
+    let prior = i - gap.to_u64()
+    if prior < f.first { return parameter_slot(f.params, t[i].text) }
+    f.bindings[prior - f.first]
+}
+
+priv fn call_or_update(t: Vec<Token>, i: u64) -> bool {
+    // A line break may turn a postfix update into a different statement.
+    match word(t, i + 1) {
+        "(" | "++" | "--" => true,
+        _ => false,
+    }
+}
+
+priv fn has_value(t: Vec<Token>, i: u64, end: u64) -> bool {
+    i + 1 < end && t[i + 1].line == t[i].last && t[i + 1].text != ";"
+}
+
+priv fn verify_body(mut f: Calculation, t: Vec<Token>) -> bool {
+    let returns = false
+    for i in f.first..f.limit {
+        if t[i].text == "return" {
+            if !has_value(t, i, f.limit) { return false }
+            returns = true
+        }
+        let slot: u32 = 0
+        if t[i].previous > 0 {
+            if call_or_update(t, i) { return false }
+            slot = binding_slot(t, i, f)
+            if slot == 0 { return false }
+        } else if !plain_token(t, i) { return false }
+        f.bindings.push(slot)
+    }
+    returns
+}
+
+priv fn typed_param_end(t: Vec<Token>, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && t[i].text != "," {
+        if t[i].text == "=" { return t.len() }
+        let g = after_generics(t, i)
+        i = if g > i { g } else { after_group(t, i) }
+    }
+    i
+}
+
+priv fn simple_parameters(t: Vec<Token>, s: Scope, mut names: Vec<str>) -> bool {
+    let p = s.params_at
+    if !paired(t, p) { names.push(t[p].text.clone()); return true }
+    let end = t[p].mate
+    let i = p + 1
+    while i < end {
+        if !identifier_at(t, i) || names.contains(t[i].text) { return false }
+        names.push(t[i].text.clone())
+        i += 1
+        if word(t, i) == ":" { i = typed_param_end(t, i + 1, end) }
+        if i > end || (i < end && t[i].text != ",") { return false }
+        i += 1
+    }
+    names.len() == s.parameters
+}
+
+priv fn web_declaration(t: Vec<Token>, s: Scope) -> Option<u64> {
+    if before(t, s.head) == "async" { return .None }
+    if t[s.head].text == "function" && identifier_at(t, s.head + 1) {
+        if standalone_declaration(t, s.head) || before(t, s.head) == "export" { return .Some(s.head) }
+    }
+    if s.head >= 3 && before(t, s.head) == "=" && t[s.head - 3].text == "const" {
+        return .Some(s.head - 3)
+    }
+    .None
+}
+
+priv fn remember_body(mut idx: ReuseIndex, path: str, t: Vec<Token>, s: Scope) {
+    let identity = reuse_key(path, "", s.name)
+    let count = idx.declarations.get_str(identity) ?? 0
+    idx.declarations.insert(move identity, count + 1)
+    let .Some(start) = web_declaration(t, s) else { return }
+    if s.first >= s.limit || s.name.starts_with("<") { return }
+    let f = Calculation {
+        name: s.name.clone(), exported: before(t, start) == "export",
+        location: Location { path: path.clone(), line: t[start].line, end_line: t[s.last].last },
+        params: [], first: s.first, limit: s.limit, bindings: [],
+        lines: t[s.limit - 1].ordinal - t[s.first].ordinal + 1,
+    }
+    if !simple_parameters(t, s, mut f.params) { return }
+    if verify_body(mut f, t) { idx.bodies.push_entry(path.clone(), move f) }
+}
+
+priv fn uncertain_globals(t: Vec<Token>) -> bool {
+    for i in 0..t.len() {
+        if t[i].text == "Math" && !math_method(t, i + 2) { return true }
+        if t[i].text == "eval" && word(t, i + 1) == "(" { return true }
+    }
+    false
+}
+
+priv fn collect_reuse(mut idx: ReuseIndex, path: str, t: Vec<Token>, scopes: Vec<Scope>) {
+    let _ = idx.files.insert_str_view(path)
+    if uncertain_globals(t) { return }
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < t.len() {
+        while k < scopes.len() && scopes[k].head < i { k += 1 }
+        if t[i].text == "import" { remember_import(mut idx, path, t, i) }
+        if k < scopes.len() && scopes[k].head == i {
+            remember_body(mut idx, path, t, scopes[k])
+            i = scopes[k].last + 1
+        } else { i = after_group(t, i) }
+    }
+}
+

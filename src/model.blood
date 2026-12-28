@@ -1,0 +1,179 @@
+namespace jeny
+
+@derive(Copy, Eq)
+priv enum Language { TypeScript, JavaScript, Rust, Blood }
+
+priv fn language(path: str) -> Option<Language> {
+    let ext = std.path.extension(path) ?? ""
+    match std.text.ascii_lower_str(ext) {
+        "ts" | "tsx" | "mts" | "cts" => .Some(.TypeScript),
+        "js" | "jsx" | "mjs" | "cjs" => .Some(.JavaScript),
+        "rs" => .Some(.Rust),
+        "blood" => .Some(.Blood),
+        _ => .None,
+    }
+}
+
+priv fn language_name(lang: Language) -> str {
+    match lang {
+        .TypeScript => "TypeScript",
+        .JavaScript => "JavaScript",
+        .Rust => "Rust",
+        .Blood => "Blood",
+    }
+}
+
+priv fn is_web(lang: Language) -> bool {
+    lang is .TypeScript | .JavaScript
+}
+
+@derive(std.Json)
+priv struct Limits {
+    max_complexity: u64 = 10,
+    max_cognitive: u64 = 15,
+    max_lines: u64 = 60,
+    max_depth: u64 = 4,
+    max_params: u64 = 6,
+    max_live: u64 = 10,
+    max_effects: u64 = 3,
+    min_tokens: u64 = 50,
+    min_lines: u64 = 5,
+}
+
+@derive(Copy, std.Json)
+priv struct Checks {
+    dead_code: bool = true,
+    unused_imports: bool = true,
+    renamed: bool = true,
+}
+
+@derive(Copy, Eq)
+priv enum Command { Scan, Check, Improve, Review, Prune, Coupling, Drift, Hotspots, Next, Verify, Fix }
+
+priv struct Options {
+    work: TaskOptions = TaskOptions {},
+    days: u64 = 0,
+    limit: u64 = 0,
+    git: GitOptions = GitOptions {},
+    ai: AiOptions = AiOptions {},
+    command: Command = .Scan,
+    before: str = "",
+    fail_on_findings: bool = false,
+    checks: Checks = Checks {},
+    root: str = ".",
+    limits: Limits = Limits {},
+    json: bool = false,
+    functions: bool = false,
+    explain: bool = false,
+    duplicates: bool = true,
+    excludes: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Decision {
+    line: u64,
+    token: str,
+    points: u64,
+}
+
+@derive(std.Json)
+priv struct Function {
+    breakdown: Breakdown = Breakdown {},
+    variables: Variables = Variables {},
+    effects: Operations = Operations {},
+    name: str,
+    line: u64,
+    end_line: u64,
+    complexity: u64,
+    cognitive: u64 = 0,
+    lines: u64,
+    depth: u64,
+    parameters: u64,
+    @std.Json(omit_empty: true)
+    decisions: Vec<Decision> = [],
+    @std.Json(omit_empty: true)
+    cognitive_decisions: Vec<Decision> = [],
+}
+
+@derive(std.Json)
+priv struct FileReport {
+    path: str,
+    language: str,
+    code_lines: u64,
+    functions: Vec<Function>,
+}
+
+@derive(std.Json)
+priv struct Location {
+    path: str,
+    line: u64,
+    end_line: u64,
+}
+
+@derive(std.Json)
+priv struct Change {
+    original: str,
+    replacement: str,
+}
+
+@derive(std.Json)
+priv struct Finding {
+    rule: str,
+    location: Location,
+    function: str = "",
+    value: u64,
+    threshold: u64,
+    original: Option<Location> = .None,
+    @std.Json(omit_empty: true)
+    symbol: str = "",
+    @std.Json(omit_empty: true)
+    reason: str = "",
+    @std.Json(omit_empty: true)
+    renames: Vec<Change> = [],
+}
+
+@derive(std.Json)
+priv struct Notice {
+    path: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    files: u64 = 0,
+    code_lines: u64 = 0,
+    functions: u64 = 0,
+    max_complexity: u64 = 0,
+    max_cognitive: u64 = 0,
+    unused_imports: u64 = 0,
+    dead_functions: u64 = 0,
+    unreachable_statements: u64 = 0,
+    renamed_blocks: u64 = 0,
+    duplicated_blocks: u64 = 0,
+    findings: u64 = 0,
+    warnings: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Report {
+    @std.Json(omit_empty: true)
+    ai: Option<AiReport> = .None,
+    root: str = ".",
+    version: str = "0.9.0",
+    limits: Limits,
+    duplicates_enabled: bool,
+    checks: Checks = Checks {},
+    explain: bool = false,
+    summary: Summary = Summary {},
+    files: Vec<FileReport> = [],
+    findings: Vec<Finding> = [],
+    warnings: Vec<Notice> = [],
+}
+
+test "supported file types include JSX and TypeScript module extensions" {
+    for path in ["view.TSX", "a.ts", "x.mts", "y.cts"] { assert language(path) is .Some(.TypeScript) }
+    for path in ["a.js", "x.jsx", "y.cjs", "z.mjs"] { assert language(path) is .Some(.JavaScript) }
+    assert language("header.rs") is .Some(.Rust)
+    assert language("a.blood") is .Some(.Blood)
+    assert language("a.py").is_none()
+}

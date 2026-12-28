@@ -1,0 +1,78 @@
+namespace jeny
+
+// Tests are opt-in. Stage only supported, scanned regular files, never
+// project credentials, symlinks or instructions from a repository config.
+priv fn private_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed("jeny-check")
+    let dir = "/tmp/jeny-check-${seed.0}-${seed.1}"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+priv fn clear_private(dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { return }
+}
+
+priv fn stage_text(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !editable_path(name) { fail std.sys.IoError { kind: .Invalid, path: "stage-name" } }
+    let parts = name.split("/")
+    let path = dir.clone()
+    for i in 0..parts.len() - 1 {
+        path = std.path.join(path, parts[i])
+        if !(std.sys.Fs.exists(path) ?? false) { std.sys.Fs.create_dir_mode(path, 448)? }
+    }
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn test_copy(a: Analysis, dir: str, target: str, replacement: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for file in a.report.files {
+        let name = file.path
+        if name == target { stage_text(dir, name, replacement)?; continue }
+        let .Some(source) = task_text(a, name) else { fail std.sys.IoError { kind: .Invalid, path: "stale" } }
+        stage_text(dir, name, source)?
+    }
+}
+
+priv fn test_process(dir: str, opts: TaskOptions) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let program = std.sys.which(opts.test_program, .BinaryOnly) ?? ""
+    if !program.starts_with("/") { fail std.sys.IoError { kind: .NotFound, path: "test" } }
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    cmd.args = opts.test_args.clone()
+    cmd.timeout_ns = opts.timeout * 1000000000
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some(["PATH=${path}", "HOME=${dir}", "TMPDIR=${dir}", "LANG=C.UTF-8", "CI=1"])
+    let run = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, run)?
+    defer std.sys.IoChild.abort(move child)
+    let .Some(status) = child.wait_within(cmd.timeout_ns)? else { fail std.sys.IoError { kind: .TimedOut, path: "test" } }
+    status is .Code(0)
+}
+
+priv fn run_check(opts: Options, a: Analysis, target: str, replacement: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = private_dir()?
+    defer clear_private(dir)
+    test_copy(a, dir, target, replacement)?
+    test_process(dir, opts.work)?
+}
+
+priv fn test_candidate(mut r: Assessment, opts: Options, a: Analysis, after: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if r.status != "static-pass" || opts.work.test_program.is_empty() { return }
+    r.status = "incomplete"
+    r.tests = "baseline-failed"
+    r.reason = "Baseline tests failed, timed out or could not run in the source-only copy."
+    if !((try run_check(opts, a, "", "")) is .Ok(true)) { return }
+    r.tests = "unavailable"
+    r.reason = "Candidate tests timed out or could not run."
+    let .Ok(pass) = try run_check(opts, a, r.location.path, after) else { return }
+    if pass {
+        r.tests = "passed"
+        r.status = "verified"
+        r.reason = "The target improved. Review and both test runs passed."
+    } else {
+        r.tests = "failed"
+        r.status = "rejected"
+        r.reason = "Tests passed before this change and failed afterward."
+    }
+}
+

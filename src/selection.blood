@@ -1,0 +1,58 @@
+namespace jeny
+
+// next --agent and fix use the same eligibility checks. No provider is
+// needed to plan work. An explicitly selected task never falls through.
+priv struct Selection {
+    picks: Vec<u64> = [],
+    skipped: u64 = 0,
+    problem: str = "",
+}
+
+priv fn edit_fits(input: EditInput, agent: str) -> bool {
+    let limit = if agent == "inkling" { 10000u64 } else { 32768u64 }
+    if input.source.len() > limit || input.source.contains("\u{0}") { return false }
+    edit_prompt(input, agent).len() <= limit
+}
+
+priv fn too_large() -> str {
+    "The selected input exceeds the agent limit or contains binary delimiters. Review it manually."
+}
+
+priv fn inspect_edit(a: Analysis, task: Task, opts: Options) -> Result<bool,str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(source) = task_text(a, task.location.path) else { return .Err("The source changed after the scan.") }
+    let .Some(w) = edit_window(source, task.location) else { return .Err("Cannot safely isolate this path or source range.") }
+    .Ok(edit_fits(edit_input(task, w.original, opts), opts.work.agent))
+}
+
+priv fn eligible_edit(mut s: Selection, a: Analysis, task: Task, opts: Options) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pinned = !opts.work.id.is_empty()
+    if pinned && task.id != opts.work.id { return false }
+    if !task.manual_reason.is_empty() {
+        if pinned { s.problem = task.manual_reason.clone() }
+        return false
+    }
+    match inspect_edit(a, task, opts) {
+        .Ok(true) => return true,
+        .Ok(false) => {
+            if pinned { s.problem = too_large() }
+            s.skipped += 1
+        },
+        .Err(reason) => s.problem = reason.clone(),
+    }
+    false
+}
+
+priv fn select_edits(a: Analysis, queue: Vec<Candidate>, opts: Options) -> Selection needs { std.sys.Fs, std.sys.Process } {
+    let selected = Selection {}
+    let files: Set<str> = Set.new()
+    for i in 0..queue.len() {
+        if selected.picks.len() >= opts.limit || !selected.problem.is_empty() { break }
+        let task = queue[i].task
+        if files.contains(task.location.path) { continue }
+        if !eligible_edit(mut selected, a, task, opts) { continue }
+        let _ = files.insert_str_view(task.location.path)
+        selected.picks.push(i)
+        if !opts.work.id.is_empty() { break }
+    }
+    selected
+}

@@ -1,0 +1,112 @@
+namespace jeny
+
+// Accept only a targeted binding deletion. A new statement on the import
+// line is outside that edit, even when the original warning disappears.
+priv struct ImportForm {
+    source: str = "",
+    names: Vec<str> = [],
+    removed: bool = false,
+    types: bool = false,
+}
+
+priv fn statement_limit(t: Vec<Token>) -> u64 {
+    if !t.is_empty() && before(t, t.len()) == ";" { return t.len() - 1 }
+    t.len()
+}
+
+priv fn add_specifier(mut f: ImportForm, t: Vec<Token>, start: u64, end: u64, kind: str, drop: str) -> bool {
+    if end <= start || !identifier_at(t, end - 1) { return false }
+    if t[end - 1].text == drop {
+        if f.removed { return false }
+        f.removed = true
+    } else { f.names.push("${kind} ${tokens_text(t, start, end)}") }
+    true
+}
+
+priv fn named_part(mut f: ImportForm, t: Vec<Token>, i: u64, end: u64, drop: str) -> bool {
+    if word(t, i) != "{" || !paired(t, i) || t[i].mate + 1 != end { return false }
+    let first = i + 1
+    for k in first..end {
+        if word(t, k) != "," && k + 1 != end { continue }
+        if first == k { return k + 1 == end }
+        if !add_specifier(mut f, t, first, k, "named", drop) { return false }
+        first = k + 1
+    }
+    true
+}
+
+priv fn read_specifiers(mut f: ImportForm, t: Vec<Token>, end: u64, drop: str) -> bool {
+    let i = if f.types { 2u64 } else { 1u64 }
+    if i >= end { return false }
+    if identifier_at(t, i) {
+        if !add_specifier(mut f, t, i, i + 1, "default", drop) { return false }
+        if i + 1 == end { return true }
+        if word(t, i + 1) != "," { return false }
+        i += 2
+    }
+    if word(t, i) == "*" { return add_specifier(mut f, t, i, end, "star", drop) }
+    named_part(mut f, t, i, end, drop)
+}
+
+priv fn import_form(t: Vec<Token>, drop: str) -> Option<ImportForm> {
+    let end = statement_limit(t)
+    if end < 2 || t[0].text != "import" || !(t[end - 1].kind is .Literal) { return .None }
+    let f = ImportForm { source: t[end - 1].text.clone() }
+    if end == 2 { return .Some(move f) }
+    if import_end(t, 0) + 2 != end { return .None }
+    f.types = t[1].text == "type" && t[2].text != "," && end > 4
+    if !read_specifiers(mut f, t, end - 2, drop) { return .None }
+    .Some(move f)
+}
+
+priv fn web_import_edit(x: Vec<Token>, y: Vec<Token>, symbol: str) -> bool {
+    let .Some(a) = import_form(x, symbol) else { return false }
+    if !a.removed { return false }
+    if a.types && a.names.is_empty() { return y.is_empty() }
+    let .Some(b) = import_form(y, "") else { return false }
+    if a.source != b.source || a.types != b.types || a.names.len() != b.names.len() { return false }
+    for k in 0..a.names.len() { if a.names[k] != b.names[k] { return false } }
+    true
+}
+
+priv fn common_edit(x: Vec<Token>, y: Vec<Token>, symbol: str) -> bool {
+    if statement_limit(x) != 7 || statement_limit(y) != 4 { return false }
+    if word(x, 1) != symbol || word(x, 3) != "require" { return false }
+    if word(x, 4) != "(" || !(x[5].kind is .Literal) || word(x, 6) != ")" { return false }
+    tokens_text(x, 3, 7) == tokens_text(y, 0, 4)
+}
+
+priv fn rust_import_edit(x: Vec<Token>, y: Vec<Token>, symbol: str) -> bool {
+    if !y.is_empty() || word(x, 0) != "use" { return false }
+    if x.len() < 3 || word(x, x.len() - 2) != symbol { return false }
+    for item in x {
+        if item.text == "{" || item.text == "," { return false }
+    }
+    use_end(x, 0) + 1 == x.len()
+}
+
+priv fn import_problem(task: Task, old: str, new: str) -> str {
+    let .Some(lang) = language(task.location.path) else { return "Unknown source language." }
+    let x = lex(old, lang)
+    let y = lex(new, lang)
+    if x.incomplete || y.incomplete { return "A partial import requires manual review." }
+    if lang is .Rust {
+        if rust_import_edit(x.tokens, y.tokens, task.symbol) { return "" }
+    } else {
+        if web_import_edit(x.tokens, y.tokens, task.symbol) { return "" }
+        if common_edit(x.tokens, y.tokens, task.symbol) { return "" }
+    }
+    "Remove only this binding. Keep module side effects, path and other names. Complex imports need manual review."
+}
+
+test "import patches preserve module execution, aliases and other names" {
+    let x = lex("import A, { v as B, C } from 'mod';", .TypeScript).tokens
+    assert web_import_edit(x, lex("import A, {C} from 'mod'", .TypeScript).tokens, "B")
+    assert !web_import_edit(x, lex("import A from 'mod'", .TypeScript).tokens, "B")
+    let z = lex("import { unused } from 'lib';", .JavaScript).tokens
+    assert web_import_edit(z, lex("import 'lib';", .JavaScript).tokens, "unused")
+    assert !web_import_edit(z, lex("import 'lib'; send()", .JavaScript).tokens, "unused")
+    assert !web_import_edit(z, [], "unused")
+    assert web_import_edit(lex("import type { T } from 'lib';", .TypeScript).tokens, [], "T")
+    assert rust_import_edit(lex("use crate::value;", .Rust).tokens, [], "value")
+}

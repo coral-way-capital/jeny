@@ -1,0 +1,312 @@
+namespace jeny
+
+// Store a compact per-token identity. The interner is append-only, so equal
+// IDs mean the original token bytes are equal, even after the table grows.
+@derive(Copy)
+priv struct Piece {
+    id: u32,
+    line: u32,
+    last: u32,
+    ordinal: u32,
+    // Zero for fixed tokens, MAX at a declaration, otherwise distance to
+    // the preceding occurrence of this particular lexical binding.
+    previous: u32 = 0,
+}
+
+priv struct Unit {
+    path: str,
+    family: Language,
+    items: Vec<Piece>,
+}
+
+priv struct Corpus {
+    facts: Facts = Facts {},
+    renamed: bool = true,
+    reach: Reachability = Reachability {},
+    traits: TraitIndex = TraitIndex {},
+    symbols: Map<str, u8> = Map.new(),
+    units: Vec<Unit> = [],
+}
+
+priv fn add_unit(mut pool: Corpus, path: str, lang: Language, x: Lexed, cfg: Limits) {
+    if x.tokens.len() < cfg.min_tokens || x.lines < cfg.min_lines { return }
+    let parts = Vec.with_capacity<Piece>(x.tokens.len())
+    for token in x.tokens {
+        let id = pool.symbols.ensure_str(token.text, 0) + 1
+        parts.push(Piece {
+            id: id.to_u32(), line: token.line.to_u32(), last: token.last.to_u32(),
+            ordinal: token.ordinal.to_u32(), previous: token.previous,
+        })
+    }
+    let family = if is_web(lang) { Language.JavaScript } else { lang }
+    pool.units.push(Unit { path: path.clone(), family: family, items: move parts })
+}
+
+@derive(Copy)
+priv struct Anchor { file: u64, pos: u64 }
+
+@derive(Copy)
+priv struct Region {
+    earlier: Anchor,
+    later: Anchor,
+    length: u64,
+}
+
+priv fn occupied(u: Unit, start: u64, n: u64) -> u64 {
+    let a = u.items[start]
+    let b = u.items[start + n - 1]
+    (b.ordinal - a.ordinal + a.last - a.line + 1).to_u64()
+}
+
+priv fn code(p: Piece, renamed: bool) -> u32 {
+    if renamed && p.previous > 0 { 0 } else { p.id }
+}
+
+priv fn common_left(a: Unit, x: u64, b: Unit, y: u64, limit: u64, renamed: bool) -> u64 {
+    let n: u64 = 0
+    while n < limit {
+        if code(a.items[x - n - 1], renamed) != code(b.items[y - n - 1], renamed) { break }
+        n += 1
+    }
+    n
+}
+
+@derive(Copy)
+priv struct Alignment {
+    x: u64,
+    y: u64,
+    left: u64,
+    cap: u64,
+    renamed: bool,
+}
+
+@derive(Copy)
+priv struct Span { start: u64, n: u64 }
+
+// Repetitions must point the same distance back in both sequences. A first
+// use can follow an earlier occurrence outside this block. When a greedy
+// extension to the left introduced a conflict, trim only that extra prefix.
+priv fn common_right(a: Unit, b: Unit, r: Alignment) -> Span {
+    let available = std.num.min(a.items.len() - r.x, b.items.len() - r.y)
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < available && k - start < r.cap {
+        let p = a.items[r.x + k]
+        let q = b.items[r.y + k]
+        if code(p, r.renamed) != code(q, r.renamed) { break }
+        if r.renamed && p.previous != q.previous {
+            let gap = std.num.min(p.previous, q.previous).to_u64()
+            if gap <= k - start {
+                let trim = k - gap + 1
+                if trim > r.left { break }
+                start = trim
+            }
+        }
+        k += 1
+    }
+    Span { start: start, n: k - start }
+}
+
+priv fn fits(u: Unit, start: u64, n: u64, cfg: Limits) -> bool {
+    n >= cfg.min_tokens && occupied(u, start, n) >= cfg.min_lines
+}
+
+// For dense source, find the first token that could complete the required
+// number of code lines. Only called after checking that the full range fits.
+priv fn required_span(u: Unit, start: u64, bound: u64, cfg: Limits) -> u64 {
+    let low = cfg.min_tokens
+    if fits(u, start, low, cfg) { return low }
+    let high = bound
+    while low < high {
+        let mid = low + (high - low) / 2
+        if fits(u, start, mid, cfg) { high = mid } else { low = mid + 1 }
+    }
+    low
+}
+
+priv fn possible(a: Unit, b: Unit, r: Alignment, cfg: Limits) -> bool {
+    let bound = std.num.min(r.cap, std.num.min(a.items.len() - r.x, b.items.len() - r.y))
+    if !fits(a, r.x, bound, cfg) || !fits(b, r.y, bound, cfg) { return false }
+    if bound < 128 { return true }
+    let n = std.num.max(required_span(a, r.x, bound, cfg), required_span(b, r.y, bound, cfg))
+    if n < 128 { return true }
+    for j in n - 16..n {
+        if code(a.items[r.x + j], r.renamed) != code(b.items[r.y + j], r.renamed) { return false }
+    }
+    true
+}
+
+// Candidates come from a rolling fingerprint, never the final equality test.
+// Extend in both directions and prevent self-overlap within the same file.
+priv fn extend(units: Vec<Unit>, a: Anchor, b: Anchor, used: u64, cfg: Limits, renamed: bool) -> Option<Region> {
+    let first = units[a.file]
+    let second = units[b.file]
+    if first.family != second.family { return .None }
+    let cap = if a.file == b.file { b.pos - a.pos } else { std.u64.MAX }
+    if cap < cfg.min_tokens { return .None }
+    let stride = std.num.max(1u64, cfg.min_tokens / 2)
+    let limit = std.num.min(stride - 1, std.num.min(a.pos, b.pos - used))
+    let left = common_left(first, a.pos, second, b.pos, limit, renamed)
+    let r = Alignment { x: a.pos - left, y: b.pos - left, cap: cap, left: left, renamed: renamed }
+    if !possible(first, second, r, cfg) { return .None }
+    let span = common_right(first, second, r)
+    let x = r.x + span.start
+    let y = r.y + span.start
+    if !fits(first, x, span.n, cfg) || !fits(second, y, span.n, cfg) { return .None }
+    .Some(Region {
+        earlier: Anchor { file: a.file, pos: x },
+        later: Anchor { file: b.file, pos: y },
+        length: span.n,
+    })
+}
+
+priv fn location(units: Vec<Unit>, a: Anchor, n: u64) -> Location {
+    let u = units[a.file]
+    Location {
+        path: u.path.clone(), line: u.items[a.pos].line.to_u64(),
+        end_line: u.items[a.pos + n - 1].last.to_u64(),
+    }
+}
+
+priv fn declaration_prefix(s: str) -> bool {
+    match s {
+        "pub" | "priv" | "export" | "default" | "async" | "unsafe" | "function" |
+        "fn" | "class" | "const" | "var" | "let" => true,
+        _ => false,
+    }
+}
+
+// A common "export function" after a closing brace often belongs to a
+// different function in each file. Keep it out of the highlighted range when
+// the complete shared body already meets both minimums.
+priv fn trim_declaration(pool: Corpus, pair: Region, cfg: Limits) -> Region {
+    let a = pool.units[pair.earlier.file]
+    let b = pool.units[pair.later.file]
+    let names = pool.symbols.keys_view()
+    let n = pair.length
+    while n > 1 {
+        let id = a.items[pair.earlier.pos + n - 1].id
+        if !declaration_prefix(names[id.to_u64() - 1]) { break }
+        n -= 1
+    }
+    if n == pair.length || !fits(a, pair.earlier.pos, n, cfg) || !fits(b, pair.later.pos, n, cfg) { return pair }
+    let last = a.items[pair.earlier.pos + n - 1].id
+    match names[last.to_u64() - 1] {
+        "}" | ";" => Region { earlier: pair.earlier, later: pair.later, length: n },
+        _ => pair,
+    }
+}
+
+priv fn evidence(pool: Corpus, pair: Region) -> Vec<Change> {
+    let names = pool.symbols.keys_view()
+    let changes: Vec<Change> = []
+    let a = pool.units[pair.earlier.file]
+    let b = pool.units[pair.later.file]
+    for i in 0..pair.length {
+        let p = a.items[pair.earlier.pos + i]
+        let q = b.items[pair.later.pos + i]
+        if p.id == q.id || p.previous.to_u64() <= i { continue }
+        changes.push(Change {
+            original: names[p.id.to_u64() - 1].clone(),
+            replacement: names[q.id.to_u64() - 1].clone(),
+        })
+    }
+    changes
+}
+
+priv fn add_duplicate(mut findings: Vec<Finding>, pool: Corpus, pair: Region, threshold: u64) -> bool {
+    let changes = evidence(pool, pair)
+    let renamed = !changes.is_empty()
+    let rule = if renamed { "renamed-duplicate" } else { "duplicate" }
+    findings.push(Finding {
+        rule: move rule, value: pair.length, threshold: threshold, renames: move changes,
+        location: location(pool.units, pair.later, pair.length),
+        original: .Some(location(pool.units, pair.earlier, pair.length)),
+    })
+    renamed
+}
+
+priv fn compare_samples(first: str, second: str, lang: Language, threshold: u64) -> Vec<Finding> {
+    copy_samples(first, .JavaScript, second, lang, threshold, false)
+}
+
+priv fn copy_samples(first: str, left: Language, second: str, lang: Language, threshold: u64, renamed: bool = true) -> Vec<Finding> {
+    let pool = Corpus { renamed: renamed }
+    let limits = Limits { min_tokens: threshold, min_lines: 2 }
+    let a = lex(first, left)
+    let b = lex(second, lang)
+    if renamed {
+        let sa = find_scopes(a.tokens, left)
+        let sb = find_scopes(b.tokens, lang)
+        mark_bindings(mut a.tokens, sa, left)
+        mark_bindings(mut b.tokens, sb, lang)
+    }
+    add_unit(mut pool, "a", left, a, limits)
+    add_unit(mut pool, "b", lang, b, limits)
+    let out: Vec<Finding> = []
+    let _ = find_duplicates(pool, limits, mut out)
+    out
+}
+
+test "a formatted JS to TS copy records both source ranges" {
+    let rows = compare_samples("start; \nlet a = 42;\nreturn a;", "let a=42; /* explanation */\n return a;", .TypeScript, 8)
+    assert rows.len() == 1
+    assert rows[0].location.path == "b"
+    assert rows[0].location.line == 1
+    assert rows[0].location.end_line == 2
+    assert rows[0].value == 8
+    assert rows[0].original is .Some(v) && v.line == 2
+}
+
+test "literals remain significant and Rust is a separate family" {
+    let a = "let x = 10;\nreturn x;"
+    let b = "let x = 11;\nreturn x;"
+    assert compare_samples(a, b, .JavaScript, 8).is_empty()
+    assert compare_samples(a, a, .Rust, 8).is_empty()
+}
+
+test "same-file copies never report a region overlapping itself" {
+    let rows = compare_samples("call(1);\ncall(2);\ncall(1);\ncall(2);\n", "", .JavaScript, 10)
+    assert rows.len() == 1
+    assert rows[0].value == 10
+    assert rows[0].location.line == 3
+    assert compare_samples("a();\na();\na();", "", .JavaScript, 9).is_empty()
+}
+
+test "comments and empty lines cannot fulfill the minimum code-line count" {
+    let a = "a();\n// padding\n\n\n"
+    assert compare_samples(a, a, .JavaScript, 4).is_empty()
+}
+
+test "dense arrays do not qualify as multi-line copies on their own" {
+    let dense = std.text.repeat("7,", 2000)
+    let a = "const x = [$dense];\nfirst();"
+    let b = "const y = [$dense];\nsecond();"
+    assert compare_samples(a, b, .JavaScript, 50).is_empty()
+    let rows = compare_samples(a, a, .TypeScript, 50)
+    assert rows.len() == 1
+    assert rows[0].value > 4000
+}
+
+test "offsets of a threshold-length copy are independent of formatting" {
+    for padding in 0..15 {
+        let left = std.text.repeat("pre; ", padding)
+        let right = std.text.repeat("post; ", 15 - padding)
+        let chunk = "a();\nb();\nc();\nd();\ne();"
+        let first = "${left}A\n$chunk"
+        let second = "${right}B\n$chunk"
+        let rows = compare_samples(first, second, .TypeScript, 20)
+        assert rows.len() == 1
+        assert rows[0].value == 20
+    }
+}
+
+test "a trailing shared export keyword does not pull in a different declaration" {
+    let a = "function a(x) {\n  return x * 3;\n}\nexport function first() {}"
+    let b = "function b(y) {\n  return y * 3;\n}\nexport function second() {}"
+    let rows = copy_samples(a, .JavaScript, b, .JavaScript, 9)
+    assert rows.len() == 1 && rows[0].rule == "renamed-duplicate"
+    assert rows[0].location.end_line == 3
+    assert rows[0].original is .Some(v) && v.end_line == 3
+}
+

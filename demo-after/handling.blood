@@ -1,0 +1,13 @@
+namespace handling
+
+priv fn retired_rate() -> u64 {
+    7
+}
+
+priv fn current_rate() -> u64 {
+    5
+}
+
+pub fn handling_fee(packages: u64) -> u64 {
+    packages * current_rate()
+}

@@ -1,0 +1,6 @@
+{
+  "ignore": ["fixtures/", "packages/*/generated/**", "**/*.stories.tsx"],
+  "boundaries": [
+    { "from": "src/domain", "to": "src/ui/**" }
+  ]
+}

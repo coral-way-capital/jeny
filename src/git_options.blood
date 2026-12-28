@@ -1,0 +1,70 @@
+namespace jeny
+
+// Pathless review and verify use Git. Explicit path pairs work standalone.
+@derive(Copy, Eq)
+priv enum GitMode { Off, Worktree, Staged, Since, Last }
+
+priv struct GitOptions {
+    mode: GitMode = .Off,
+    revision: str = "",
+}
+
+priv fn git_choice(mut opts: GitOptions, mode: GitMode) -> Option<str> {
+    if !(opts.mode is .Off) {
+        return .Some("Choose only one of --staged, --since and --last.")
+    }
+    opts.mode = mode
+    .None
+}
+
+priv fn since_revision(mut opts: GitOptions, revision: str) -> bool {
+    if revision.is_empty() || revision.starts_with("-") || revision.len() > 2048 { return false }
+    for c in revision.chars() {
+        if c <= 32 || c == 127 { return false }
+    }
+    if git_choice(mut opts, .Since).is_some() { return false }
+    opts.revision = revision.clone()
+    true
+}
+
+priv fn select_review(mut opts: Options, path_seen: bool) -> Option<str> {
+    if !(opts.command is .Review | .Verify) || path_seen {
+        if !(opts.git.mode is .Off) {
+            return .Some("Git options require review or verify without BEFORE and AFTER paths.")
+        }
+        return .None
+    }
+    if !opts.before.is_empty() {
+        return .Some("Pass both BEFORE and AFTER or omit both to review Git changes.")
+    }
+    if opts.git.mode is .Off { opts.git.mode = .Worktree }
+    .None
+}
+
+test "Git modes are unambiguous and preserve explicit path review" {
+    let .Ok(local) = parse_options(["review", "--json", "--ai-preview"]) else { assert false; return }
+    assert local.git.mode is .Worktree
+    let .Ok(staged) = parse_options(["review", "--staged", "--fail-on-findings"]) else { assert false; return }
+    assert staged.git.mode is .Staged && staged.fail_on_findings
+    let .Ok(since) = parse_options(["review", "--since=feature/a"]) else { assert false; return }
+    assert since.git.mode is .Since && since.git.revision == "feature/a"
+    assert parse_options(["review", "--since", "HEAD~3", "--ai"]).is_ok()
+    let .Ok(last) = parse_options(["review", "--last"]) else { assert false; return }
+    assert last.git.mode is .Last
+    let .Ok(files) = parse_options(["review", "--", "--staged", "--last"]) else { assert false; return }
+    assert files.git.mode is .Off
+}
+
+test "Git options reject conflicts and unsafe revisions" {
+    assert parse_options(["scan", "--staged"]).is_err()
+    assert parse_options(["prune", "--last"]).is_err()
+    assert parse_options(["check", "--since", "HEAD"]).is_err()
+    assert parse_options(["review", "--last", "x", "y"]).is_err()
+    assert parse_options(["review", "--staged", "--last"]).is_err()
+    assert parse_options(["review", "--since", "main", "--staged"]).is_err()
+    assert parse_options(["review", "--last", "--since=HEAD"]).is_err()
+    assert parse_options(["review", "--since", "--staged"]).is_err()
+    assert parse_options(["review", "--since", ""]).is_err()
+    assert parse_options(["review", "--since=--help"]).is_err()
+    assert parse_options(["review", "--since", "a\nb"]).is_err()
+}

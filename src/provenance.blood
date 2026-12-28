@@ -1,0 +1,226 @@
+namespace jeny
+
+// Keep the existing private declaration rules. Only prune retains the
+// location and caller of each edge for subsequent path reconstruction.
+@derive(Copy, Eq)
+priv enum Origin { Production, Test, Unknown }
+
+priv struct PruneIndex {
+    groups: Map<str, u8> = Map.new(),
+    evaluated: Map<str, u64> = Map.new(),
+    graphs: Vec<Provenance> = [],
+}
+
+priv struct Provenance {
+    base: Graph = Graph {},
+    labels: Map<str, u8> = Map.new(),
+    steps: Vec<Step> = [],
+    starts: Map<u64, u64> = Map.new(),
+    outgoing: Map<u64, Vec<u64>> = Map.new(),
+    incoming: Map<u64, u64> = Map.new(),
+    test_definitions: Set<u64> = Set.new(),
+    dynamic: Option<Step> = .None,
+}
+
+@derive(Copy)
+priv struct Step {
+    file: u64,
+    line: u64,
+    target: u64 = std.u64.MAX,
+    source: u64 = std.u64.MAX,
+    label: u64 = std.u64.MAX,
+    origin: Origin = .Production,
+}
+
+@derive(Copy)
+priv struct ActiveTest {
+    last: u64,
+    label: u64,
+    title_at: u64,
+}
+
+priv struct Caller {
+    file: u64,
+    test_file: bool,
+    regions: Vec<TestSpan>,
+    candidates: Vec<Target>,
+    tests: Vec<ActiveTest> = [],
+    next_test: u64 = 0,
+    next_target: u64 = 0,
+    next_fn: u64 = 0,
+    label: u64 = 0,
+    label_end: u64 = 0,
+    source: u64 = std.u64.MAX,
+    source_end: u64 = 0,
+}
+
+priv fn active_tests(mut g: Provenance, mut cursor: Caller, i: u64) {
+    while !cursor.tests.is_empty() {
+        if cursor.tests[cursor.tests.len() - 1].last >= i { break }
+        let .Ok(_) = try cursor.tests.pop() else { break }
+    }
+    if cursor.next_test < cursor.regions.len() && cursor.regions[cursor.next_test].first == i {
+        let span = cursor.regions[cursor.next_test]
+        let label = g.labels.ensure_str("test ${span.title}", 0)
+        cursor.tests.push(ActiveTest { last: span.last, label: label, title_at: span.title_at })
+        cursor.next_test += 1
+    }
+}
+
+priv fn active_function(mut g: Provenance, mut c: Caller, scopes: Vec<Scope>, i: u64) {
+    if i > c.label_end { c.label = 0 }
+    while c.next_fn < scopes.len() && scopes[c.next_fn].head <= i {
+        let s = scopes[c.next_fn]
+        if c.label == 0 {
+            c.label = g.labels.ensure_str(s.name, 0)
+            c.label_end = s.last
+        }
+        c.next_fn += 1
+    }
+}
+
+// Skip the declaration itself. A callback or value reference later in the
+// body counts even when it is never followed by a call parenthesis.
+priv fn active_target(mut g: Provenance, mut cursor: Caller, i: u64) -> bool {
+    if i > cursor.source_end { cursor.source = std.u64.MAX }
+    let k = cursor.next_target
+    if k >= cursor.candidates.len() || cursor.candidates[k].first != i { return false }
+    cursor.source = cursor.candidates[k].id
+    cursor.source_end = cursor.candidates[k].last
+    cursor.next_target += 1
+    if cursor.test_file || !cursor.tests.is_empty() {
+        let _ = g.test_definitions.insert(cursor.source)
+    }
+    true
+}
+
+priv fn entry_key(target: u64, origin: Origin) -> u64 {
+    let kind: u64 = match origin { .Production => 0, .Test => 1, .Unknown => 2 }
+    target * 3 + kind
+}
+
+priv fn remember_step(mut g: Provenance, edge: Step) {
+    let next = g.steps.len()
+    if edge.source == std.u64.MAX {
+        let key = entry_key(edge.target, edge.origin)
+        if g.starts.contains(key) { return }
+        g.starts.insert(key, next)
+    } else {
+        g.outgoing.push_entry(edge.source, next)
+        if !g.incoming.contains(edge.target) { g.incoming.insert(edge.target, next) }
+    }
+    g.steps.push(edge)
+}
+
+priv fn caller_step(c: Caller, line: u64) -> Step {
+    let s = Step { file: c.file, line: line, label: c.label, source: c.source }
+    if !c.tests.is_empty() {
+        s.label = c.tests[c.tests.len() - 1].label
+        s.origin = .Test
+        s.source = std.u64.MAX
+    } else if c.test_file { s.origin = .Test }
+    s
+}
+
+priv fn remember_name(mut g: Provenance, name: str, site: Step) {
+    let target = if g.base.local { g.base.names.get_str(name) ?? std.u64.MAX }
+        else { node_for(mut g.base, name) }
+    if target == std.u64.MAX { return }
+    let edge = site
+    edge.target = target
+    remember_step(mut g, edge)
+}
+
+priv fn string_key(raw: str) -> Option<str> {
+    if raw.len() < 2 { return .None }
+    if raw.byte(0) == '`' && raw.byte(raw.len() - 1) == '`' {
+        if raw.contains("\\") || raw.contains("{") { return .None }
+        return .Some(raw[1..raw.len() - 1].clone())
+    }
+    // Blood and Rust raw strings may have any number of paired hashes.
+    if raw.starts_with("r") {
+        let hashes: u64 = 0
+        while at(raw, hashes + 1) == '#' { hashes += 1 }
+        if raw.len() < 3 + hashes * 2 || at(raw, hashes + 1) != '"' { return .None }
+        return .Some(raw[hashes + 2..raw.len() - hashes - 1].clone())
+    }
+    quoted_text(raw)
+}
+
+priv fn known_key(t: Vec<Token>, i: u64) -> bool {
+    if !paired(t, i) || t[i].mate != i + 2 { return false }
+    if !(t[i + 1].kind is .Literal) { return false }
+    let raw = t[i + 1].text
+    std.text.is_ascii_digit(at(raw, 0)) || string_key(raw).is_some()
+}
+
+priv fn dynamic_access(t: Vec<Token>, i: u64) -> bool {
+    match t[i].text {
+        "eval" | "Function" => word(t, i + 1) == "(",
+        "window" | "global" | "globalThis" | "registry" =>
+            word(t, i + 1) == "[" && !known_key(t, i + 1),
+        _ => false,
+    }
+}
+
+priv fn uncertain_name(mut g: Provenance, raw: str, file: u64, line: u64) {
+    let .Some(name) = string_key(raw) else { return }
+    if name.is_empty() || !id_start(name.byte(0)) { return }
+    for i in 1..name.len() {
+        if !id_part(name.byte(i)) { return }
+    }
+    let label = g.labels.ensure_str("Possible name lookup in a string", 0)
+    remember_name(mut g, name, Step { file: file, line: line, origin: .Unknown, label: label })
+}
+
+priv fn record_reference(mut g: Provenance, cursor: Caller, t: Vec<Token>, i: u64, qualifier: str, web: bool) {
+    if web && g.dynamic.is_none() && dynamic_access(t, i) {
+        let label = g.labels.ensure_str("Unresolved dynamic lookup", 0)
+        g.dynamic = .Some(Step { file: cursor.file, line: t[i].line, origin: .Unknown, label: label })
+    }
+    if t[i].kind is .Literal {
+        uncertain_name(mut g, t[i].text, cursor.file, t[i].line)
+    } else if local_reference(t, i, qualifier) {
+        let site = caller_step(cursor, t[i].line)
+        remember_name(mut g, t[i].text, site)
+    } else if t[i].kind is .Markup {
+        let site = caller_step(cursor, t[i].line)
+        for name in component_names(t[i].text) { remember_name(mut g, name, site) }
+    }
+}
+
+priv fn collect_edges(mut g: Provenance, file: u64, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
+    let targets = top_level(mut g.base, path, t, scopes, lang)
+    if g.base.local && targets.is_empty() { return }
+    let _ = g.labels.ensure_str("module entry", 0)
+    let cursor = Caller {
+        file: file, test_file: test_file(path),
+        candidates: move targets, regions: test_regions(t, lang),
+    }
+    let qualifier = namespace_tail(t)
+    for i in 0..t.len() {
+        active_tests(mut g, mut cursor, i)
+        if !cursor.tests.is_empty() && cursor.tests[cursor.tests.len() - 1].title_at == i { continue }
+        active_function(mut g, mut cursor, scopes, i)
+        if active_target(mut g, mut cursor, i) { continue }
+        record_reference(mut g, cursor, t, i, qualifier, is_web(lang))
+    }
+}
+
+priv fn collect_prune(mut idx: PruneIndex, report: Report, path: str, t: Vec<Token>, scopes: Vec<Scope>, lang: Language) {
+    if is_web(lang) && report.checks.unused_imports {
+        for i in 0..t.len() {
+            if t[i].text == "eval" && word(t, i + 1) == "(" {
+                idx.evaluated.insert_str_view(path, t[i].line)
+                break
+            }
+        }
+    }
+    if !report.checks.dead_code { return }
+    let local = is_web(lang) && module_scope(t, path)
+    let domain = if local { "module/${path}" } else { shared_domain(t, lang) }
+    let k = idx.groups.ensure_str(domain, 0)
+    if k == idx.graphs.len() { idx.graphs.push(Provenance { base: Graph { local: local } }) }
+    collect_edges(mut idx.graphs[k], report.files.len(), path, t, scopes, lang)
+}
+

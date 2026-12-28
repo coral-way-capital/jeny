@@ -1,0 +1,88 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct ModuleLink {
+    path: str,
+    line: u64,
+}
+
+@derive(std.Json)
+priv struct ModuleReport {
+    path: str,
+    fan_in: u64,
+    fan_out: u64,
+    depth: u64,
+    component_size: u64,
+    unresolved: u64,
+    imports: Vec<ModuleLink> = [],
+}
+
+priv fn boundary_path(path: str, rule: str) -> bool {
+    let prefix = pattern_text(rule)
+    if prefix.contains("*") { return glob_path(prefix, path) }
+    path == prefix || path.starts_with("${prefix}/")
+}
+
+priv fn boundary_check(mut out: Vec<Insight>, cfg: ProjectConfig, file: str, target: str, line: u64) {
+    for b in cfg.boundaries {
+        if !boundary_path(file, b.from) || !boundary_path(target, b.to) { continue }
+        out.push(Insight {
+            rule: "boundary-violation", location: at_line(file, line),
+            symbol: target.clone(), reason: "Import of ${target} crosses the configured boundary ${b.from} -> ${b.to}.",
+        })
+        return
+    }
+}
+
+priv fn graph_findings(mut out: Vec<Insight>, g: ModuleGraph, c: Components, cfg: ProjectConfig) {
+    for k in 0..c.members.len() {
+        let root = c.members[k][0]
+        if c.members[k].len() == 1 && !g.seen.contains("${root}/${root}") { continue }
+        if cycle_finding(g, c, k) is .Some(row) { out.push(row.clone()) }
+    }
+    if cfg.boundaries.is_empty() { return }
+    for v in g.nodes {
+        for e in v.edges { boundary_check(mut out, cfg, v.path, g.nodes[e.target].path, e.line) }
+    }
+}
+
+priv fn coupling(a: Analysis) -> Outcome {
+    let result = outcome(a.report, "coupling")
+    result.modules = .Some([])
+    let modules: Vec<ModuleReport> = []
+    if !result.warnings.is_empty() { return result }
+    let g = module_graph(a)
+    let c = components(g)
+    graph_findings(mut result.findings, g, c, a.facts.config)
+    for i in 0..g.nodes.len() {
+        let v = g.nodes[i]
+        let k = c.owner[i]
+        let row = ModuleReport {
+            path: v.path.clone(), fan_in: v.incoming.len(), fan_out: v.edges.len(),
+            depth: c.depth[k], component_size: c.members[k].len(), unresolved: v.unresolved,
+        }
+        for e in v.edges {
+            row.imports.push(ModuleLink { path: g.nodes[e.target].path.clone(), line: e.line })
+        }
+        modules.push(move row)
+    }
+    result.modules = .Some(move modules)
+    result
+}
+
+priv fn show_modules(mut text: str, result: Outcome, explain: bool) {
+    let .Some(modules) = result.modules else { return }
+    if modules.is_empty() { return }
+    text.push("\n   In   Out   Depth   Unresolved   File\n")
+    for m in modules {
+        std.text.push_u64_pad_start(mut text, m.fan_in, 5, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut text, m.fan_out, 6, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut text, m.depth, 8, std.text.Char(' '))
+        std.text.push_u64_pad_start(mut text, m.unresolved, 13, std.text.Char(' '))
+        text.push("   ${printable(m.path)}\n")
+        if explain {
+            for link in m.imports { text.push("       L${link.line} -> ${printable(link.path)}\n") }
+        }
+    }
+}
+

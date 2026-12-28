@@ -1,0 +1,243 @@
+namespace jeny
+
+// Each command keeps only the additional facts that it needs. Scan and
+// check retain their original JSON schema and release the indexes as usual.
+priv struct Analysis {
+    report: Report,
+    facts: Facts,
+}
+
+priv struct Facts {
+    drift: DriftIndex = DriftIndex {},
+    links: ImportTable = ImportTable {},
+    config: ProjectConfig = ProjectConfig {},
+    git: Option<GitSources> = .None,
+    command: Command = .Scan,
+    capture: bool = false,
+    rank_edits: bool = false,
+    token_digests: Map<str, [u8; 32]> = Map.new(),
+    normalized: Map<str, [u8; 32]> = Map.new(),
+    snapshots: Map<str, [u8; 32]> = Map.new(),
+    reuse: ReuseIndex = ReuseIndex {},
+    review: ReviewIndex = ReviewIndex {},
+    prune: PruneIndex = PruneIndex {},
+}
+
+@derive(std.Json)
+priv struct Evidence {
+    role: str,
+    location: Location,
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct Insight {
+    @std.Json(omit_empty: true)
+    similarity_percent: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    delegation: str = "",
+    rule: str,
+    location: Location,
+    reason: str,
+    @std.Json(omit_empty: true)
+    symbol: str = "",
+    @std.Json(omit_empty: true)
+    side: str = "",
+    @std.Json(omit_empty: true)
+    before: str = "",
+    @std.Json(omit_empty: true)
+    after: str = "",
+    @std.Json(omit_empty: true)
+    examples: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    evidence: Vec<Evidence> = [],
+    @std.Json(omit_empty: true)
+    addresses: Vec<u64> = [],
+    @std.Json(omit_empty: true)
+    estimated_lines_saved: Option<u64> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct Totals {
+    files: u64,
+    functions: u64,
+    findings: u64 = 0,
+    warnings: u64 = 0,
+    kept: u64 = 0,
+    unmatched: u64 = 0,
+    uncertain: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Outcome {
+    @std.Json(omit_empty: true)
+    tasks: Option<Vec<Task>> = .None,
+    @std.Json(omit_empty: true)
+    available: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    skipped: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    agent: str = "",
+    @std.Json(omit_empty: true)
+    hotspots: Option<Vec<Hotspot>> = .None,
+    @std.Json(omit_empty: true)
+    days: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    effectiveness: Option<Effectiveness> = .None,
+    @std.Json(omit_empty: true)
+    modules: Option<Vec<ModuleReport>> = .None,
+    @std.Json(omit_empty: true)
+    git: Option<GitInfo> = .None,
+    @std.Json(omit_empty: true)
+    ai: Option<AiReport> = .None,
+    version: str,
+    command: str,
+    root: str,
+    @std.Json(omit_empty: true)
+    before_root: str = "",
+    limits: Limits,
+    checks: Checks,
+    duplicates_enabled: bool,
+    summary: Totals,
+    findings: Vec<Insight> = [],
+    warnings: Vec<Notice> = [],
+    @std.Json(omit_empty: true)
+    kept: Vec<Insight> = [],
+    @std.Json(omit_empty: true)
+    unmatched: Vec<Insight> = [],
+    @std.Json(omit_empty: true)
+    uncertain: Vec<Insight> = [],
+    @std.Json(omit_empty: true)
+    source_findings: Vec<Finding> = [],
+    @std.Json(omit_empty: true)
+    files: Vec<FileReport> = [],
+}
+
+priv fn outcome(report: Report, name: str) -> Outcome {
+    Outcome {
+        version: report.version.clone(), command: name.clone(), root: report.root.clone(),
+        limits: report.limits.clone(), checks: report.checks, duplicates_enabled: report.duplicates_enabled,
+        summary: Totals { files: report.summary.files, functions: report.summary.functions },
+        warnings: report.warnings.clone(),
+    }
+}
+
+priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
+    result.summary.uncertain = result.uncertain.len()
+    result.summary.unmatched = result.unmatched.len()
+    result.summary.findings = result.findings.len()
+    result.summary.warnings = result.warnings.len()
+    if opts.functions { result.files = std.mem.take(mut report.files) }
+    if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
+}
+
+priv fn at_line(path: str, line: u64) -> Location {
+    Location { path: path.clone(), line: line, end_line: line }
+}
+
+priv fn cite(mut advice: Insight, role: str, loc: Location, detail: str) {
+    advice.evidence.push(Evidence { role: role.clone(), location: loc.clone(), detail: detail.clone() })
+}
+
+priv fn counted(number: u64, word: str) -> str {
+    if number == 1 { "1 ${word}" } else { "${number} ${word}s" }
+}
+
+priv fn show_details(mut out: str, row: Insight) {
+    if !row.before.is_empty() || !row.after.is_empty() {
+        out.push("    ${printable(row.before)}  ->  ${printable(row.after)}\n")
+    }
+    if !row.examples.is_empty() { out.push("    Test inputs    ${printable(std.text.join(row.examples, ", "))}\n") }
+    if row.estimated_lines_saved is .Some(lines) {
+        out.push("    Estimated saving    ${counted(lines, "code line")}\n")
+    }
+}
+
+priv fn show_insight(mut out: str, row: Insight, explain: bool) {
+    out.push("  ${row.rule}   ${show_location(row.location)}")
+    if !row.side.is_empty() { out.push(" (${row.side})") }
+    if !row.symbol.is_empty() { out.push("   ${printable(row.symbol)}") }
+    out.push("\n    ${printable(row.reason)}\n")
+    show_details(mut out, row)
+    if explain && !row.addresses.is_empty() {
+        out.push("    Source findings addressed    ${row.addresses.len()}\n")
+    }
+    for e in row.evidence {
+        if explain { out.push("    ${e.role}   ${show_location(e.location)}  ${printable(e.detail)}\n") }
+        else if e.role == "other copy" || e.role == "definition" {
+            out.push("    ${e.role}   ${show_location(e.location)}\n")
+        }
+    }
+}
+
+priv fn show_context(mut out: str, result: Outcome, explain: bool) {
+    if !result.unmatched.is_empty() {
+        out.push("\n${result.unmatched.len()} unmatched functions or groups. No behavior comparison for these items.\n")
+        if explain {
+            for row in result.unmatched { show_insight(mut out, row, true) }
+        }
+    }
+    if !result.uncertain.is_empty() {
+        out.push("\nUncertain callers\n")
+        for row in result.uncertain { show_insight(mut out, row, explain) }
+    }
+    if !result.kept.is_empty() {
+        out.push("\nReachable from production\n")
+        for row in result.kept { show_insight(mut out, row, true) }
+    }
+}
+
+priv fn show_ranked(mut out: str, result: Outcome, explain: bool) {
+    for i in 0..result.findings.len() {
+        out.push("\n")
+        if result.command == "improve" { out.push("${i + 1}.") }
+        show_insight(mut out, result.findings[i], explain)
+    }
+}
+
+priv fn show_root(mut out: str, result: Outcome, explain: bool) {
+    if result.git is .Some(info) {
+        show_git(mut out, info, explain)
+    } else {
+        if !result.before_root.is_empty() { out.push("${printable(result.before_root)}  ->  ") }
+        out.push("${printable(result.root)}\n")
+    }
+}
+
+priv fn show_outcome(result: Outcome, explain: bool) -> str {
+    let out = "Jeny ${result.version}  |  ${result.command}  |  Read-only\n"
+    show_root(mut out, result, explain)
+    for file in result.files { show_functions(mut out, file) }
+    for w in result.warnings {
+        out.push("  warning   ${printable(w.path)}  ${printable(w.message)}\n")
+    }
+    if !result.warnings.is_empty() && result.command != "improve" {
+        out.push("Incomplete input. Withholding ${result.command} results.\n")
+    }
+    show_tasks(mut out, result)
+    show_work(mut out, result)
+    show_hotspots(mut out, result)
+    show_modules(mut out, result, explain)
+    show_ranked(mut out, result, explain)
+    show_context(mut out, result, explain)
+    if result.ai is .Some(ai) { out.push(show_ai(ai)) }
+    let s = result.summary
+    if result.command == "prune" && result.warnings.is_empty() && result.checks.dead_code {
+        out.push("\n${s.kept} reachable from production   ${s.uncertain} uncertain\n")
+    }
+    out.push("\n${counted(s.files, "file")}   ${counted(s.functions, "function")}   ${counted(s.findings, "finding")}   ${counted(s.warnings, "warning")}\n")
+    out
+}
+
+priv fn emit_outcome(result: Outcome, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.json {
+        write_json(std.json.encode(result))?
+    } else { std.sys.Stdio.write_out(show_outcome(result, opts.explain))? }
+    if !result.warnings.is_empty() { return 2 }
+    if opts.fail_on_findings {
+        if !result.findings.is_empty() { return 1 }
+        if result.tasks is .Some(rows) && !rows.is_empty() { return 1 }
+    }
+    0
+}
+

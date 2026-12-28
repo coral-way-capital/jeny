@@ -1,0 +1,159 @@
+namespace jeny
+
+// Re-read only paths from the scanner's file list. A changed or replaced
+// file is not evidence for an earlier scan. Never take a path from the LLM.
+priv fn selected_text(a: Analysis, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if a.facts.git is .Some(git) { return git_excerpt(git, path) }
+    let full = std.path.join(a.report.root, path)
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full, 4194304) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn snapshot_text(a: Analysis, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(digest) = a.facts.snapshots.get_view(path) else { return .None }
+    let .Some(text) = selected_text(a, path) else { return .None }
+    if std.hash.blake3(text) != digest { return .None }
+    // Match the lexer's line numbers for LF, CRLF and classic CR files.
+    if text.contains("\r") {
+        let lf = std.text.replace(text, "\r\n", "\n")
+        return .Some(std.text.replace(lf, "\r", "\n"))
+    }
+    .Some(text.clone())
+}
+
+priv fn clipped(text: str, size: u64) -> str {
+    if text.len() <= size { return text.clone() }
+    let end = std.text.floor_char_boundary(text, size)
+    text[0..end].clone()
+}
+
+priv fn short_fact(rule: str, name: str, reason: str) -> str {
+    clipped("${rule} ${name} ${reason}", 200)
+}
+
+priv fn already_in(packet: AiPacket, path: str, side: str, line: u64) -> bool {
+    for sample in packet.evidence {
+        if sample.path != path || sample.side != side { continue }
+        if line >= sample.first && line <= sample.last { return true }
+    }
+    false
+}
+
+// Index only this window. Even a source with millions of short lines
+// needs no per-line array and no extra copies of the rest of the file.
+priv fn line_start(source: str, line: u64) -> u64 {
+    let offset: u64 = 0
+    let next: u64 = 1
+    while offset < source.len() && next < line {
+        let end = std.bytes.find_byte(source, offset, source.len(), '\n')
+        if end == source.len() { return end }
+        offset = end + 1
+        next += 1
+    }
+    offset
+}
+
+priv fn append_lines(mut item: AiSnippet, source: str) -> bool {
+    let offset = line_start(source, item.first)
+    let shortened = item.first > 1
+    for line in item.first..item.first + 22 {
+        if offset >= source.len() { break }
+        let end = std.bytes.find_byte(source, offset, source.len(), '\n')
+        let limit = std.text.floor_char_boundary(source, std.num.min(offset + 260, end))
+        let text = source[offset..limit]
+        if text.len() < end - offset { shortened = true }
+        let row = "${line} ${text}"
+        if item.code.len() + row.len() + 1 > 1080 { return true }
+        if !item.code.is_empty() { item.code.push("\n") }
+        item.code.push(row)
+        item.last = line
+        offset = end + 1
+    }
+    shortened || offset < source.len()
+}
+
+priv fn add_excerpt(mut packet: AiPacket, path: str, side: str, focus: str, line: u64, source: str) {
+    if source.is_empty() { return }
+    if packet.evidence.len() >= 6 || path.len() > 512 { packet.limited = true; return }
+    let count = std.bytes.count_byte(source, '\n')
+    if !source.ends_with("\n") { count += 1 }
+    let anchor = std.num.max(1u64, std.num.min(count, line))
+    if already_in(packet, path, side, anchor) { return }
+    let start = if anchor > 4 { anchor - 3 } else { 1u64 }
+    let item = AiSnippet {
+        id: packet.evidence.len() + 1, path: path.clone(), side: side.clone(),
+        first: start, last: start, focus: focus.clone(), code: "",
+    }
+    if append_lines(mut item, source) { packet.limited = true }
+    // Bound the serialized evidence, including quotes and control escapes.
+    if chat_data(packet).len() + escape_delimiters(std.json.encode(item)).len() + 1 > 7300 {
+        packet.limited = true
+        return
+    }
+    packet.evidence.push(move item)
+}
+
+priv fn add_location(mut packet: AiPacket, a: Analysis, loc: Location, focus: str, mut reads: u64) needs { std.sys.Fs, std.sys.Process } {
+    if already_in(packet, loc.path, "source", loc.line) { return }
+    if packet.evidence.len() >= 6 || reads >= 12 { packet.limited = true; return }
+    reads += 1
+    let .Some(source) = snapshot_text(a, loc.path) else { packet.limited = true; return }
+    add_excerpt(mut packet, loc.path, "source", focus, loc.line, source)
+}
+
+priv fn sample_file(mut packet: AiPacket, a: Analysis) needs { std.sys.Fs, std.sys.Process } {
+    if !packet.evidence.is_empty() { return }
+    if a.report.files.len() > 1 { packet.limited = true }
+    for file in a.report.files {
+        if file.code_lines == 0 { continue }
+        let line = if file.functions.is_empty() { 1u64 } else { file.functions[0].line }
+        let reads: u64 = 0
+        add_location(mut packet, a, at_line(file.path, line), "Sample from a file with no selected findings", mut reads)
+        return
+    }
+}
+
+priv fn scan_packet(a: Analysis, opts: Options) -> AiPacket needs { std.sys.Fs, std.sys.Process } {
+    let name = if opts.command is .Check { "check" } else if opts.explain { "explain" } else { "scan" }
+    let packet = AiPacket { command: name, intent: opts.ai.intent.clone() }
+    let reads: u64 = 0
+    for f in a.report.findings {
+        let label = if f.symbol.is_empty() { f.function.clone() } else { f.symbol.clone() }
+        let why = if metric_rule(f.rule) { "${f.value} (limit ${f.threshold})" } else { f.reason.clone() }
+        add_location(mut packet, a, f.location, short_fact(f.rule, label, why), mut reads)
+        if f.original is .Some(other) { add_location(mut packet, a, other, "Matching copy", mut reads) }
+        if reads >= 12 || packet.evidence.len() >= 6 { packet.limited = true; break }
+    }
+    sample_file(mut packet, a)
+    packet
+}
+
+priv fn advice_packet(a: Analysis, result: Outcome, ai: AiOptions) -> AiPacket needs { std.sys.Fs, std.sys.Process } {
+    let packet = AiPacket { command: result.command.clone(), intent: ai.intent.clone() }
+    let reads: u64 = 0
+    for row in result.findings {
+        add_location(mut packet, a, row.location, short_fact(row.rule, row.symbol, row.reason), mut reads)
+        for link in row.evidence {
+            add_location(mut packet, a, link.location, short_fact(link.role, row.symbol, link.detail), mut reads)
+        }
+        if reads >= 12 || packet.evidence.len() >= 6 { packet.limited = true; break }
+    }
+    for item in result.uncertain {
+        if reads >= 12 || packet.evidence.len() >= 6 { packet.limited = true; break }
+        add_location(mut packet, a, item.location, short_fact("uncertain", item.symbol, item.reason), mut reads)
+    }
+    if !(result.command == "prune" && packet.evidence.is_empty()) { sample_file(mut packet, a) }
+    packet
+}
+
+test "a numbered source window is bounded and includes the selected line" {
+    let p = AiPacket { command: "review" }
+    let lines = std.text.repeat("let i = 42\n", 120)
+    add_excerpt(mut p, "sample.blood", "after", "updated assignment", 59, lines)
+    add_excerpt(mut p, "sample.blood", "after", "related", 60, lines)
+    assert p.evidence.len() == 1 && p.limited
+    assert p.evidence[0].code.contains("59 let i = 42")
+    assert clipped("aé", 2) == "a"
+}
+

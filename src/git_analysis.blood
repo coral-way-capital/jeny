@@ -1,0 +1,120 @@
+namespace jeny
+
+// Keep only IDs for optional AI excerpts. An index/commit snapshot must
+// never fall back to a file of the same name on disk.
+priv struct GitSources {
+    repo: GitRepo,
+    tree: GitTree,
+}
+
+priv struct GitPair {
+    info: GitInfo,
+    before: Analysis,
+    after: Analysis,
+}
+
+// A text file checked out as CRLF can be clean against an LF Git blob.
+// Use the same normalization for the scan digest and the later AI re-read.
+priv fn git_source(text: str) -> str {
+    if text.contains("\r\n") { return std.text.replace(text, "\r\n", "\n") }
+    text.clone()
+}
+
+priv fn git_excerpt(source: GitSources, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(id) = source.tree.files.get_view(path) else { return .None }
+    if id == "disk" {
+        let .Ok(local) = try local_text(source.repo.root, path, 4194304) else { return .None }
+        let .Some(code) = local else { return .None }
+        return .Some(git_source(code))
+    }
+    let .Ok(out) = try git_run(source.repo, ["cat-file", "blob", id.to_owned()], 4194304) else { return .None }
+    if out.code != 0 { return .None }
+    .Some(git_source(out.text))
+}
+
+priv fn git_ignores(mut child: std.sys.IoChild, root: str, tree: GitTree, mut patterns: ProjectConfig) needs { std.sys.Fs } fails { GitIssue } {
+    for name in project_files() {
+        let .Some(id) = tree.files.get_view(name) else { continue }
+        let .Some(text) = git_text(mut child, root, name, id, 65536)? else { continue }
+        if name == ".jenyignore" { append_exclusions(mut patterns.ignore, text); continue }
+        let .Some(cfg) = project_config(text) else { fail git_issue("${name}  ${config_message()}") }
+        merge_project(mut patterns, cfg)
+    }
+}
+
+// Use the union so neither snapshot can expose a file the other excludes.
+priv fn git_patterns(mut child: std.sys.IoChild, root: str, opts: Options, old: GitTree, new: GitTree) -> ProjectConfig needs { std.sys.Fs } fails { GitIssue } {
+    let skip = ProjectConfig { ignore: opts.excludes.clone() }
+    git_ignores(mut child, root, old, mut skip)?
+    git_ignores(mut child, root, new, mut skip)?
+    skip
+}
+
+priv fn git_scan(repo: GitRepo, mut child: std.sys.IoChild, move tree: GitTree, opts: Options, skip: ProjectConfig) -> Analysis needs { std.sys.Fs } fails { GitIssue } {
+    let report = empty_report(opts)
+    report.root = repo.root.clone()
+    let corpus = start_corpus(report, opts)
+    corpus.facts.config = skip.clone()
+    let paths = tree.files.keys()
+    paths.sort()
+    for path in paths {
+        if git_excluded(path, skip.ignore) { continue }
+        let .Some(lang) = language(path) else { continue }
+        let .Some(id) = tree.files.get_view(path) else { continue }
+        let .Some(code) = git_text(mut child, repo.root, path, id, 4194304)? else { continue }
+        analyze(mut report, mut corpus, path, lang, git_source(code))
+    }
+    // An empty side is valid for an initial commit or a complete deletion.
+    finish_analysis(mut report, mut corpus, opts)
+    if wants_ai(opts.ai) || opts.command is .Verify {
+        corpus.facts.git = .Some(GitSources { repo: repo.clone(), tree: move tree })
+    }
+    Analysis { report: move report, facts: move corpus.facts }
+}
+
+priv fn git_changes(mut info: GitInfo, a: Analysis, b: Analysis) {
+    for file in b.report.files {
+        let path = file.path
+        let .Some(now) = b.facts.snapshots.get_view(path) else { continue }
+        if a.facts.snapshots.get_view(path) is .Some(old) {
+            if old == now { continue }
+            info.changes.push(GitChange { path: path.clone(), status: "modified" })
+        } else { info.changes.push(GitChange { path: path.clone(), status: "added" }) }
+    }
+    for file in a.report.files {
+        if b.facts.snapshots.contains(file.path) { continue }
+        info.changes.push(GitChange { path: file.path.clone(), status: "deleted" })
+    }
+    info.changes.sort_by { x, y => std.text.cmp(x.path, y.path) }
+}
+
+priv fn finish_batch(mut child: std.sys.IoChild) needs { std.sys.Process } fails { GitIssue } {
+    child.close_stdin()
+    if (try child.wait_within(5000000000)) is .Ok(.Some(.Code(0))) { return }
+    fail git_issue("Git object reader did not exit successfully.")
+}
+
+priv fn git_pair(opts: Options) -> GitPair needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } {
+    let repo = git_repository()?
+    let info = git_info(repo, opts.git)?
+    let old = committed_files(repo, info.base_commit)?
+    let new = target_files(repo, info, old)?
+    std.sys.Process.ignore_sigpipe()
+    let child = git_child(repo, ["cat-file", "--batch"], .Pipe)?
+    defer std.sys.IoChild.abort(move child)
+    let skip = git_patterns(mut child, repo.root, opts, old, new)?
+    let a = git_scan(repo, mut child, move old, opts, skip)?
+    let b = git_scan(repo, mut child, move new, opts, skip)?
+    finish_batch(mut child)?
+    git_changes(mut info, a, b)
+    GitPair { info: move info, before: move a, after: move b }
+}
+
+priv fn show_git(mut out: str, info: GitInfo, explain: bool) {
+    out.push("Git   ${printable(info.base)}  ->  ${info.target}\n")
+    out.push("${printable(info.repository)}\n")
+    if info.changes.is_empty() { out.push("No supported source changes.\n"); return }
+    out.push("${counted(info.changes.len(), "changed source file")}\n")
+    if !explain { return }
+    for item in info.changes { out.push("  ${item.status}   ${printable(item.path)}\n") }
+}

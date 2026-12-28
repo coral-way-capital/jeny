@@ -1,0 +1,94 @@
+namespace jeny
+
+// Resolve symbolic names once. All later tree and blob reads use object IDs
+// so branch movement cannot silently change one of the selected commits.
+@derive(std.Json)
+priv struct GitInfo {
+    mode: str,
+    repository: str,
+    base: str,
+    target: str,
+    @std.Json(omit_empty: true)
+    base_commit: str = "",
+    @std.Json(omit_empty: true)
+    target_commit: str = "",
+    changes: Vec<GitChange> = [],
+}
+
+@derive(std.Json)
+priv struct GitChange {
+    path: str,
+    status: str,
+}
+
+priv fn object_id(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 { return false }
+    for c in value.chars() {
+        if c >= '0' && c <= '9' { continue }
+        if c < 'a' || c > 'f' { return false }
+    }
+    true
+}
+
+priv fn no_initial_commit(repo: GitRepo) -> bool needs { std.sys.Process } fails { GitIssue } {
+    let head = git_run(repo, ["symbolic-ref", "-q", "HEAD"], 65536)?
+    if head.code != 0 || !head.text.starts_with("refs/heads/") { return false }
+    let refname = head.text.trim()
+    let found = git_run(repo, ["show-ref", "--verify", "--quiet", "--", refname.clone()], 1024)?
+    found.code == 1
+}
+
+priv fn resolve_revision(repo: GitRepo, name: str, allow_empty: bool) -> str needs { std.sys.Process } fails { GitIssue } {
+    let args: Vec<str> = ["rev-parse", "--verify", "--quiet", "--end-of-options", "${name}^{commit}"]
+    let ref = git_run(repo, args, 65536)?
+    if ref.code == 0 && object_id(ref.text.trim()) { return ref.text.trim() }
+    if allow_empty && ref.code == 1 && no_initial_commit(repo)? { return "" }
+    fail git_issue("Cannot resolve Git revision '${name}' to a local commit.")
+}
+
+priv fn full_history(repo: GitRepo) -> bool needs { std.sys.Process } fails { GitIssue } {
+    let shallow = git_run(repo, ["rev-parse", "--is-shallow-repository"], 64)?
+    shallow.code == 0 && shallow.text.trim() == "false"
+}
+
+priv fn first_parent(repo: GitRepo, oid: str) -> str needs { std.sys.Process } fails { GitIssue } {
+    let history = git_run(repo, ["rev-list", "--parents", "-n1", oid.clone(), "--"], 1048576)?
+    let fields = history.text.trim().split(" ")
+    if history.code != 0 || (fields.get(0) ?? "") != oid {
+        fail git_issue("Cannot read the latest commit's parents.")
+    }
+    let parent = fields.get(1) ?? ""
+    if object_id(parent) { return parent.clone() }
+    if fields.len() == 1 && full_history(repo)? { return "" }
+    fail git_issue("The first parent of HEAD is missing. A shallow clone needs more local history for --last.")
+}
+
+priv fn git_info(repo: GitRepo, selection: GitOptions) -> GitInfo needs { std.sys.Process } fails { GitIssue } {
+    let info = GitInfo { mode: "worktree", repository: repo.root.clone(), base: "HEAD", target: "working tree" }
+    if selection.mode is .Since {
+        info.mode = "since"
+        info.base = selection.revision.clone()
+        info.base_commit = resolve_revision(repo, selection.revision, false)?
+        return info
+    }
+    if selection.mode is .Last {
+        info.mode = "last"
+        info.target = "HEAD"
+        info.target_commit = resolve_revision(repo, "HEAD", false)?
+        info.base = "HEAD^1"
+        info.base_commit = first_parent(repo, info.target_commit)?
+    } else {
+        if selection.mode is .Staged { info.mode = "staged"; info.target = "index" }
+        info.base_commit = resolve_revision(repo, "HEAD", true)?
+    }
+    if info.base_commit.is_empty() { info.base = "empty tree" }
+    info
+}
+
+test "Git revision lookups require a single full object ID" {
+    assert object_id(std.text.repeat("da", 20))
+    assert object_id(std.text.repeat("4f", 32))
+    assert !object_id("main")
+    assert !object_id(std.text.repeat("a", 39))
+    assert !object_id(std.text.repeat("z", 40))
+}
