@@ -153,6 +153,49 @@ priv fn matching_task(a: Analysis, id: str) -> Option<Candidate> {
     .None
 }
 
+// Keep '..' intact since crossing a symlink can change its meaning.
+priv fn next_prefix(root: str) -> str {
+    let prefix = ""
+    if root.starts_with("/") { prefix.push("/") }
+    for part in root.split("/") {
+        if part.is_empty() || part == "." { continue }
+        prefix.push(part)
+        prefix.push("/")
+    }
+    prefix
+}
+
+// Discovery and project configuration already include the root in warnings.
+priv fn next_warnings(mut report: Report, first: u64) {
+    if first == report.warnings.len() { return }
+    let prefix = next_prefix(report.root)
+    for i in first..report.warnings.len() {
+        report.warnings[i].path = "${prefix}${report.warnings[i].path}"
+    }
+}
+
+priv fn next_files(mut result: Outcome) {
+    if result.files.is_empty() { return }
+    let prefix = next_prefix(result.root)
+    for i in 0..result.files.len() {
+        result.files[i].path = "${prefix}${result.files[i].path}"
+    }
+}
+
+// Prefix only the selected copies. Task IDs, editor input and verification
+// all depend on the scan-relative paths in the original candidates.
+priv fn next_finding(mut item: Task, prefix: str) -> Insight {
+    item.location.path = "${prefix}${item.location.path}"
+    for i in 0..item.evidence.len() {
+        item.evidence[i].location.path = "${prefix}${item.evidence[i].location.path}"
+    }
+    Insight {
+        id: item.id.clone(), rule: item.rule.clone(), location: item.location.clone(),
+        symbol: item.symbol.clone(), reason: item.goal.clone(), evidence: item.evidence.clone(),
+        delegation: item.delegation.clone(),
+    }
+}
+
 priv fn next_tasks(a: Analysis, opts: Options) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let result = outcome(a.report, "next")
     result.tasks = .Some([])
@@ -175,6 +218,8 @@ priv fn next_tasks(a: Analysis, opts: Options) -> Outcome needs { std.sys.Fs, st
         }
         for k in fit.picks { selected.push(queue[k].task.clone()) }
     }
+    let prefix = next_prefix(result.root)
+    for i in 0..selected.len() { result.findings.push(next_finding(mut selected[i], prefix)) }
     result.tasks = .Some(move selected)
     result
 }

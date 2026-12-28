@@ -66,6 +66,8 @@ priv struct Insight {
     type_only: Option<bool> = .None,
     @std.Json(omit_empty: true)
     runtime_cycle: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    id: str = "",
 }
 
 @derive(Copy, std.Json)
@@ -144,6 +146,7 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.findings = result.findings.len()
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
+    if opts.command is .Next { next_files(mut result) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
     filter_output(mut result, opts.filters)
 }
