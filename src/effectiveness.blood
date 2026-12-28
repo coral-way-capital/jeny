@@ -69,15 +69,40 @@ priv fn architecture_issues(a: Analysis, g: ModuleGraph) -> Vec<Insight> {
 }
 
 priv fn architecture_key(row: Insight) -> str {
+    // Moving a declaration or picking another shortest path does not
+    // create a dependency group. Paths cannot contain NUL.
+    if row.rule == "dependency-cycle" { return "cycle\u{0}${std.text.join(row.members, "\u{0}")}" }
     "${row.rule}\u{0}${row.location.path}\u{0}${row.symbol}\u{0}${row.reason}"
 }
 
-priv fn compare_architecture(mut out: Outcome, old: Vec<Insight>, new: Vec<Insight>) {
+// A component can split solely because edges disappeared. Report the
+// surviving cycles only when the comparison actually added a dependency.
+priv fn introduced_edge(row: Insight, left: ModuleGraph, a: Facts, b: Facts) -> Option<u64> {
+    let added: Option<u64> = .None
+    for i in 0..row.edges.len() {
+        let edge = row.edges[i]
+        if edge_exists(left, edge.from, edge.to) { continue }
+        if !same_content(edge.from, a, b) { return .Some(i) }
+        added = .Some(i)
+    }
+    added
+}
+
+priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGraph, right: ModuleGraph) {
+    let old = architecture_issues(a, left)
+    let new = architecture_issues(b, right)
     let earlier: Set<str> = Set.new()
     for f in old { let _ = earlier.insert(architecture_key(f)) }
     for f in new {
         if earlier.contains(architecture_key(f)) { continue }
         let row = f.clone()
+        if f.rule == "dependency-cycle" {
+            let .Some(i) = introduced_edge(f, left, a.facts, b.facts) else { continue }
+            let edge = f.edges[i]
+            row.location = at_line(edge.from, edge.line)
+            row.symbol = edge.to.clone()
+            row.reason = "Import of ${edge.to} joins a cycle. The shortest cycle is ${std.text.join(f.cycle, " -> ")}"
+        }
         row.rule = "new-${f.rule}"
         out.findings.push(move row)
     }
@@ -92,7 +117,7 @@ priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis) {
     report.redistributed = report.after.max_complexity < report.before.max_complexity &&
         report.after.decisions >= report.before.decisions && report.after.functions > report.before.functions
     out.effectiveness = .Some(report)
-    compare_architecture(mut out, architecture_issues(a, left), architecture_issues(b, right))
+    compare_architecture(mut out, a, b, left, right)
 }
 
 priv fn show_work(mut text: str, o: Outcome) {

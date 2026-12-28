@@ -5,6 +5,7 @@ priv struct ImportSite {
     target: str,
     line: u64,
     lang: Language,
+    info: ImportInfo = ImportInfo {},
 }
 
 priv struct ImportTable {
@@ -12,12 +13,12 @@ priv struct ImportTable {
     blood: Map<str, str> = Map.new(),
 }
 
-priv fn import_site(mut links: ImportTable, file: str, target: str, line: u64, lang: Language) {
-    links.sites.push(ImportSite { file: file.clone(), target: target.clone(), line: line, lang: lang })
+priv fn import_site(mut links: ImportTable, file: str, target: str, line: u64, lang: Language, move info: ImportInfo) {
+    links.sites.push(ImportSite { file: file.clone(), target: target.clone(), line: line, lang: lang, info: move info })
 }
 
 priv fn web_specifier(t: Vec<Token>, i: u64) -> Option<str> {
-    if before(t, i) == "." { return .None }
+    if before(t, i) == "." || before(t, i) == "?." { return .None }
     let k = match word(t, i) {
         "import" if word(t, i + 1) == "(" => i + 2,
         "require" if word(t, i + 1) == "(" && t[i].previous == 0 => i + 2,
@@ -29,19 +30,25 @@ priv fn web_specifier(t: Vec<Token>, i: u64) -> Option<str> {
 
 priv fn web_literal(t: Vec<Token>, k: u64) -> Option<str> {
     if k >= t.len() || !(t[k].kind is .Literal) { return .None }
-    if before(t, k) == "(" && word(t, k + 1) != ")" { return .None }
-    quoted_text(t[k].text)
+    let raw = t[k].text
+    if before(t, k) == "(" {
+        // Reject computed targets. A second argument can supply import attributes.
+        if word(t, k + 1) != ")" && word(t, k + 1) != "," { return .None }
+        if raw.len() >= 2 && raw.starts_with("`") && raw.ends_with("`") && !raw.contains("\\") {
+            return .Some(raw[1..raw.len() - 1].clone())
+        }
+    }
+    quoted_text(raw)
 }
 
 priv fn web_links(mut links: ImportTable, file: str, t: Vec<Token>) {
     let base = std.path.parent(file) ?? ""
     for i in 0..t.len() {
         let .Some(name) = web_specifier(t, i) else { continue }
-        if name.starts_with("./") || name.starts_with("../") {
-            import_site(mut links, file, std.path.normalize(std.path.join(base, name)), t[i].line, .TypeScript)
-        } else if name.starts_with("@/") {
-            import_site(mut links, file, name, t[i].line, .TypeScript)
-        }
+        let local = name.starts_with("./") || name.starts_with("../")
+        if !local && !name.starts_with("@/") { continue }
+        let target = if local { std.path.normalize(std.path.join(base, name)) } else { name.clone() }
+        import_site(mut links, file, target, t[i].line, .TypeScript, web_import_info(t, i))
     }
 }
 
@@ -61,7 +68,7 @@ priv fn blood_links(mut links: ImportTable, file: str, t: Vec<Token>, scopes: Ve
         let key = "${ns}.${t[i].text}"
         if seen.contains(key) { continue }
         let _ = seen.insert(key.clone())
-        import_site(mut links, file, key, t[i].line, .Blood)
+        import_site(mut links, file, key, t[i].line, .Blood, ImportInfo { names: [t[i].text.clone()] })
     }
 }
 
@@ -96,18 +103,24 @@ priv fn rust_target(file: str, t: Vec<Token>, first: u64) -> str {
     path
 }
 
+priv fn rust_site(mut links: ImportTable, file: str, t: Vec<Token>, keyword: u64, first: u64) {
+    let target = rust_target(file, t, first)
+    let names = rust_import_names(t, keyword, target)
+    import_site(mut links, file, target, t[keyword].line, .Rust, ImportInfo { names: move names })
+}
+
 priv fn rust_links(mut links: ImportTable, file: str, t: Vec<Token>) {
     for i in 0..t.len() {
         match t[i].text {
             "mod" if word(t, i + 2) == ";" => {},
             "use" if identifier_at(t, i + 1) => {},
             "crate" | "super" | "self" if word(t, i + 1) == "::" && before(t, i) != "use" => {
-                import_site(mut links, file, rust_target(file, t, i), t[i].line, .Rust)
+                rust_site(mut links, file, t, i, i)
                 continue
             },
             _ => continue,
         }
-        import_site(mut links, file, rust_target(file, t, i + 1), t[i].line, .Rust)
+        rust_site(mut links, file, t, i, i + 1)
     }
 }
 

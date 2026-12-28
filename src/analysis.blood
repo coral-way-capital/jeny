@@ -56,6 +56,16 @@ priv struct Insight {
     addresses: Vec<u64> = [],
     @std.Json(omit_empty: true)
     estimated_lines_saved: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    members: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    edges: Vec<CycleEdge> = [],
+    @std.Json(omit_empty: true)
+    cycle: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    type_only: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    runtime_cycle: Option<bool> = .None,
 }
 
 @derive(Copy, std.Json)
@@ -90,6 +100,8 @@ priv struct Outcome {
     effectiveness: Option<Effectiveness> = .None,
     @std.Json(omit_empty: true)
     modules: Option<Vec<ModuleReport>> = .None,
+    @std.Json(omit_empty: true)
+    cycle_summary: Option<CycleSummary> = .None,
     @std.Json(omit_empty: true)
     git: Option<GitInfo> = .None,
     @std.Json(omit_empty: true)
@@ -164,6 +176,7 @@ priv fn show_insight(mut out: str, row: Insight, explain: bool) {
     if !row.symbol.is_empty() { out.push("   ${printable(row.symbol)}") }
     out.push("\n    ${printable(row.reason)}\n")
     show_details(mut out, row)
+    show_component(mut out, row)
     if explain && !row.addresses.is_empty() {
         out.push("    Source findings addressed    ${row.addresses.len()}\n")
     }

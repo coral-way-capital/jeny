@@ -1,0 +1,116 @@
+namespace jeny
+
+priv fn is_cyclic(g: ModuleGraph, c: Components, id: u64) -> bool {
+    if c.members[id].len() > 1 { return true }
+    let root = c.members[id][0]
+    g.seen.contains("${root}/${root}")
+}
+
+priv fn cycle_count(g: ModuleGraph, c: Components) -> u64 {
+    let count: u64 = 0
+    for id in 0..c.members.len() {
+        if is_cyclic(g, c, id) { count += 1 }
+    }
+    count
+}
+
+priv struct ClosedPath {
+    paths: Vec<str> = [],
+    line: u64 = 0,
+}
+
+priv struct CycleSearch {
+    root: u64,
+    queue: Vec<u64>,
+    prev: Map<u64, u64> = Map.new(),
+}
+
+priv fn closed_path(g: ModuleGraph, search: CycleSearch, last: u64, line: u64) -> ClosedPath {
+    let chain: Vec<u64> = []
+    let v = last
+    while v != search.root {
+        chain.push(v)
+        v = search.prev.get(v) ?? search.root
+    }
+    let path = ClosedPath { paths: [g.nodes[search.root].path.clone()], line: line }
+    while !chain.is_empty() {
+        let k = chain.pop() ?? search.root
+        path.paths.push(g.nodes[k].path.clone())
+    }
+    path.paths.push(g.nodes[search.root].path.clone())
+    path
+}
+
+priv fn extend_path(g: ModuleGraph, c: Components, mut search: CycleSearch, from: u64) -> Option<ClosedPath> {
+    for edge in g.nodes[from].edges {
+        let to = edge.target
+        if c.owner[to] != c.owner[from] { continue }
+        if to == search.root { return .Some(closed_path(g, search, from, edge.line)) }
+        if search.prev.contains(to) { continue }
+        search.prev.insert(to, from)
+        search.queue.push(to)
+    }
+    .None
+}
+
+// Only visit BFS layers that can improve the shortest known closed walk.
+priv fn cycle_through(g: ModuleGraph, c: Components, root: u64, limit: u64) -> Option<ClosedPath> {
+    let search = CycleSearch { root: root, queue: [root] }
+    let i: u64 = 0
+    let depth: u64 = 1
+    while i < search.queue.len() && depth < limit {
+        let end = search.queue.len()
+        while i < end {
+            let from = search.queue[i]
+            let found = extend_path(g, c, mut search, from)
+            if found.is_some() { return move found }
+            i += 1
+        }
+        depth += 1
+    }
+    .None
+}
+
+// Every cycle in a non-ring SCC passes through a vertex with two or more
+// internal successors. Otherwise that cycle would have no way to reach
+// the rest of its SCC. A single long ring needs just one traversal.
+priv fn branching_roots(g: ModuleGraph, c: Components, id: u64) -> Vec<u64> {
+    let roots: Vec<u64> = []
+    for v in c.members[id] {
+        let internal: u64 = 0
+        for edge in g.nodes[v].edges {
+            if c.owner[edge.target] == id { internal += 1 }
+        }
+        if internal > 1 { roots.push(v) }
+    }
+    if roots.is_empty() { roots.push(c.members[id][0]) }
+    roots
+}
+
+priv fn shortest_cycle(g: ModuleGraph, c: Components, id: u64) -> Option<ClosedPath> {
+    for v in c.members[id] {
+        if g.seen.contains("${v}/${v}") { return cycle_through(g, c, v, 2) }
+    }
+    let best = ClosedPath {}
+    let limit = c.members[id].len() + 1
+    for root in branching_roots(g, c, id) {
+        let .Some(path) = cycle_through(g, c, root, limit) else { continue }
+        limit = path.paths.len() - 1
+        best = path.clone()
+        if limit == 2 { break }
+    }
+    if best.paths.is_empty() { return .None }
+    .Some(move best)
+}
+
+test "a component contains many cycles but contributes one to the score" {
+    let g = ModuleGraph { nodes: [Vertex { path: "a" }, Vertex { path: "b" }, Vertex { path: "c" }] }
+    add_arc(mut g, 0, 1, 1)
+    add_arc(mut g, 1, 0, 2)
+    add_arc(mut g, 1, 1, 3)
+    add_arc(mut g, 0, 2, 4)
+    let c = components(g)
+    assert cycle_count(g, c) == 1
+    let .Some(best) = shortest_cycle(g, c, c.owner[0]) else { assert false; return }
+    assert best.paths.len() == 2 && best.line == 3
+}
