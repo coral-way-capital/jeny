@@ -188,6 +188,56 @@ class Components(unittest.TestCase):
             self.assertLess(len(text.splitlines()), 20)
             self.assertIn("peer.ts -> side.ts -> peer.ts", text)
 
+    def test_cut_suggestions_shrink_the_value_component_when_applied(self):
+        sources = {}
+        for i in range(90):
+            name = f"part{i:03d}.ts"
+            # The shortest loop is inside one cluster. Cutting either link
+            # between the clusters leaves a much smaller largest component.
+            start = (i // 45) * 45
+            edges = [start + (i + 1) % 45, start + (i - 1) % 45]
+            if i in (0, 45):
+                edges.append(45 - i)
+            sources[name] = "".join(f"import './part{j:03d}';\n" for j in edges)
+            self.write(name, sources[name])
+        args = ("coupling", "--explain")
+        cycle, = self.report(*args)["findings"]
+        cuts = cycle["cut_candidates"]
+        self.assertEqual(len(cuts), 2)
+        text = self.run_jeny(*args)
+        self.assertIn("Value cut", text)
+        self.assertIn("90 -> 45", text)
+        self.assertIn("part000.ts:3 -> part045.ts", text)
+        for cut in cuts:
+            self.assertEqual((cut["before_members"], cut["largest_remaining"]), (90, 45))
+            edge, = cut["edges"]
+            self.assertIn(edge, cycle["edges"])
+            self.assertEqual(edge["kind"], "value")
+            path = edge["from"]
+            lines = sources[path].splitlines(keepends=True)
+            del lines[edge["line"] - 1]
+            self.write(path, "".join(lines))
+            changed = self.report("coupling")
+            self.assertEqual(max(len(r["members"]) for r in changed["findings"]), cut["largest_remaining"])
+            self.write(path, sources[path])
+
+    def test_cut_requires_all_parallel_value_imports_and_ignores_type_edges(self):
+        for i in range(8):
+            target = (i + 1) % 8
+            self.write(f"part{i}.ts", f"import type {{ T }} from './part{target}';\n"
+                       f"import './part{target}';\nexport const load = () => import('./part{target}');")
+        cycle, = self.report("coupling")["findings"]
+        cut = cycle["cut_candidates"][0]
+        self.assertEqual((cut["before_members"], cut["largest_remaining"]), (8, 1))
+        self.assertEqual([e["line"] for e in cut["edges"]], [2, 3])
+        self.assertTrue(all(e["kind"] == "value" for e in cut["edges"]))
+        self.assertIn("together", self.run_jeny("coupling", "--explain"))
+        self.write("part0.ts", "import type { T } from './part1';")
+        mixed, = self.report("coupling")["findings"]
+        self.assertFalse(mixed["runtime_cycle"])
+        self.assertNotIn("cut_candidates", mixed)
+        self.assertNotIn("Value cut", self.run_jeny("coupling", "--explain"))
+
     def test_shorter_path_at_a_later_branch(self):
         self.write("a.ts", "import './b'; import './c';")
         self.write("b.ts", "import './d';")

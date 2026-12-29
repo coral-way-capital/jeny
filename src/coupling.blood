@@ -50,7 +50,7 @@ priv fn graph_findings(mut out: Vec<Insight>, g: ModuleGraph, c: Components, cfg
     }
 }
 
-priv fn coupling(a: Analysis) -> Outcome {
+priv fn coupling(a: Analysis, opts: Options) -> Outcome {
     let result = outcome(a.report, "coupling")
     result.modules = .Some([])
     let modules: Vec<ModuleReport> = []
@@ -75,6 +75,10 @@ priv fn coupling(a: Analysis) -> Outcome {
     }
     result.modules = .Some(move modules)
     refresh_cycle_summary(mut result)
+    filter_advice(mut result, a, opts.filters)
+    if opts.explain || opts.json {
+        for row in mut result.findings { suggest_cuts(mut row) }
+    }
     result
 }
 
@@ -131,6 +135,7 @@ priv fn component_kind(row: Insight) -> str {
 
 priv fn show_component(mut text: str, row: Insight, limit: u64 = std.u64.MAX) {
     if row.members.is_empty() { return }
+    show_cuts(mut text, row.cut_candidates, limit)
     text.push("    Members (${component_kind(row)})   ${graph_list(row.members, limit)}\n")
     more_details(mut text, row.members.len(), limit, "member")
     for i in 0..std.num.min(limit, row.nested_cycles.len()) {

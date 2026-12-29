@@ -68,6 +68,8 @@ priv struct Insight {
     @std.Json(omit_empty: true)
     nested_cycles: Vec<Vec<str>> = [],
     @std.Json(omit_empty: true)
+    cut_candidates: Vec<CycleCut> = [],
+    @std.Json(omit_empty: true)
     type_only: Option<bool> = .None,
     @std.Json(omit_empty: true)
     runtime_cycle: Option<bool> = .None,

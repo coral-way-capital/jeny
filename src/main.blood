@@ -252,11 +252,7 @@ priv fn git_review(opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env,
 priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
     if opts.command is .Next { return next_tasks(analysis, opts) }
     if opts.command is .Hotspots { return hotspots(analysis, opts) }
-    if opts.command is .Coupling {
-        let graph = coupling(analysis)
-        filter_advice(mut graph, analysis, opts.filters)
-        return graph
-    }
+    if opts.command is .Coupling { return coupling(analysis, opts) }
     if opts.command is .Drift { return drift(analysis) }
     if opts.command is .Review {
         let original = opts.clone()

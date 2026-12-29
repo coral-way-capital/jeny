@@ -359,6 +359,20 @@ cycle survives if all type imports are removed. Both can be false in a
 mixed group. `cycle_summary` counts groups and type-only groups and
 includes up to five shortest representative cycles.
 
+For value components of at least three files, `coupling --explain` can
+suggest up to three alternative cuts. Each `cut_candidates` entry in JSON
+lists the import sites to change together, `before_members` and
+`largest_remaining`. Jeny removes those sites in memory and recomputes
+the largest strongly connected component using only value imports.
+A remaining size of one means no multi-file value cycle survives in the
+group. Type imports may still connect the files in the full graph.
+
+Jeny tests up to 512 individual import sites per component, sampling
+fewer on large graphs. If no single cut works, it tries small sets of
+incoming or outgoing imports at one file. It only suggests a cut when the
+measured size decreases. Other cuts may exist. Review the named imports
+and preserve their behavior when changing dependencies.
+
 One component can contain several loops. A one-way import between two
 components keeps them separate. Removing an import can split a single
 component into several smaller cyclic groups. The reported count and its
