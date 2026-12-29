@@ -35,6 +35,26 @@ class FunctionMetrics(unittest.TestCase):
     def review(self, *args, code=0):
         return json.loads(self.cli("review", "before", "after", "--json", *args, code=code))
 
+    def test_parent_excludes_nested_helpers_and_inline_callbacks_from_its_limit(self):
+        page = self.root / "panel.tsx"
+        statements = "".join(f"    update({i});\n" for i in range(32))
+        source = ("export function Panel() {\n  function render() {\n" + statements
+                  + "    return <span />;\n  }\n  return <button onClick={() => {\n"
+                  + statements + "  }}>{render()}</button>;\n}\n")
+        page.write_text(source)
+        args = ("scan", "panel.tsx", "--rule=function-lines")
+        report = json.loads(self.cli(*args, "--json"))
+        self.assertFalse(report["findings"])
+        outer, render, callback = report["files"][0]["functions"]
+        self.assertEqual((outer["lines"], render["lines"], callback["lines"]), (4, 35, 34))
+        self.assertEqual(outer["end_line"], len(source.splitlines()))
+        self.assertEqual(report["summary"]["code_lines"], len(source.splitlines()))
+        rows = json.loads(self.cli(*args, "--max-lines=34", "--json"))["findings"]
+        self.assertEqual([(r["function"], r["value"]) for r in rows], [("render", 35)])
+        page.write_text(source.replace("    return <span />;", statements + "    return <span />;"))
+        row, = json.loads(self.cli(*args, "--json"))["findings"]
+        self.assertEqual((row["function"], row["value"]), ("render", 67))
+
     def test_metrics_follow_extraction_across_files(self):
         (self.root / "after/a.ts").write_text(
             "import { price } from './helper';\nexport function calculate(x) { return price(x); }\n")

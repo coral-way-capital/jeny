@@ -271,6 +271,10 @@ a project under consistent settings. Findings determine quality checks.
 Use `metrics --functions` to display every profile. Function JSON includes
 the following measurements.
 
+- `lines` measures a function’s own code lines for `function-lines`.
+  Recognized nested functions and callbacks are measured separately.
+  Shared lines count once per function. The source range and file-wide
+  code line count still cover the entire function.
 - `breakdown` partitions cyclomatic increments into branches, early guards,
   loops, logical operators, nullish defaults and error paths. Sum those six
   counts and add one for entry. `nested` overlaps those categories.

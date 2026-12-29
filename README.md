@@ -231,10 +231,12 @@ checker, build configuration, macro expansion, or runtime knowledge.
 | Rust | `.rs` | Named functions and methods, including generics and lifetimes |
 | Blood | `.blood` | Named functions, dotted methods and signatures with effects |
 
-Recognized nested functions have independent scores. Rust and Blood closures
-contribute to their parent. Ranges are one-based and inclusive. Code lines
-include signatures and braces and exclude blank and comment-only lines
-outside literals. A destructured parameter counts once. A Rust receiver
+Recognized nested functions have independent scores. The `function-lines`
+limit excludes lines belonging only to a nested function or callback.
+A line with parent code around a callback counts once in the parent.
+Rust and Blood closures contribute to their parent. Ranges are one-based
+and inclusive, including the full nested source. Code lines include
+signatures and braces and exclude blank and comment-only lines outside literals. A destructured parameter counts once. A Rust receiver
 also counts once.
 
 ### Complexity
