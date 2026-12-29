@@ -605,9 +605,11 @@ helper alone need not fail CI.
 - Jeny compares new violations and increases above a configured limit.
   Clone comparisons reserve unchanged copies first. After a split, review
   can match at least two thirds of a block to unused token sequences from
-  earlier copies. When both callers move code into the same new helper,
-  review discounts the call itself, up to a quarter of the block. A new
-  contiguous stretch as long as the token minimum still counts.
+  earlier copies. Web comparisons tolerate changed statement terminators
+  and shared imports before the function. When both callers move code into
+  the same new helper, review discounts the call and a simple guard that
+  returns its result, up to half the block. A new contiguous stretch as
+  long as the token minimum still counts.
   Two short wrappers can also delegate to the same new
   helper when its normalized body matches both former implementations.
   See [duplicate blocks](README.md#duplicate-blocks)

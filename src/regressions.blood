@@ -78,8 +78,9 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
                 continue
             }
         }
-        if preserved_copy(mut windows, b, i, matches) { continue }
-        out.findings.push(new_finding(b.facts.review, f, scope))
+        let added = f.clone()
+        if preserved_copy(mut windows, b, i, matches, mut added) { continue }
+        out.findings.push(new_finding(b.facts.review, added, scope))
     }
 }
 

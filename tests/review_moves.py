@@ -437,6 +437,63 @@ export function finish(job) { return job.catch(() => false); }
                 path.unlink()
                 (self.repo / "z.ts").unlink()
 
+    def test_imported_shared_session_and_result_guards_preserve_clone_counts(self):
+        original = """  const user = await fetchUser(ARG);
+  if (!user) return denied();
+  const rights = await readRights(user);
+  if (!rights.active) return denied();
+  const session = await openSession(user, rights);
+  if (!session.ready) return denied();
+"""
+        call = """  const auth = await sessionFor(ARG);
+  if (!auth.ok) return auth.response;
+  const { user, session } = auth;
+"""
+
+        def route(name, extracted, renamed):
+            arg = name + "Input" if renamed else "request"
+            imports = "import { sessionFor } from './shared';\n" if extracted else ""
+            return self.write(name + ".ts", imports + f"export async function GET({arg}: Request) {{\n"
+                              + (call if extracted else original).replace("ARG", arg)
+                              + f"  const output = await read{name}(user, session);\n  return output;\n}}\n")
+
+        args = ("--rule=new-duplicate", "--rule=new-renamed-duplicate", "--all-files")
+        for renamed in (False, True):
+            for name in "mno":
+                route(name, False, renamed)
+            self.commit()
+            for name in "mn":
+                route(name, True, renamed)
+            helper = self.write("shared.ts", "export async function sessionFor(req: Request) {\n"
+                                + original.replace("ARG", "req") + "  return { ok: true, user, session };\n}")
+            self.assertFalse(self.review(*args)["findings"])
+            for name in "az":
+                extra = route(name, True, renamed)
+                row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], name + ".ts")
+                self.assertEqual(row["rule"], "new-renamed-duplicate" if renamed else "new-duplicate")
+                extra.unlink()
+            helper.unlink()
+
+    def test_splitting_and_reformatting_a_clone_preserves_binding_windows(self):
+        def source(name, middle):
+            return (f"export function {name}({name}) {{\n" + clone(1, name) + middle
+                    + clone(201, name) + "}\n")
+
+        for name in "mno":
+            self.write(name + ".ts", source(name, clone(101, name)))
+        self.commit()
+        for name in "mn":
+            self.write(name + ".ts", source(name, f"shared({name});\n").replace(";", ""))
+        self.write("o.ts", source("o", clone(101, "o")).replace(";", ""))
+        self.write("shared.ts", "export function shared(value) {\n" + clone(101).replace(";", "") + "}")
+        args = ("--rule=new-duplicate", "--rule=new-renamed-duplicate")
+        self.assertFalse(self.review(*args)["findings"])
+        for name in "mn":
+            self.write(name + ".ts", source(name, f"shared({name});\n" + clone(500, name)).replace(";", ""))
+        row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-renamed-duplicate")
+
     def test_trimmed_copy_survives_a_shift_but_a_new_tail_is_still_reported(self):
         whole = "export function run(value) {\n" + clone() + "}\n"
         for name in ("a", "b"):
