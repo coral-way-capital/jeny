@@ -1,0 +1,65 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct CycleGroup {
+    representative: str,
+    member_count: u64,
+    type_only: bool,
+    runtime_cycle: bool,
+}
+
+@derive(std.Json)
+priv struct CycleSplit {
+    before: CycleGroup,
+    after: Vec<CycleGroup>,
+}
+
+priv fn cycle_group(row: Insight) -> CycleGroup {
+    CycleGroup {
+        representative: row.members[0].clone(), member_count: row.members.len(),
+        type_only: row.type_only is .Some(true), runtime_cycle: row.runtime_cycle is .Some(true),
+    }
+}
+
+// Every surviving member must trace to the same former component. A new
+// cycle elsewhere in the tree cannot establish a split from counts alone.
+priv fn former_component(row: Insight, owners: Map<str, u64>, aliases: Map<str, str>) -> Option<u64> {
+    let group: Option<u64> = .None
+    for path in row.members {
+        let old = aliases.get_str(path) ?? path.clone()
+        let .Some(id) = owners.lookup(old) else { return .None }
+        if group is .Some(prev) && prev != id { return .None }
+        group = .Some(id)
+    }
+    group
+}
+
+priv fn cycle_splits(old: Vec<Insight>, new: Vec<Insight>, aliases: Map<str, str>) -> Vec<CycleSplit> {
+    let owners: Map<str, u64> = Map.new()
+    for i in 0..old.len() {
+        for path in old[i].members { owners.insert_str_view(path, i) }
+    }
+    let parts: Map<u64, Vec<CycleGroup>> = Map.new()
+    for row in new {
+        let .Some(id) = former_component(row, owners, aliases) else { continue }
+        parts.push_entry(id, cycle_group(row))
+    }
+    let splits: Vec<CycleSplit> = []
+    for i in 0..old.len() {
+        let .Some(groups) = parts.get_view(i) else { continue }
+        if groups.len() < 2 { continue }
+        splits.push(CycleSplit { before: cycle_group(old[i]), after: groups.to_owned() })
+    }
+    splits
+}
+
+priv fn show_splits(mut text: str, splits: Vec<CycleSplit>) {
+    for split in splits {
+        let previous = split.before
+        text.push("  Cycle at ${printable(previous.representative)} (${previous.member_count} members) split into ${split.after.len()} cyclic components\n")
+        for group in split.after {
+            let kind = cycle_kind(group.type_only, group.runtime_cycle)
+            text.push("    ${printable(group.representative)}   ${counted(group.member_count, "member")}   ${kind}\n")
+        }
+    }
+}

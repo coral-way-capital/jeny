@@ -300,6 +300,53 @@ class Components(unittest.TestCase):
             self.write(side + "/c.ts", "import './a'")
         result = self.report("review", "before", "after")
         self.assertNotIn("new-dependency-cycle", [f["rule"] for f in result["findings"]])
+        self.assertNotIn("cycle_splits", result["effectiveness"])
+
+    def test_review_explains_split_and_classifies_each_surviving_component(self):
+        files = {
+            "a": "import './b';",
+            "b": "import './a'; import './c';",
+            "c": "import './d';",
+            "d": "import type { C } from './c'; import './e';",
+            "e": "import type { F } from './f';",
+            "f": "import type { E } from './e';",
+        }
+        for name, code in files.items():
+            self.write(f"before/{name}.ts", code + (" import './a';" if name == "f" else ""))
+            self.write(f"after/{name}.ts", code)
+        result = self.report("review", "before", "after", "--rule", "new-dependency-cycle", "--fail-on-findings")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["effectiveness"]["removed_dependencies"], 1)
+        self.assertEqual(result["before_health"]["cycles"]["count"], 1)
+        self.assertEqual(result["health"]["cycles"]["count"], 3)
+        split, = result["effectiveness"]["cycle_splits"]
+        self.assertEqual(split["before"]["member_count"], 6)
+        self.assertEqual({(r["representative"], r["member_count"], r["type_only"], r["runtime_cycle"])
+                          for r in split["after"]}, {("a.ts", 2, False, True), ("c.ts", 2, False, False),
+                                                     ("e.ts", 2, True, False)})
+        text = self.run_jeny("review", "before", "after")
+        self.assertIn("split into 3 cyclic components", text)
+        self.assertIn("a.ts   2 members   value cycle", text)
+        self.assertIn("c.ts   2 members   mixed, no value cycle", text)
+        self.assertIn("e.ts   2 members   type-only, no value cycle", text)
+        coupling = self.run_jeny("coupling", "after")
+        self.assertIn("split", coupling)
+        self.assertIn("mixed, no value cycle", coupling)
+        self.assertIn("type-only, no value cycle", coupling)
+        # A real new edge in a surviving group remains a review finding.
+        self.write("after/a.ts", "import './b'; import './a';")
+        fresh = self.report("review", "before", "after", "--rule", "new-dependency-cycle")
+        self.assertEqual(len(fresh["findings"]), 1)
+        self.assertEqual(fresh["findings"][0]["location"]["path"], "a.ts")
+
+    def test_more_unrelated_cycles_are_not_a_split(self):
+        for side in ("before", "after"):
+            self.write(f"{side}/a.ts", "import './b';")
+            self.write(f"{side}/b.ts", "import './a';")
+        self.write("after/other.ts", "import './other';")
+        data = self.report("review", "before", "after")
+        self.assertNotIn("cycle_splits", data["effectiveness"])
+        self.assertIn("new-dependency-cycle", {r["rule"] for r in data["findings"]})
 
     def test_review_points_at_the_new_edge(self):
         self.write("before/a.ts", "export const x = 1;")

@@ -360,7 +360,17 @@ mixed group. `cycle_summary` counts groups and type-only groups and
 includes up to five shortest representative cycles.
 
 One component can contain several loops. A one-way import between two
-components keeps them separate. Version 0.9 displayed a loop through the
+components keeps them separate. Removing an import can split a single
+component into several smaller cyclic groups. The reported count and its
+health penalty can then rise even as the number of imports falls.
+`coupling` labels each group as a value cycle, a mixed group with no
+value cycle, or a type-only group. Use `review` to compare the two graphs.
+When two or more remaining groups each belong entirely to the same
+earlier component, `effectiveness.cycle_splits` gives the representative
+path, size and value-cycle status before and after. A split alone does
+not add a review finding. Newly introduced dependencies still get checked.
+
+Version 0.9 displayed a loop through the
 first vertex visited. Since 0.10, the representative is a shortest loop,
 which can involve different files on the same graph. Version 0.10 also
 began resolving dynamic imports with a plain template literal or a

@@ -119,10 +119,14 @@ priv fn show_import_kind(mut text: str, kind: str, names: Vec<str>, dynamic: boo
     text.push("\n")
 }
 
-priv fn component_kind(row: Insight) -> str {
-    if row.type_only is .Some(true) { "type-only" }
-        else if row.runtime_cycle is .Some(true) { "value cycle" }
+priv fn cycle_kind(type_only: bool, runtime: bool) -> str {
+    if type_only { "type-only, no value cycle" }
+        else if runtime { "value cycle" }
         else { "mixed, no value cycle" }
+}
+
+priv fn component_kind(row: Insight) -> str {
+    cycle_kind(row.type_only is .Some(true), row.runtime_cycle is .Some(true))
 }
 
 priv fn show_component(mut text: str, row: Insight, limit: u64 = std.u64.MAX) {
@@ -159,6 +163,9 @@ priv fn show_cycle_summary(mut text: str, result: Outcome, top: u64) {
     }
     if !paths.is_empty() { text.push("   Shortest   ${std.text.join(paths, " | ")}") }
     text.push("\n")
+    if summary.cycles > 1 {
+        text.push("  Each cycle counts one strongly connected component. Cutting imports can split one into several and raise the count. Use review to compare.\n")
+    }
 }
 
 priv fn show_components(mut text: str, rows: Vec<Insight>, top: u64, explain: bool) {
