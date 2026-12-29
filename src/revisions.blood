@@ -16,6 +16,7 @@ priv struct Revision {
     name: str,
     location: Location,
     signature: str = "",
+    surface: str = "",
     visible: bool = false,
     family: Language = .JavaScript,
     body: u64 = 0,
@@ -27,6 +28,7 @@ priv struct Revision {
     conditions: Vec<Condition> = [],
     inputs: Vec<InputUse> = [],
     projections: Vec<ParameterPath> = [],
+    fields: Vec<ParameterPath> = [],
     input_count: u64 = 0,
     result_shape: ReturnShape = ReturnShape {},
 }
@@ -81,6 +83,10 @@ priv fn function_revision(path: str, name: str, t: Vec<Token>, s: Scope) -> Revi
     if visible && s.first > start && s.first - start <= 512 {
         let p = if before(t, start) == ")" { t[start - 1].mate - 1 } else { start - 1 }
         rev.signature = tokens_text(t, p, s.first - 1)
+        let end = after_group(t, s.params_at)
+        if end < s.first {
+            rev.surface = "${tokens_text(t, p, s.params_at)}() ${tokens_text(t, end, s.first - 1)}"
+        }
     }
     rev
 }
@@ -162,7 +168,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         index.identities.insert(move id, key.clone())
         unique_key(mut index.identities, metric_name_id(path, 0, scopes[k].name), key)
         collect_inputs(mut rev, t, scopes[k], spans)
-        if is_web(lang) && rev.inputs.is_empty() { rev.projections = parameter_paths(t, scopes[k]) }
+        if is_web(lang) { collect_object_fields(mut rev, t, scopes[k], spans) }
         inspect_range(mut rev, t, scopes, k, lang)
         index.revisions.push_entry(move key, move rev)
     }

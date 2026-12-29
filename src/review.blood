@@ -17,6 +17,10 @@ priv fn compare_surface(mut out: Outcome, old: Revision, new: Revision) {
         reason: "Check callers of this changed public declaration.",
         before: old.signature.clone(), after: if new.visible { new.signature.clone() } else { "no longer explicitly public" },
     }
+    if moved_signature(old, new) {
+        row.rule = "signature-move"
+        row.reason = "Previously read inputs are still used through a parameter object. Check that positional callers now pass the object."
+    }
     cite(mut row, "before", old.location, "Previous declaration")
     cite(mut row, "after", new.location, "Updated declaration")
     out.findings.push(move row)

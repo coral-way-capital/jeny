@@ -1,0 +1,117 @@
+namespace jeny
+
+// Destructured bindings have no positional read span. Require a use in
+// the body, excluding property labels, writes and shadowing bindings.
+priv fn projected_read(t: Vec<Token>, name: str, start: u64, end: u64) -> bool {
+    for i in start..end {
+        if t[i].text == name && variable_use(t, i) && word(t, i + 1) != "=" { return true }
+    }
+    false
+}
+
+priv fn projected_fields(mut rev: Revision, paths: Vec<ParameterPath>, t: Vec<Token>, start: u64, end: u64) {
+    for path in paths {
+        if path.suffix.is_empty() || !projected_read(t, path.name, start, end) { continue }
+        let field = ParameterPath { slot: path.slot, name: path.suffix[1..].clone(), suffix: path.suffix.clone() }
+        if !rev.fields.contains(field) { rev.fields.push(move field) }
+    }
+}
+
+priv fn member_read(t: Vec<Token>, i: u64) -> str {
+    match word(t, i + 1) {
+        "." | "?." if identifier_at(t, i + 2) && word(t, i + 3) != "=" => t[i + 2].text.clone(),
+        "[" if word(t, i + 3) == "]" && word(t, i + 4) != "=" => quoted_text(t[i + 2].text) ?? "",
+        _ => "",
+    }
+}
+
+priv fn unpacked_fields(mut rev: Revision, t: Vec<Token>, i: u64, end: u64, slot: u64) {
+    if i < 3 || before(t, i) != "=" || t[i - 2].text != "}" { return }
+    let open = t[i - 2].mate
+    if before(t, open) != "const" { return }
+    if word(t, i + 1) != ";" && i + 1 < end && !new_expression(t, i, i + 1) { return }
+    let paths: Vec<ParameterPath> = []
+    if object_parameters(mut paths, t, open, slot) {
+        projected_fields(mut rev, paths, t, i + 1, end)
+        for path in move paths { rev.projections.push(move path) }
+    }
+}
+
+priv fn parameter_projections(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    let paths = parameter_paths(t, s)
+    projected_fields(mut rev, paths, t, s.first, s.limit)
+    for path in paths {
+        if !path.suffix.is_empty() { continue }
+        for i in s.params_at..s.first {
+            if t[i].text == path.name && spans[i].read >= s.first {
+                rev.fields.push(path.clone())
+                break
+            }
+        }
+    }
+    rev.projections = move paths
+}
+
+// Follow each parameter's own binding chain, including captured reads.
+// A matching property name on an unrelated object is not a forwarded input.
+priv fn collect_object_fields(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    if rev.inputs.is_empty() {
+        parameter_projections(mut rev, t, s, spans)
+        return
+    }
+    for slot in 0..rev.inputs.len() {
+        let declaration = rev.inputs[slot].declaration
+        let i = spans[declaration].last
+        while i > declaration && i >= s.first {
+            let name = member_read(t, i)
+            if !name.is_empty() {
+                let field = ParameterPath { slot: slot, name: name.clone(), suffix: ".${name}" }
+                if !rev.fields.contains(field) { rev.fields.push(move field) }
+            } else { unpacked_fields(mut rev, t, i, s.limit, slot) }
+            i -= t[i].previous.to_u64()
+        }
+    }
+}
+
+priv fn parameter_grouping(old: Revision, new: Revision) -> bool {
+    if old.input_count <= new.input_count || old.inputs.is_empty() { return false }
+    for field in new.fields {
+        if field.suffix.is_empty() { continue }
+        for p in old.inputs {
+            if p.name == field.name && p.read_line != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn retains_input(new: Revision, name: str) -> bool {
+    for p in new.inputs { if p.name == name && p.read_line != 0 { return true } }
+    for field in new.fields { if field.name == name { return true } }
+    false
+}
+
+priv fn grouped_loss(old: Revision, new: Revision, slot: u64) -> str {
+    let p = old.inputs[slot]
+    if p.read_line == 0 { return "" }
+    if replaced_slot(old, new, slot) is .Some(i) {
+        return "${new.result_shape.call} argument ${i + 1} is ${new.result_shape.args[i]}"
+    }
+    if retains_input(new, p.name) { return "" }
+    "no observed read of the former input or its field"
+}
+
+priv fn moved_signature(old: Revision, new: Revision) -> bool {
+    if !new.visible || old.surface != new.surface || !parameter_grouping(old, new) { return false }
+    for i in 0..old.inputs.len() { if !grouped_loss(old, new, i).is_empty() { return false } }
+    true
+}
+
+priv fn prior_inputs(old: Revision, new: Revision) -> ForwardedCall {
+    let inputs = ForwardedCall {}
+    if parameter_grouping(old, new) {
+        inputs.fields = new.fields.clone()
+    } else {
+        for param in old.inputs { inputs.names.push(param.name.clone()) }
+    }
+    inputs
+}

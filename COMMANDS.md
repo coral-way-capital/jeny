@@ -599,6 +599,13 @@ helper alone need not fail CI.
 - An explicitly public or exported function can produce a signature change,
   including changed Blood effects. This is a comparison of declaration
   tokens. It does not resolve types or infer API compatibility.
+  Grouping formerly read arguments into a JavaScript or TypeScript parameter
+  object counts as a `signature-move` when the same inputs are still read
+  and the rest of the exported declaration is unchanged. Review recognizes
+  named field reads and simple flat destructuring. The move remains a finding
+  for `--fail-on-findings` because positional callers must change. A missing
+  read can still produce `lost-parameter`, and other public declaration
+  changes retain `public-signature`.
 - Jeny pairs uniquely named tests in the same language even across files.
   It checks for skips, missing titles, fewer recognizable assertions and
   a small set of JS and TypeScript matcher changes such as `toEqual` to

@@ -105,6 +105,52 @@ class ReviewMoves(unittest.TestCase):
         row, = [r for r in self.review()["findings"] if r["rule"] == "fewer-assertions"]
         self.assertEqual(row["location"]["path"], "checks.ts")
 
+    def test_parameter_object_preserves_reads_and_exposes_exported_calling_convention(self):
+        path = self.write("price.ts", """export function cost(input, rate, size) {
+  if (size > 12) return 0;
+  return calculate(input, rate, size);
+}""")
+        self.commit()
+        forms = [("input: Options", "", "input.base", "input.rate", "input.size"),
+                 ("{input, rate: value, size}: Options", "", "input", "value", "size"),
+                 ("options: Options", "const {input, rate, size: n} = options;", "input", "rate", "n")]
+        for params, setup, base, rate, size in forms:
+            source = (f"export function cost({params}) {{ {setup} if ({size} > 12) return 0; "
+                      f"return calculate({base}, {rate}, {size}); }}")
+            path.write_text(source)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "signature-move", source)
+            self.assertIn("positional callers", row["reason"])
+            path.write_text(source.replace("> 12", ">= 12"))
+            self.assertIn("boundary-change", {r["rule"] for r in self.review()["findings"]})
+
+    def test_parameter_object_does_not_credit_an_unread_or_shadowed_field(self):
+        path = self.write("access.ts", "export function check(id, flag){ return allow(id, flag) }")
+        self.commit()
+        for replacement in ("input: Options){ return allow(input.id, false) }",
+                            "input){ input.flag = true; return allow(input.id, other.flag) }",
+                            "input){ log(input.flag); return allow(input.id, false) }",
+                            "input){ return allow(input.id, values.map(input => input.flag)) }",
+                            "{id,flag}){ return allow(id, false) }",
+                            "input){ const {id, flag} = input; return allow(id, false) }"):
+            path.write_text("export function check(" + replacement)
+            rows = {r["rule"]: r for r in self.review()["findings"]}
+            self.assertIn("public-signature", rows)
+            self.assertNotIn("signature-move", rows)
+            self.assertEqual(rows["lost-parameter"]["before"], "reads flag")
+        path.write_text("export async function check(input){ return allow(input.id, input.flag) }")
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "public-signature")
+
+    def test_private_grouping_retains_only_read_fields(self):
+        path = self.write("cost.js", "function cost(ctx, rate, tax){return charge(ctx, rate, tax)}")
+        self.commit()
+        path.write_text("function cost(ctx){return charge(ctx, ctx.rate, ctx.tax)}")
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text("function cost(ctx){return charge(ctx, ctx.rate, 0)}")
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertEqual((row["rule"], row["before"]), ("lost-parameter", "reads tax"))
+
     def test_unchanged_and_shifted_fallback_returns(self):
         text = "export function value(input) { if (ok) return input; return null; }\n"
         self.write("stable.js", text)

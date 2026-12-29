@@ -191,7 +191,7 @@ priv fn forwarded_path(operand: str, helper: Revision, call: ForwardedCall, keep
 }
 
 priv fn forwarded_operand(operand: str, rev: Revision, call: ForwardedCall) -> str {
-    if rev.inputs.len() != call.names.len() { return operand.clone() }
+    if call.fields.is_empty() && rev.inputs.len() != call.names.len() { return operand.clone() }
     forwarded_path(operand, rev, call) ?? operand.clone()
 }
 
@@ -219,8 +219,7 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
 }
 
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
-    let inputs = ForwardedCall {}
-    for param in old.inputs { inputs.names.push(param.name.clone()) }
+    let inputs = prior_inputs(old, new)
     let targets = new.conditions.clone()
     for i in 0..targets.len() {
         let name = forwarded_operand(targets[i].operand, new, inputs)
