@@ -1,4 +1,4 @@
-# Using Jeny 0.11.0
+# Using Jeny 0.12.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -307,7 +307,7 @@ the following measurements.
   counts once at each catch site. Review follows up to four such calls.
   Calls that log, retry or perform other recovery need manual inspection.
 
-Since 0.11.0 an **empty-object fallback** such as `catch { return {} }` or
+Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
 `.catch(() => ({}))` counts as a silent failure. Upgrading from an older
 version can raise the count on an unchanged tree.
 

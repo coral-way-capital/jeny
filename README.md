@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.11.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.12.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.11.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.11.0)
+Download the executable and checksum list from the [v0.12.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.12.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.11.0
-name=jeny-0.11.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.12.0
+name=jeny-0.12.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
