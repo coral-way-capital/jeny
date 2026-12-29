@@ -153,8 +153,8 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
         }
         if kind.is_empty() { continue }
         if facts.command is .Review && is_web(lang) {
-            let key = metric_name_id(path, t[i].line, "catch")
-            facts.review.catches.push_entry(move key, catch_origin(t, i))
+            let site = catch_identity(t, i, kind, scopes, locals)
+            facts.review.catches.insert(report.findings.len(), site)
         }
         report.findings.push(Finding {
             function: handler_name(scopes, mut cursor, i),

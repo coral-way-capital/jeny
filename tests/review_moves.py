@@ -203,6 +203,44 @@ class ReviewMoves(unittest.TestCase):
         rows = self.review("--max-complexity=1")["findings"]
         self.assertIn("new-complexity", {r["rule"] for r in rows})
 
+    def test_moved_catches_preserve_attempts_across_setup_and_binding_changes(self):
+        self.write("handler.ts", """export function load(store, raw) {
+  try { return store.read(raw); } catch { /* absent */ return null; }
+  try { prepare(); return parse(raw); } catch { return []; }
+  try { return save(raw); } catch { return true; }
+}""")
+        self.commit()
+        self.write("handler.ts", "export function load(store, raw) { return process(raw); }")
+        moved = """export function process(raw) {
+  try { return store.read(raw); } catch { /* absent */ return null; }
+  try { return parse(raw); } catch { return fallback(); }
+  try { return persist(raw); } catch { return true; }
+}
+const fallback = () => [];
+function persist(input) { return save(input); }
+"""
+        path = self.write("actions.ts", moved)
+        args = ("--since", "main", "--rule", "new-silent-failure")
+        for flags in ((), ("--all-files",)):
+            path.write_text(moved)
+            self.assertFalse(self.review(*args, *flags)["findings"])
+            extra = "try { return store.read(raw); } catch { return null; }"
+            path.write_text(moved.replace("save(input)", "erase(input)")
+                            .replace("return parse(raw)", "prepare(); return remove(raw)")
+                            .replace("return null", "return false") +
+                            "export function another(raw) { " + extra + " }")
+            rows = self.review(*args, *flags)["findings"]
+            self.assertEqual([r["location"]["line"] for r in rows], [2, 3, 4])
+
+    def test_shared_fallback_helper_does_not_hide_a_second_swallow(self):
+        self.write("load.ts", "export function load(raw){try{return JSON.parse(raw)}catch{return []}}")
+        self.commit()
+        self.write("load.ts", """function fallback(){ return []; }
+export function load(raw){try{return JSON.parse(raw)}catch{return fallback()}}
+export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""")
+        row, = self.review("--rule", "new-silent-failure", "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["location"]["line"], 3)
+
     def test_relocated_catch_and_new_catch_in_same_change(self):
         self.write("a.js", "export function read(v){ try { return parse(v); } catch { return null; } }")
         self.commit()

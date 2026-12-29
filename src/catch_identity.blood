@@ -1,0 +1,86 @@
+namespace jeny
+
+// Keep a spelling-based identity too. A move can turn a local receiver
+// into an import or a destructured parameter without changing any tokens.
+@derive(Copy)
+priv struct CatchIdentity {
+    exact: u64,
+    operation: u64,
+    forwarded: u64,
+}
+
+priv fn forwarded_operation(t: Vec<Token>, body: HandlerBody, scopes: Vec<Scope>, locals: LocalFunctions) -> HandlerBody {
+    let i = body.start
+    if !simple_handler_call(t, i, body.end) { return body }
+    let .Some(entry) = local_scope(locals, t, i) else { return body }
+    let s = scopes[entry.scope]
+    if !simple_helper_params(t, s) || s.parameters != count_params(t, i + 1) { return body }
+    for k in i + 2..body.end - 1 { if atomic_value(t, k) { return body } }
+    return direct_operation(t, s) ?? body
+}
+
+priv fn direct_operation(t: Vec<Token>, s: Scope) -> Option<HandlerBody> {
+    if word(t, s.first) != "return" && before(t, s.first) != "=>" { return .None }
+    let result = handler_body(t, s.first, s.limit)
+    if word(t, result.start) == "await" { result.start += 1 }
+    if result.end <= result.start || before(t, result.end) != ")" { return .None }
+    if operation_start(t, result.end) != result.start { return .None }
+    .Some(result)
+}
+
+priv fn catch_identity(t: Vec<Token>, i: u64, kind: str, scopes: Vec<Scope>, locals: LocalFunctions) -> CatchIdentity {
+    let body = attempted_operation(t, i)
+    let exact = std.hash.wyhash(kind, 0)
+    for k in body.start..body.end {
+        if t[k].text != ";" { exact = std.hash.wyhash(t[k].text, exact) }
+    }
+    let inner = forwarded_operation(t, body, scopes, locals)
+    let operation = std.hash.wyhash(kind, operation_digest(t, body.start, body.end))
+    let forwarded = std.hash.wyhash(kind, operation_digest(t, inner.start, inner.end))
+    CatchIdentity { exact: exact, operation: operation, forwarded: forwarded }
+}
+
+@derive(Copy)
+priv enum CatchBy { Exact, Operation, Forwarded }
+
+priv fn catch_digest(site: CatchIdentity, by: CatchBy) -> u64 {
+    match by {
+        .Exact => site.exact,
+        .Operation => site.operation,
+        .Forwarded => site.forwarded,
+    }
+}
+
+priv fn prior_catches(a: ReviewIndex, used: Set<u64>, by: CatchBy) -> Map<u64, Vec<u64>> {
+    let available: Map<u64, Vec<u64>> = Map.new()
+    for i in a.catches.keys_view() {
+        if used.contains(i) { continue }
+        let .Ok(site) = try a.catches.get(i) else { continue }
+        available.push_entry(catch_digest(site, by), i)
+    }
+    available
+}
+
+// The scan records sites by finding index, even for multiple catches on
+// one line. Reserve unchanged occurrences before matching extractions.
+priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>) {
+    if a.catches.is_empty() || b.catches.is_empty() { return }
+    let used: Set<u64> = Set.new()
+    let paired: Set<u64> = Set.new()
+    for by in [CatchBy.Exact, CatchBy.Operation, CatchBy.Forwarded] {
+        let available = prior_catches(a, used, by)
+        let counts: Map<u64, u64> = Map.new()
+        for i in order {
+            if paired.contains(i) { continue }
+            let .Ok(site) = try b.catches.get(i) else { continue }
+            let key = catch_digest(site, by)
+            let .Some(ids) = available.get_view(key) else { continue }
+            let n = counts.get(key) ?? 0
+            if n >= ids.len() { continue }
+            counts.insert(key, n + 1)
+            let _ = used.insert(ids[n])
+            let _ = paired.insert(i)
+            new[i] = old[ids[n]].clone()
+        }
+    }
+}

@@ -579,8 +579,10 @@ helper alone need not fail CI.
   preserved guards. Review can follow a guard through up to four more
   new wrappers that directly delegate and
   forward the checked input. For silent web handlers,
-  review matches the attempted operation and fallback across files and
-  counts each occurrence. Ambiguous changes can remain unmatched.
+  review reserves matching attempts and fallbacks across files, then
+  checks normalized calls and direct local wrappers. It uses the last
+  outer call in a `try` block, so a setup call can move out of the block.
+  Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust
   and Blood integer suffixes are supported. It checks the boundary
