@@ -588,7 +588,11 @@ helper alone need not fail CI.
   and Blood integer suffixes are supported. It checks the boundary
   and adjacent values. It can also show a changed threshold when the
   operand is unique, and a missing early exit when no simple comparison
-  remains. Repeated ambiguous conditions, calls, arithmetic expressions,
+  remains. A short-circuit render such as `items.length > 1 && <Panel />`
+  can become `if (items.length <= 1) return null` followed by the same JSX
+  tag. Review compares the condition under which the tag is shown. An
+  inverted guard returning `false` can also preserve a short-circuited call.
+  Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
 - An explicitly public or exported function can produce a signature change,
   including changed Blood effects. This is a comparison of declaration

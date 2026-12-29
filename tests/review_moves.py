@@ -315,6 +315,34 @@ export function finish(job) { return job.catch(() => false); }
         row, = self.review("--rule", "new-silent-failure")["findings"]
         self.assertEqual(row["location"]["path"], "b.ts")
 
+    def test_inverted_early_render_retains_the_same_boundary(self):
+        path = self.write("view.tsx", "export function view(items) { return items.length > 1 && <Panel />; }")
+        self.commit()
+        args = ("--since", "main", "--rule", "boundary-change", "--rule", "threshold-change")
+        for guard in ("if (items.length <= 1) return null;", "if (1 >= items.length) { return null; }"):
+            path.write_text("export function view(items) { " + guard + " return (<Panel/>); }")
+            self.assertFalse(self.review(*args)["findings"])
+        for op, value, tag in (("<", 1, "Panel"), (">", 1, "Panel"),
+                               ("<=", 2, "Panel"), ("<=", 1, "Other")):
+            path.write_text(f"export function view(items) {{ if (items.length {op} {value}) "
+                            f"return null; return <{tag} />; }}")
+            row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "threshold-change" if value == 2 else "boundary-change")
+            self.assertIn("1", row["examples"])
+        path.write_text("export function view(items) { return items.length <= 1 && <Panel />; }")
+        self.assertEqual(self.review(*args)["findings"][0]["rule"], "boundary-change")
+
+    def test_inverted_guard_requires_the_same_result_and_an_early_exit(self):
+        path = self.write("work.js", "export function run(n){ return n >= 5 && send(n) }")
+        self.commit()
+        good = "export function run(n){ if(n < 5) return false; return send(n) }"
+        path.write_text(good)
+        self.assertFalse(self.review("--rule=boundary-change")["findings"])
+        for changed in (good.replace("send", "stop"), good.replace("false", "true"),
+                        good.replace("return false", "throw failure()")):
+            path.write_text(changed)
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+
     def test_extracted_guard_on_a_forwarded_property(self):
         self.write("a.ts", "export function run(items){if(items.length === 0) return false; return go(items)}")
         self.commit()
