@@ -135,4 +135,7 @@ priv fn brief_scan(mut out: str, report: Report, top: u64, profiles: bool) {
     let order = ranked_findings(report)
     for i in 0..std.num.min(top, order.len()) { brief_finding(mut out, report.findings[order[i].index], i + 1) }
     more_rows(mut out, order.len(), top)
+    if counts.contains("silent-failure") {
+        out.push("For intentional recovery, put // jeny-ignore-next-line silent-failure -- reason above the handler.\n")
+    }
 }

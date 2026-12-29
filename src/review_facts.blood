@@ -126,12 +126,3 @@ priv fn catch_origin(t: Vec<Token>, i: u64) -> u64 {
     }
     operation_digest(t, start, i)
 }
-
-priv fn review_sites(mut index: ReviewIndex, path: str, t: Vec<Token>) {
-    index.lines.insert(path.clone(), code_lines(t))
-    for i in 0..t.len() {
-        if t[i].text != "catch" || web_failure(t, i).is_empty() { continue }
-        let key = metric_name_id(path, t[i].line, "catch")
-        index.catches.push_entry(move key, catch_origin(t, i))
-    }
-}

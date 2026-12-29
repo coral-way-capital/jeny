@@ -1,8 +1,13 @@
 namespace jeny
 
-// Only report bodies with no action or exactly one sentinel. A log,
-// retry, other handler call or explanatory expression makes it ineligible.
-priv fn fallback(t: Vec<Token>, first: u64, last: u64) -> str {
+@derive(Copy)
+priv struct HandlerBody {
+    start: u64,
+    end: u64,
+    reference: bool = false,
+}
+
+priv fn handler_body(t: Vec<Token>, first: u64, last: u64) -> HandlerBody {
     let start = first
     let end = last
     if start < end && before(t, end) == ";" { end -= 1 }
@@ -11,7 +16,7 @@ priv fn fallback(t: Vec<Token>, first: u64, last: u64) -> str {
         start += 1
         end -= 1
     }
-    sentinel(t, start, end)
+    HandlerBody { start: start, end: end }
 }
 
 priv fn sentinel(t: Vec<Token>, start: u64, end: u64) -> str {
@@ -28,33 +33,77 @@ priv fn sentinel(t: Vec<Token>, start: u64, end: u64) -> str {
 
 // A local assigned a sentinel and returned immediately after the catch
 // is equivalent to returning it directly from an extracted helper.
-priv fn assigned_fallback(t: Vec<Token>, open: u64) -> str {
+priv fn catch_body(t: Vec<Token>, open: u64) -> Option<HandlerBody> {
+    if word(t, open) != "{" || !paired(t, open) { return .None }
     let first = open + 1
     let end = t[open].mate
-    if first + 2 >= end || t[first].previous == 0 || word(t, first + 1) != "=" { return "" }
-    if word(t, end + 1) != "return" || word(t, end + 2) != t[first].text { return "" }
-    if word(t, end + 3) != ";" && word(t, end + 3) != "}" { return "" }
-    fallback(t, first + 2, end)
+    if first + 2 >= end || word(t, first + 1) != "=" { return .Some(handler_body(t, first, end)) }
+    if t[first].previous == 0 { return .None }
+    if word(t, end + 1) != "return" || word(t, end + 2) != t[first].text { return .None }
+    if word(t, end + 3) != ";" && word(t, end + 3) != "}" { return .None }
+    .Some(handler_body(t, first + 2, end))
 }
 
-priv fn fallback_expression(t: Vec<Token>, start: u64, end: u64) -> str {
-    if start >= end { return "" }
-    if t[start].text == "{" && paired(t, start) { return fallback(t, start + 1, t[start].mate) }
-    fallback(t, start, end)
+priv fn expression_body(t: Vec<Token>, start: u64, end: u64) -> HandlerBody {
+    if word(t, start) == "{" && paired(t, start) { return handler_body(t, start + 1, t[start].mate) }
+    handler_body(t, start, end)
 }
 
-priv fn web_failure(t: Vec<Token>, i: u64) -> str {
+priv fn web_handler(t: Vec<Token>, i: u64) -> Option<HandlerBody> {
     let open = i + 1
-    let end = if word(t, open) == "(" { after_group(t, open) } else { open }
     if before(t, i) != "." && before(t, i) != "?." {
-        if word(t, end) != "{" || !paired(t, end) { return "" }
-        if word(t, end + 2) == "=" { return assigned_fallback(t, end) }
-        return fallback_expression(t, end, t.len())
+        return catch_body(t, if word(t, open) == "(" { after_group(t, open) } else { open })
     }
-    if !paired(t, open) { return "" }
-    let arrow = after_group(t, open + 1)
-    if word(t, arrow) != "=>" { return "" }
-    fallback_expression(t, arrow + 1, t[open].mate)
+    if !paired(t, open) { return .None }
+    let end = t[open].mate
+    if open + 2 == end { return .Some(HandlerBody { start: open + 1, end: end, reference: true }) }
+    let first = if word(t, open + 1) == "async" { open + 2 } else { open + 1 }
+    let arrow = after_group(t, first)
+    if word(t, arrow) != "=>" || arrow + 1 >= end { return .None }
+    .Some(expression_body(t, arrow + 1, end))
+}
+
+// Do not treat an opaque recovery call or an argument that does work
+// (for example, logging) as a silent fallback.
+priv fn simple_handler_call(t: Vec<Token>, i: u64, end: u64) -> bool {
+    if word(t, i + 1) != "(" || !paired(t, i + 1) || t[i + 1].mate + 1 != end { return false }
+    for k in i + 2..end - 1 {
+        if !identifier_at(t, k) && !atomic_value(t, k) && t[k].text != "," { return false }
+    }
+    true
+}
+
+priv fn web_failure(t: Vec<Token>, i: u64, scopes: Vec<Scope>, locals: LocalFunctions) -> str {
+    let .Some(handler) = web_handler(t, i) else { return "" }
+    let body = handler
+    for _ in 0..5 {
+        if !body.reference {
+            let kind = sentinel(t, body.start, body.end)
+            if !kind.is_empty() { return kind }
+        }
+        let .Some(entry) = handler_local(t, body, locals) else { return "" }
+        let s = scopes[entry.scope]
+        if !simple_helper_params(t, s) { return "" }
+        body = handler_body(t, s.first, s.limit)
+    }
+    ""
+}
+
+priv fn handler_local(t: Vec<Token>, body: HandlerBody, locals: LocalFunctions) -> Option<LocalFunction> {
+    let i = body.start
+    if !body.reference {
+        if word(t, i) == "await" { i += 1 }
+        if !simple_handler_call(t, i, body.end) { return .None }
+    }
+    local_scope(locals, t, i)
+}
+
+priv fn simple_helper_params(t: Vec<Token>, s: Scope) -> bool {
+    if !paired(t, s.params_at) { return true }
+    for i in s.params_at + 1..t[s.params_at].mate {
+        if t[i].text == "=" || t[i].text == "{" || t[i].text == "[" { return false }
+    }
+    true
 }
 
 priv fn native_failure(t: Vec<Token>, i: u64) -> str {
@@ -63,7 +112,8 @@ priv fn native_failure(t: Vec<Token>, i: u64) -> str {
     let k = i + 5
     let end = after_group(t, k)
     if word(t, end) != "," && word(t, end) != "}" { return "" }
-    fallback_expression(t, k, end)
+    let body = expression_body(t, k, end)
+    sentinel(t, body.start, body.end)
 }
 
 priv fn handler_name(scopes: Vec<Scope>, mut start: u64, token: u64) -> str {
@@ -76,21 +126,40 @@ priv fn handler_name(scopes: Vec<Scope>, mut start: u64, token: u64) -> str {
     ""
 }
 
-priv fn silent_failures(mut report: Report, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
+priv fn failure_reason(kind: str) -> str {
+    let advice = match kind {
+        "fallback null" | "fallback false" => "Confirm the caller fails closed on this value.",
+        "empty handler" => "Check whether ignoring this error is safe.",
+        _ => "Confirm the caller can distinguish failure from a valid result.",
+    }
+    "Possible swallowed error (${kind}). ${advice} If intentional, document it above this line with // jeny-ignore-next-line silent-failure -- reason."
+}
+
+priv fn handler_functions(t: Vec<Token>, scopes: Vec<Scope>, lang: Language) -> LocalFunctions {
+    if is_web(lang) {
+        for token in t { if token.text == "catch" { return local_functions(t, scopes) } }
+    }
+    LocalFunctions {}
+}
+
+priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
+    let locals = handler_functions(t, scopes, lang)
     for i in 0..t.len() {
         let kind = match t[i].text {
-            "catch" if is_web(lang) => web_failure(t, i),
+            "catch" if is_web(lang) => web_failure(t, i, scopes, locals),
             "Err" if !is_web(lang) => native_failure(t, i),
             _ => continue,
         }
         if kind.is_empty() { continue }
+        if facts.command is .Review && is_web(lang) {
+            let key = metric_name_id(path, t[i].line, "catch")
+            facts.review.catches.push_entry(move key, catch_origin(t, i))
+        }
         report.findings.push(Finding {
             function: handler_name(scopes, mut cursor, i),
             rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
-            reason: "Possible swallowed error (${kind}). Confirm the caller can distinguish failure from a valid result.",
-            value: 1, threshold: 0,
+            reason: failure_reason(kind), value: 1, threshold: 0,
         })
     }
 }
-

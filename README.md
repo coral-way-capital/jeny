@@ -203,7 +203,7 @@ Scan the whole project for the best coverage of references.
 | Parameters | Maximum 6 declared parameters | `--max-params` |
 | Simultaneously live locals | Maximum 10 | `--max-live` |
 | Kinds of side effect | Maximum 3 | `--max-effects` |
-| Possible swallowed exceptions | Empty or sentinel-only handlers | `silent-failure` finding |
+| Possible swallowed exceptions | Empty handlers and sentinel fallbacks, including `{}` | `silent-failure` finding |
 | Unreferenced private functions and unreachable statements | Enabled | `--no-dead-code` |
 | Unused imports | Enabled for JavaScript, TypeScript and Rust | `--no-unused-imports` |
 
@@ -383,9 +383,12 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   Jeny rejects invalid JSON configuration before scanning.
 - `allowlist` entries specify a rule and a path or symbol. When both are
   present, both must match. The reason is optional. For a single site,
-  put `// jeny-ignore-next-line silent-failure` immediately above the
-  flagged line. The file still contributes to other checks. Reports show
-  the count in `summary.suppressed`. Review flags new suppression comments.
+  put `// jeny-ignore-next-line silent-failure -- a failed check denies access`
+  immediately above the flagged line. The file still contributes to other checks.
+  Reports show the count in `summary.suppressed`. Review flags new suppression
+  comments and distinguishes scoped exceptions with a reason.
+  See [silent failures](COMMANDS.md#metrics-and-silent-failures) for how
+  to interpret fail-closed values and empty-object fallbacks.
 - `boundaries` lists forbidden internal dependencies. Here code under
   `src/domain` may not import files under `src/ui`. Paths in boundary
   pairs are rooted at the scan directory. See `jeny coupling --explain`.

@@ -135,6 +135,29 @@ class Filters(unittest.TestCase):
         before = self.data("review", "a.ts", "b.ts")
         self.assertEqual([r["rule"] for r in before["findings"]], ["new-suppression"])
 
+    def test_scoped_exceptions_remain_reviewable_with_or_without_reasons(self):
+        self.write("old.ts", "export function check() { return true; }")
+        reason = "a missing resource means closed"
+        self.write("new.ts", f"""export function check() {{
+  // jeny-ignore-next-line silent-failure -- {reason}
+  try {{ load() }} catch {{ return false }}
+  // jeny-ignore-next-line silent-failure
+  try {{ other() }} catch {{ return null }}
+  // eslint-disable-next-line
+  return true
+}}""")
+        args = ("review", "old.ts", "new.ts", "--rule", "new-suppression", "--fail-on-findings")
+        rows = self.data(*args, code=1)["findings"]
+        self.assertEqual([r["location"]["line"] for r in rows], [2, 4, 6])
+        self.assertIn("documented", rows[0]["reason"])
+        self.assertIn("rule-scoped", rows[0]["reason"])
+        self.assertIn("without a reason", rows[1]["reason"])
+        self.assertNotIn("rule-scoped", rows[2]["reason"])
+        self.assertNotIn(reason, json.dumps(rows))
+        self.assertIn("documented", self.run_cli(*args, code=1))
+        self.write("old.ts", (self.root / "new.ts").read_text().replace(" -- " + reason, ""))
+        self.assertEqual(self.data(*args)["findings"], [])
+
     def test_duplicate_exception_keeps_metric_reports_and_pair_indices(self):
         for name in ("a", "b", "c"):
             self.write("stories/" + name + ".ts", "export function long(x){ if (x) return x * 3; return 0; }")

@@ -148,7 +148,7 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
     collect_cases(mut index, path, lang, t, scopes)
-    review_sites(mut index, path, t)
+    index.lines.insert(path.clone(), code_lines(t))
     let frames: Vec<Container> = []
     let cursor: u64 = 0
     let domain = if lang is .Blood { blood_namespace(t) } else { language_name(lang) }

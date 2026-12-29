@@ -5,6 +5,17 @@ namespace jeny
 priv struct Directive {
     line: u64,
     name: str,
+    documented: bool = false,
+}
+
+priv fn record_exception(mut r: Reader, text: str) {
+    let words = std.text.split_whitespace(text)
+    if words.len() > 1 && valid_rule(words[1]) {
+        let explanation = words.len() > 2 && (words[2] != "--" || words.len() > 3)
+        r.result.directives.push(Directive {
+            line: r.line, name: "jeny-ignore-next-line ${words[1]}", documented: explanation,
+        })
+    }
 }
 
 priv fn line_comment(mut r: Reader, s: str) {
@@ -13,10 +24,7 @@ priv fn line_comment(mut r: Reader, s: str) {
     if !r.watch_directives { return }
     let text = s[first..r.pos].trim()
     if text.starts_with("jeny-ignore-next-line ") {
-        let words = std.text.split_whitespace(text)
-        if words.len() > 1 && valid_rule(words[1]) {
-            r.result.directives.push(Directive { line: r.line, name: "jeny-ignore-next-line ${words[1]}" })
-        }
+        record_exception(mut r, text)
         return
     }
     for name in ["@ts-ignore", "@ts-nocheck", "@ts-expect-error", "eslint-disable-next-line",
@@ -28,11 +36,19 @@ priv fn line_comment(mut r: Reader, s: str) {
     }
 }
 
+priv fn suppression_reason(d: Directive) -> str {
+    if d.documented { return "New documented, rule-scoped exception. Check that the reason applies to the next line." }
+    if d.name.starts_with("jeny-ignore-next-line ") {
+        return "New rule-scoped exception without a reason. Explain the exception after the rule name."
+    }
+    "An additional diagnostic suppression appeared in this file. Check which warning it covers."
+}
+
 priv fn record_directives(mut report: Report, path: str, directives: Vec<Directive>) {
     for d in directives {
         report.findings.push(Finding {
             rule: "suppression", symbol: d.name.clone(), location: at_line(path, d.line),
-            reason: "An additional diagnostic suppression appeared in this file. Check which warning it covers.",
+            reason: suppression_reason(d),
             value: 1, threshold: 0,
         })
     }

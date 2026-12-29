@@ -54,6 +54,52 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(failures("function f(){let a; try{work()}catch{a=[]} return recover(a)}"))
         self.assertFalse(failures("function f(){try{work()}catch{log(); return []}}"))
 
+    def test_sentinel_only_helpers_are_counted_at_each_handler(self):
+        def failures(source):
+            self.write("input.ts", source)
+            return self.report("scan", "--rule", "silent-failure")["findings"]
+
+        catch = "export function decode(raw) { try { return JSON.parse(raw) } catch { return %s } }"
+        before, = failures(catch % "[]")
+        for helper in ("const fallback = () => [];",
+                       "function fallback() { return ([]); }",
+                       "const fallback = () => empty(); function empty() { return [] }"):
+            moved = (catch % "fallback()") + "\n" + helper
+            row, = failures(moved)
+            self.assertEqual(row, before)
+            rows = failures(moved + "\nread().catch(fallback);\nsend().catch(() => fallback());")
+            self.assertEqual([r["location"]["line"] for r in rows], [1, 3, 4])
+        for helper in ("function fallback(){log(); return []}",
+                       "const fallback = () => retry();",
+                       "const fallback = () => fallback();",
+                       "function other(){ function fallback(){return []} }",
+                       "const fallback = (x = log()) => [];"):
+            self.assertFalse(failures((catch % "fallback()") + "\n" + helper))
+        self.assertFalse(failures((catch % "fallback(log())") + "\nfunction fallback(){return []}"))
+        self.assertFalse(failures((catch % "fallback()").replace("(raw) {", "(raw, fallback) {") +
+                                  "\nfunction fallback(){return []}"))
+
+    def test_empty_object_fallback_and_intentional_recovery_guidance(self):
+        self.write("handler.ts", """export function read() { try { load() } catch { return {}; } }
+read().catch(() => ({}));
+read().catch(() => ({ok: false}));
+read().catch(() => false);
+read().catch(() => null);
+read().catch(() => {});
+""")
+        args = ("scan", "--rule", "silent-failure")
+        rows = self.report(*args)["findings"]
+        self.assertEqual([r["location"]["line"] for r in rows], [1, 2, 4, 5, 6])
+        for r in rows[:2]:
+            self.assertIn("empty {} fallback", r["reason"])
+        for r in rows[2:4]:
+            self.assertIn("fails closed", r["reason"])
+        self.assertIn("empty handler", rows[-1]["reason"])
+        for row in rows:
+            self.assertIn("jeny-ignore-next-line silent-failure", row["reason"])
+        for opts in ([], ["--explain"]):
+            self.assertIn(b"jeny-ignore-next-line silent-failure", self.run_cmd(APP, *args, *opts))
+
     def test_ignore_configuration_stacks_and_prunes_subtrees(self):
         self.write("jeny.json", json.dumps({"ignore":["cache/","./packages/*/generated/**","**/*.spec.ts"]}))
         self.write(".jeny.json", '{"ignore":["lib/**/mocks","legacy/**/*.js"]}')

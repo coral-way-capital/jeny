@@ -116,7 +116,7 @@ priv fn needs_graph(cmd: Command) -> bool {
 priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: Language, mut t: Vec<Token>, scopes: Vec<Scope>) {
     let checks = report.checks
     mark_bindings(mut t, scopes, lang)
-    silent_failures(mut report, path, lang, t, scopes)
+    silent_failures(mut report, mut corpus.facts, path, lang, t, scopes)
     if needs_graph(corpus.facts.command) {
         collect_dependencies(mut corpus.facts.links, path, t, scopes, lang)
     }

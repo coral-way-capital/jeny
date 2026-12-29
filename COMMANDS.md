@@ -285,9 +285,31 @@ the following measurements.
 - `silent-failure` marks empty handlers and direct fallback values, including
   simple `.catch` callbacks and ignored native `Err(_)` arms. Parentheses
   around a fallback and a local assigned the fallback in a catch and then
-  immediately returned count the same as a direct return. The sample
-  returns `null` on both bad input and an exception. Decide whether the
-  caller needs a different recovery path.
+  immediately returned count the same as a direct return. A web handler
+  that calls a local function or constant arrow returning only a sentinel
+  counts once at each catch site. Review follows up to four such calls.
+  Calls that log, retry or perform other recovery need manual inspection.
+
+Since 0.11.0 an **empty-object fallback** such as `catch { return {} }` or
+`.catch(() => ({}))` counts as a silent failure. Upgrading from an older
+version can raise the count on an unchanged tree.
+
+A caller may reasonably treat `false` or `null` as denial of access, or
+accept a failed best-effort cleanup. Jeny cannot infer that contract.
+Check the caller and put a scoped explanation immediately above the
+reported line when the recovery is intentional.
+
+```ts
+try {
+  return await checkAccess()
+  // jeny-ignore-next-line silent-failure -- a failed check denies access
+} catch {
+  return false
+}
+```
+
+A rule-specific `allowlist` entry in `jeny.json` can also record the
+reason for an exception.
 
 ## Coupling, drift and hotspots
 
@@ -591,6 +613,9 @@ helper alone need not fail CI.
   across recognized file renames. A different closing line alone has no
   effect. New suppression comments, including `// jeny-ignore-next-line`,
   `// @ts-ignore` and `// eslint-disable-next-line`, are reported separately.
+  A rule-scoped Jeny exception with a reason is labeled as documented.
+  It still produces `new-suppression`. Editing only the explanation does
+  not add another suppression.
 
 Use two complete trees with comparable ignore rules. A file excluded from
 one snapshot may look absent. Move detection is heuristic.
