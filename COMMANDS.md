@@ -338,9 +338,14 @@ jeny hotspots --days 90 --limit 5 --json
 
 `coupling` summarizes cycles and shows up to five components or boundary
 violations. Use `--top N` to change the limit and add N rows of the module
-table in path order. `--explain` lists all members, edges and module imports.
-With `--explain --top N`, Jeny shows compact components and limits both
-module rows and imports per module to N. JSON retains the full selection.
+table in path order. `--explain` shows up to 20 findings and 20 modules
+by default. The same limit applies to members, nested cycles and edges
+per component, imports per module, names per import and scanner warnings.
+Jeny reports omitted counts and abbreviates long paths through the graph.
+Default graph details stop at a complete line within 64 KiB.
+Use `--explain --top N` to choose the row limit and lift that size cap.
+JSON retains the full
+selection, including every import site and the full shortest paths.
 
 Fan-in counts importing files
 and fan-out counts imported files. Depth is the longest outgoing chain

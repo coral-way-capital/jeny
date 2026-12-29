@@ -92,18 +92,30 @@ priv fn show_modules(mut text: str, modules: Vec<ModuleReport>, explain: bool, l
             for j in 0..std.num.min(m.imports.len(), limit) {
                 let link = m.imports[j]
                 text.push("       L${link.line} -> ${printable(link.path)}")
-                show_import_kind(mut text, link.kind, link.names, link.dynamic)
+                show_import_kind(mut text, link.kind, link.names, link.dynamic, limit)
             }
-            more_rows(mut text, m.imports.len(), limit)
+            more_details(mut text, m.imports.len(), limit, "import")
         }
     }
-    more_rows(mut text, modules.len(), limit)
+    more_details(mut text, modules.len(), limit, "module")
 }
 
-priv fn show_import_kind(mut text: str, kind: str, names: Vec<str>, dynamic: bool) {
+priv fn graph_list(items: Vec<str>, limit: u64) -> str {
+    let text = ""
+    for i in 0..std.num.min(items.len(), limit) {
+        if i > 0 { text.push(", ") }
+        let item = items[i]
+        if limit != std.u64.MAX && item.len() > 256 { text.push("${printable(clipped(item, 256))}…") }
+        else { text.push(printable(item)) }
+    }
+    text
+}
+
+priv fn show_import_kind(mut text: str, kind: str, names: Vec<str>, dynamic: bool, limit: u64) {
     text.push("   ${kind}")
     if dynamic { text.push("   dynamic") }
-    if !names.is_empty() { text.push("   ${printable(std.text.join(names, ", "))}") }
+    if !names.is_empty() { text.push("   ${graph_list(names, limit)}") }
+    if names.len() > limit { text.push("   … ${counted(names.len() - limit, "more name")} (use --json)") }
     text.push("\n")
 }
 
@@ -113,16 +125,21 @@ priv fn component_kind(row: Insight) -> str {
         else { "mixed, no value cycle" }
 }
 
-priv fn show_component(mut text: str, row: Insight) {
+priv fn show_component(mut text: str, row: Insight, limit: u64 = std.u64.MAX) {
     if row.members.is_empty() { return }
-    text.push("    Members (${component_kind(row)})   ${printable(std.text.join(row.members, ", "))}\n")
-    for path in row.nested_cycles {
+    text.push("    Members (${component_kind(row)})   ${graph_list(row.members, limit)}\n")
+    more_details(mut text, row.members.len(), limit, "member")
+    for i in 0..std.num.min(limit, row.nested_cycles.len()) {
+        let path = row.nested_cycles[i]
         text.push("    Nested cycle   ${printable(std.text.join(path, " -> "))}\n")
     }
-    for edge in row.edges {
+    more_details(mut text, row.nested_cycles.len(), limit, "nested cycle")
+    for i in 0..std.num.min(limit, row.edges.len()) {
+        let edge = row.edges[i]
         text.push("      ${printable(edge.from)}:${edge.line} -> ${printable(edge.to)}")
-        show_import_kind(mut text, edge.kind, edge.names, edge.dynamic)
+        show_import_kind(mut text, edge.kind, edge.names, edge.dynamic, limit)
     }
+    more_details(mut text, row.edges.len(), limit, "edge")
 }
 
 priv fn compact_cycle(cycle: Vec<str>) -> str {
@@ -144,34 +161,48 @@ priv fn show_cycle_summary(mut text: str, result: Outcome, top: u64) {
     text.push("\n")
 }
 
-priv fn brief_components(mut text: str, rows: Vec<Insight>, top: u64) {
+priv fn show_components(mut text: str, rows: Vec<Insight>, top: u64, explain: bool) {
     for i in 0..std.num.min(rows.len(), top) {
         let row = rows[i]
         if row.cycle.is_empty() {
-            short_line(mut text, "  ${row.rule}   ${show_location(row.location)} -> ${printable(row.symbol)}")
+            if explain { show_insight(mut text, row, true) }
+            else { short_line(mut text, "  ${row.rule}   ${show_location(row.location)} -> ${printable(row.symbol)}") }
             continue
         }
         let size = counted(row.members.len(), "member")
         text.push("  ${row.rule}   ${component_kind(row)}   ${size}   ${counted(row.edges.len(), "edge")}\n")
-        short_line(mut text, "    ${compact_cycle(row.cycle)}")
-        if !row.nested_cycles.is_empty() {
+        if explain && row.cycle.len() - 1 <= top {
+            text.push("    ${printable(std.text.join(row.cycle, " -> "))}\n")
+        } else { short_line(mut text, "    ${compact_cycle(row.cycle)}") }
+        if explain { show_component(mut text, row, top) }
+        else if !row.nested_cycles.is_empty() {
             short_line(mut text, "    ${counted(row.nested_cycles.len(), "nested cycle")}   ${compact_cycle(row.nested_cycles[0])}")
         }
     }
-    more_rows(mut text, rows.len(), top)
+    more_details(mut text, rows.len(), top, "finding")
 }
 
-priv fn show_coupling(mut text: str, result: Outcome, opts: Options) {
+// Long paths and wide import lists can fill many screens even with row
+// limits. Stop at a complete line and keep the command totals below it.
+priv fn bound_graph_text(mut text: str) {
+    if text.len() <= 65536 { return }
+    let prefix = clipped(text, 65536)
+    let end = (prefix.rfind("\n") ?? 0) + 1
+    let hidden = std.bytes.count_byte(text[end..], '\n')
+    text = prefix[0..end].clone()
+    more_details(mut text, hidden, 0, "line")
+}
+
+priv fn show_coupling(mut text: str, result: Outcome, opts: Options, limit: u64) {
     let .Some(modules) = result.modules else { return }
     show_cycle_summary(mut text, result, opts.top)
-    if opts.explain && !opts.top_set {
-        show_ranked(mut text, result, true)
-        show_modules(mut text, modules, true, std.u64.MAX)
-        return
-    }
-    brief_components(mut text, result.findings, opts.top)
-    if opts.top_set { show_modules(mut text, modules, opts.explain, opts.top) }
+    let top = if opts.explain { limit } else { opts.top }
+    let details = ""
+    show_components(mut details, result.findings, top, opts.explain)
+    if opts.explain || opts.top_set { show_modules(mut details, modules, opts.explain, top) }
     else if !modules.is_empty() {
-        text.push("  Use --top N for modules or --explain for all members and imports.\n")
+        details.push("  Use --top N for modules, --explain for details or --json for the full graph.\n")
     }
+    if opts.explain && !opts.top_set { bound_graph_text(mut details) }
+    text.push(details)
 }

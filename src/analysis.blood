@@ -268,7 +268,7 @@ priv fn show_results(mut out: str, result: Outcome, opts: Options, top: u64) {
     show_work(mut out, result)
     show_selection(mut out, result.function_metrics, result.limits)
     show_hotspots(mut out, result)
-    if result.command == "coupling" { show_coupling(mut out, result, opts) }
+    if result.command == "coupling" { show_coupling(mut out, result, opts, top) }
     else if brief_report(result, opts) { brief_advice(mut out, result.findings, opts.top) }
     else if result.command != "next" { show_ranked(mut out, result, opts.explain, top) }
     show_context(mut out, result, opts.explain, top)
@@ -276,7 +276,10 @@ priv fn show_results(mut out: str, result: Outcome, opts: Options, top: u64) {
 
 priv fn outcome_limit(opts: Options) -> u64 {
     if opts.command is .Prune && opts.top_set { return opts.top }
-    if opts.command is .Coupling && (opts.top_set || (!opts.explain && !opts.functions)) { return opts.top }
+    if opts.command is .Coupling {
+        if opts.explain && !opts.top_set { return 20 }
+        if opts.top_set || !opts.functions { return opts.top }
+    }
     std.u64.MAX
 }
 

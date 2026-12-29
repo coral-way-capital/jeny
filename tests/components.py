@@ -103,7 +103,12 @@ class Components(unittest.TestCase):
             full = self.report(*args)
             self.assertEqual(len(full["modules"]), 120)
             self.assertEqual(len(full["findings"][0]["edges"]), 120)
-        self.assertIn("unit119.ts", self.run_jeny("coupling", "--explain"))
+        explain = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(explain), 6000)
+        self.assertNotIn("unit119.ts", explain)
+        for label in ("100 more members", "100 more edges", "100 more modules", "--json"):
+            self.assertIn(label, explain)
+        self.assertIn("unit119.ts", self.run_jeny("coupling", "--explain", "--top=120"))
         self.write("unit119.ts", "export const end = true;")
         clean = self.run_jeny("coupling")
         self.assertIn("0 cycles", clean)
@@ -113,6 +118,50 @@ class Components(unittest.TestCase):
         self.assertIn("L1 -> unit001.ts", limited)
         self.assertNotIn("L2 ->", limited)
         self.assertIn("118 more", limited)
+
+    def test_explain_bounds_imports_names_nested_cycles_and_findings(self):
+        names = ", ".join(f"name{i}" for i in range(80))
+        source = [f"import {{ {names} }} from './leaf000';\n"]
+        for i in range(100):
+            name = f"leaf{i:03d}"
+            source.append(f"import './{name}';\n")
+            self.write(f"{name}.ts", "import './hub';")
+        self.write("hub.ts", "".join(source))
+        for i in range(30):
+            # Place the hub inside both the module and component limits.
+            group = f"group{i:02d}" if i < 15 else f"other{i:02d}"
+            self.write(f"{group}.ts", f"import './{group}';")
+        text = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(text), 16000)
+        for label in ("11 more findings", "79 more nested cycles", "81 more imports",
+                      "60 more names", "111 more modules"):
+            self.assertIn(label, text)
+        self.assertNotIn("name79", text)
+        data = self.report("coupling", "--explain", "--top=1", "--path", "hub.ts")
+        self.assertEqual(len(data["modules"]), 1)
+        self.assertEqual(len(data["modules"][0]["imports"]), 101)
+        self.assertEqual(len(data["modules"][0]["imports"][0]["names"]), 80)
+        self.assertEqual(len(data["findings"][0]["nested_cycles"]), 99)
+        self.assertEqual(len(data["findings"][0]["edges"]), 201)
+
+    def test_explain_bounds_warnings_and_preserves_incomplete_status(self):
+        for i in range(35):
+            self.write(f"broken{i}.ts", "function unfinished() {")
+        result = subprocess.run([JENY, "coupling", "--explain"], cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("15 more warnings", result.stdout)
+        self.assertIn("35 warnings", result.stdout)
+
+    def test_wide_imports_cannot_expand_default_explain_past_the_text_budget(self):
+        names = ", ".join("veryLongName" * 6 + str(i) for i in range(20))
+        self.write("types.ts", "export const value = 0;")
+        for i in range(12):
+            self.write(f"importer{i}.ts", f"export {{ {names} }} from './types';\n" * 12)
+        text = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(text.encode()), 66000)
+        self.assertIn("more lines", text)
+        self.assertIn("13 files", text)
+        self.assertGreater(len(self.run_jeny("coupling", "--explain", "--top=20")), 100000)
 
     def test_literal_return_import_connects_large_groups_without_hiding_a_pair(self):
         for i in range(362):
