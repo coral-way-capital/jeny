@@ -135,6 +135,7 @@ priv fn mark_declarations(t: Vec<Token>, scopes: Vec<Scope>, lang: Language) -> 
         if before(t, i) == "async" { i -= 1 }
         if before(t, i) == "=" {
             if assigned_function(t, i - 1) is .Some(name) { ends[name] = 0 }
+            else if constant_function(t, i - 1) is .Some(name) { ends[name] = 0 }
         }
     }
     ends

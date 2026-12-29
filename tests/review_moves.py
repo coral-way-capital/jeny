@@ -105,6 +105,58 @@ class ReviewMoves(unittest.TestCase):
         row, = [r for r in self.review()["findings"] if r["rule"] == "fewer-assertions"]
         self.assertEqual(row["location"]["path"], "checks.ts")
 
+    def test_named_test_callbacks_and_direct_generic_calls(self):
+        path = self.write("suite.test.ts", "test('size', () => expect(items.length).toEqual(2))")
+        self.commit()
+        helper = "function check<T>() { expect(items.length).toEqual(2) }\n"
+        for args in ("check, 5000", "check,", "{ timeout: 5000 }, check",
+                     "() => check<Item>()", "() => check<Array<Item>>()"):
+            path.write_text(helper + f"test('size', {args})")
+            result = self.review("--rule", "fewer-assertions")
+            self.assertEqual(result["findings"], [], args)
+        for args in ("() => defer(check,)", "() => defer(1, check)", "() => obj.check<Item>()",
+                     "() => { const check = stub; check<Item>() }", "() => work(), check"):
+            path.write_text(helper + f"test('size', {args})")
+            row, = self.review("--rule", "fewer-assertions")["findings"]
+            self.assertIn("1 to 0", row["reason"], args)
+
+    def test_repeated_assertion_helpers_keep_counts_and_matcher_ambiguity(self):
+        body = "function check(x) { expect(x).toBe(1); }\ntest('many', () => { %s })"
+        path = self.write("suite.test.ts", body % ("check(1);" * 30))
+        self.commit()
+        path.write_text((body % ("check(1);" * 29)).replace("toBe(1)", "toBeTruthy()"))
+        rows = self.review("--no-duplicates", "--rule", "assertion-changed", "--rule", "fewer-assertions")
+        row, = rows["findings"]
+        self.assertEqual(row["rule"], "fewer-assertions")
+        self.assertIn("30 to 29", row["reason"])
+
+    def test_imported_test_helpers_use_the_exported_binding(self):
+        case = self.write("suite.test.ts", "test('count', () => expect(value).toBe(42))")
+        self.commit()
+        body = "function verify(){ expect(value).toBe(42); }"
+        helper = self.write("checks.ts", "")
+        for names, code in (("check", "export default " + body),
+                            ("{ check }", body + " export { verify as check };"),
+                            ("{ verify as check }", body + " export { verify };")):
+            case.write_text(f"import {names} from './checks'; test('count', check)")
+            helper.write_text(code)
+            self.assertFalse(self.review("--rule", "fewer-assertions")["findings"])
+            helper.write_text(body + " export function other(){}")
+            self.assertTrue(self.review("--rule", "fewer-assertions")["findings"])
+
+    def test_typed_and_named_function_expressions_count_only_when_called(self):
+        path = self.write("sizes.test.ts", "test('size', () => expect(n).toEqual(2))")
+        self.commit()
+        for head in ("const check: Checker = () =>", "const check: () => void = () =>",
+                     "const check = function inner()"):
+            helper = head + " { expect(n).toEqual(2) };"
+            for source in (helper + " test('size', () => check())",
+                           "test('size', () => { " + helper + " check(); })"):
+                path.write_text(source)
+                self.assertFalse(self.review("--rule", "fewer-assertions")["findings"], head)
+            path.write_text("test('size', () => { " + helper + " })")
+            self.assertTrue(self.review("--rule", "fewer-assertions")["findings"], head)
+
     def test_parameter_object_preserves_reads_and_exposes_exported_calling_convention(self):
         path = self.write("price.ts", """export function cost(input, rate, size) {
   if (size > 12) return 0;

@@ -42,7 +42,8 @@ priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disa
         title: quoted_text(span.title) ?? span.title.clone(),
         skipped: span.skipped || disabled, location: at_line(path, t[span.first].line),
     }
-    let body = AssertionSpan { start: span.first + 1, end: span.last, test_body: true }
+    let body = AssertionSpan { start: span.first + 1, end: span.last }
+    if is_web(lang) { body.callback = test_callback(t, span) }
     assertion_body(mut item, t, lang, body, locals)
     item
 }

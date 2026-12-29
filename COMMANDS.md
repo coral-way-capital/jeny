@@ -656,8 +656,10 @@ helper alone need not fail CI.
   It checks for skips, missing titles, fewer recognizable assertions and
   a small set of JS and TypeScript matcher changes such as `toEqual` to
   `toBeDefined`. For JavaScript and TypeScript, review follows direct
-  calls to named local functions and constant arrows, including helpers
-  brought in by a named local import. Each call site counts. Recursive
+  calls to named local functions and constant arrows, including direct
+  TypeScript calls with type arguments and named test callbacks. It
+  resolves named and default imports of those functions from local files
+  with recognizable assertions. Each call site counts. Recursive
   paths stop at the repeated call, and expansion is limited to 16 levels
   and 4,096 calls per test. Dynamic dispatch, unrecognized imports and
   renamed tests can still need manual review.
