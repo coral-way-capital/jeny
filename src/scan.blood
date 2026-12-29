@@ -239,7 +239,7 @@ priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
     let paths = discover(opts, mut report, mut corpus.facts)
     let prior = report.warnings.len()
     for path in paths { read_source(mut report, mut corpus, path) }
-    if opts.command is .Next | .Improve { display_warnings(mut report, prior) }
+    if opts.command is .Scan | .Check | .Next | .Improve { display_warnings(mut report, prior) }
     if report.files.is_empty() && report.warnings.is_empty() {
         warn(mut report, opts.root, "No supported source files found.")
     }

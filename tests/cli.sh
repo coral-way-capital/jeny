@@ -48,7 +48,7 @@ contains 'Analysis complete   0 scanner warnings'
 expect_status 1 check examples
 contains 'Analysis complete   0 scanner warnings'
 contains 'Quality check failed   3 findings'
-contains 'also at checkout.ts'
+contains 'also at examples/checkout.ts'
 expect_status 0 scan examples --explain
 contains '1 entry  +10 match (L2)  +1 if (L4)  +1 && (L4)'
 expect_status 0 scan examples --json --explain
@@ -75,7 +75,7 @@ contains 'delivery_fee  17 > 15'
 contains '+4 if (L6)'
 contains 'Statement follows an unconditional return on line 14.'
 contains 'receipt.js:1-11  (67 tokens)'
-contains 'also at cart.ts:3-13'
+contains 'also at demo/cart.ts:3-13'
 contains 'subtotal -> sum'
 contains '5 findings'
 expect_status 1 check demo --json --explain

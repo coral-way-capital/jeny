@@ -140,6 +140,7 @@ priv fn scan_summary(report: Report, check: bool) -> str {
         out.push("Quality check ${verdict}   ")
     }
     out.push(label_count(report.findings.len(), "finding"))
+    if report.summary.suppressed > 0 { out.push("   ${report.summary.suppressed} suppressed") }
     out.push("   ")
     out.push(label_count(report.summary.duplicated_blocks, "duplicate block"))
     out.push("\n")
@@ -179,7 +180,6 @@ priv fn render(report: Report, opts: Options, check: bool) -> str {
     else { brief_scan(mut out, report, opts.top, opts.metrics && opts.filters.rules.is_empty()) }
     if report.ai is .Some(ai) { out.push(show_ai(ai)) }
     if !report.duplicates_enabled { out.push("\nDuplicate detection disabled.\n") }
-    show_suppressed(mut out, report.summary.suppressed)
     out.push(scan_summary(report, check))
     out
 }
@@ -307,6 +307,7 @@ priv fn finish_command(mut analysis: Analysis, opts: Options) -> u8 needs { std.
         } else { incomplete_ai() }
         analysis.report.ai = .Some(move notes)
     }
+    display_scan(mut analysis.report)
     emit_report(analysis.report, opts)?
 }
 

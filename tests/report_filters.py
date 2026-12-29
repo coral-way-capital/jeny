@@ -86,6 +86,34 @@ class Filters(unittest.TestCase):
         result = subprocess.run(args, cwd=self.root / "pkg", env={"PATH": ""}, capture_output=True, check=True)
         self.assertEqual(len(json.loads(result.stdout)["findings"]), 2)
 
+    def test_scan_display_paths_include_the_selected_directory_once(self):
+        self.write("src/lib/read.ts", "export function read() { try { load() } catch { return null } }")
+        for cmd, code in (("scan", 0), ("check", 1), ("metrics", 0)):
+            args = (cmd, "./src/", "--path", "src/lib/**", "--rule", "silent-failure")
+            data = self.data(*args, code=code)
+            self.assertEqual(data["files"][0]["path"], "src/lib/read.ts")
+            self.assertEqual(data["findings"][0]["location"]["path"], "src/lib/read.ts")
+            self.assertIn("src/lib/read.ts:1", self.run_cli(*args, "--explain", code=code))
+        report = self.data("scan", ROOT / "demo", "--path", "cart.ts", "--rule", "renamed-duplicate")
+        copy, = report["findings"]
+        for key in ("location", "original"):
+            self.assertTrue(Path(copy[key]["path"]).is_file())
+        deep = "long" * 32 + "/worker.ts"
+        self.write("src/" + deep, self.a)
+        self.assertIn("src/" + deep + ":2", self.run_cli("scan", "src", "--rule", "dead-code"))
+        self.write("src/lib/bad.ts", "function broken( {")
+        broken = self.data("scan", "src", code=2)
+        self.assertEqual(broken["warnings"][0]["path"], "src/lib/bad.ts")
+
+    def test_scan_counts_suppressions_on_the_verdict_line(self):
+        self.config([{"rule": "dead-code", "path": "ui/**"}])
+        for cmd, code in (("scan", 0), ("check", 1)):
+            text = self.run_cli(cmd, code=code)
+            self.assertIn("5 findings   1 suppressed   0 duplicate blocks", text)
+            self.assertEqual(text.count("suppressed"), 1)
+        shown = self.run_cli("check", "--path", "ui", "--rule", "dead-code")
+        self.assertIn("Quality check passed   0 findings   1 suppressed", shown)
+
     def test_prune_coupling_and_review(self):
         data = self.data("prune", "--path", "qa", "--rule", "unused-import")
         self.assertEqual([(r["location"]["path"], r["rule"]) for r in data["findings"]],

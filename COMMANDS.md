@@ -221,6 +221,10 @@ review. A path can be a file, a directory prefix or a glob. Subdirectory
 scans accept paths relative to the scan root or the repository root.
 For example, `jeny improve src --path 'src/parsers/**'` and
 `jeny improve src --path 'parsers/**'` both select files in `src/parsers`.
+In text and JSON, `scan src`, `check src` and `metrics src` include the
+`src/` prefix on files, warnings and both sides of copies. Open those paths
+from the working directory without adding `root` again. When exceptions
+apply, the scan summary shows the suppressed count next to visible findings.
 Quote globs to prevent shell expansion. A bare `*.ts` matches basenames.
 Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.

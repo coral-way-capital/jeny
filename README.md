@@ -351,7 +351,10 @@ with exit 2. For `scan` and `check`, `--json` emits one object with the
 version, root, limits, enabled checks, summary, files and functions,
 findings, and warnings. Use `--json --explain` for decision-level evidence.
 
-Findings use paths relative to `root`. Metric findings carry `value` and
+For `scan src`, file and finding paths include `src/` so you can open them
+from the directory where you ran Jeny. An absolute scan path produces
+absolute paths. The `root` field identifies the scan directory.
+Metric findings carry `value` and
 `threshold`. Copies include `location`, `original` and, when applicable,
 `renames`. The `renamed_blocks` count is included in `duplicated_blocks`.
 Reference and unreachable findings carry `symbol` and `reason` and use
@@ -387,7 +390,9 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   present, both must match. The reason is optional. For a single site,
   put `// jeny-ignore-next-line silent-failure -- a failed check denies access`
   immediately above the flagged line. The file still contributes to other checks.
-  Reports show the count in `summary.suppressed`. Review flags new suppression
+  Scan and check show the suppressed count beside the finding total when
+  exceptions apply. JSON keeps the count in `summary.suppressed`.
+  Review flags new suppression
   comments and distinguishes scoped exceptions with a reason.
   See [silent failures](COMMANDS.md#metrics-and-silent-failures) for how
   to interpret fail-closed values and empty-object fallbacks.
