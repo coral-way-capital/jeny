@@ -79,7 +79,7 @@ priv fn review(before: Analysis, after: Analysis, opts: Options) -> Outcome {
     if !result.warnings.is_empty() { return result }
     let scope = review_scope(before, after)
     compare_revisions(mut result, left, right, matches)
-    compare_tests(mut result, left, right)
+    compare_tests(mut result, left, right, scope)
     compare_findings(mut result, before, after, matches, scope)
     compare_work(mut result, before, after, matches.paths)
     if opts.command is .Review {

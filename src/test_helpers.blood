@@ -1,0 +1,127 @@
+namespace jeny
+
+priv struct TestHelpers {
+    bodies: Map<str, TestCase> = Map.new(),
+    exported: Map<str, str> = Map.new(),
+    imports: Map<str, NamedImport> = Map.new(),
+    files: Set<str> = Set.new(),
+}
+
+// Named imports carry the originating file and any local alias. A matching
+// function name elsewhere in the project is insufficient evidence.
+priv fn test_imports(mut helpers: TestHelpers, path: str, t: Vec<Token>) {
+    for i in 0..t.len() {
+        if t[i].text != "import" || word(t, i + 1) == "type" { continue }
+        let from = import_end(t, i)
+        if from == i || before(t, from) != "}" { continue }
+        let .Some(module) = caller_module(t, from, path) else { continue }
+        let open = t[from - 1].mate
+        for k in open + 1..from - 1 {
+            if !binding_start(t, k) { continue }
+            let .Some(link) = import_pair(t, k, module) else { continue }
+            helpers.imports.insert("${path}\u{0}${link.local}", link.clone())
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AssertionSpan {
+    start: u64,
+    end: u64,
+    test_body: bool = false,
+}
+
+priv fn assertion_call(mut item: TestCase, t: Vec<Token>, i: u64, body: AssertionSpan, locals: LocalFunctions) {
+    let callback = body.test_body && i + 1 == body.end && before(t, i) == ","
+    if !callback && !free_call(t, i) { return }
+    if local_scope(locals, t, i) is .Some(entry) {
+        item.calls.push(line_key(item.location.path, entry.head))
+    } else {
+        item.calls.push("${item.location.path}\u{0}${t[i].text}")
+    }
+}
+
+priv fn assertion_body(mut item: TestCase, t: Vec<Token>, lang: Language, body: AssertionSpan, locals: LocalFunctions) {
+    let i = body.start
+    while i < body.end {
+        if (try locals.ends.get(i)) is .Ok(last) { i = last + 1; continue }
+        if assertion(t, i, lang) {
+            item.count += 1
+            if is_web(lang) { record_check(mut item, t, i) }
+        } else if is_web(lang) && named_reference(t, i) {
+            assertion_call(mut item, t, i, body, locals)
+        }
+        i += 1
+    }
+}
+
+priv fn assertion_file(path: str, t: Vec<Token>, lang: Language) -> bool {
+    if test_file(path) { return true }
+    for i in 0..t.len() { if assertion(t, i, lang) { return true } }
+    false
+}
+
+priv fn collect_test_helpers(mut helpers: TestHelpers, path: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>, locals: LocalFunctions) {
+    test_imports(mut helpers, path, t)
+    for s in scopes {
+        if !locals.ends.contains(s.head) { continue }
+        let id = line_key(path, s.head)
+        if before(t, header_start(t, s.head)) == "export" {
+            unique_key(mut helpers.exported, "${path}\u{0}${s.name}", id)
+        }
+        let body = TestCase { title: s.name.clone(), skipped: false, location: at_line(path, t[s.head].line) }
+        assertion_body(mut body, t, lang, AssertionSpan { start: s.first, end: s.limit }, locals)
+        helpers.bodies.insert(move id, move body)
+    }
+}
+
+priv fn test_helper_id(helpers: TestHelpers, call: str) -> str {
+    let .Some(link) = helpers.imports.get_view(call) else { return call.clone() }
+    let site = ImportSite { file: "", target: link.source.clone(), line: link.line, lang: .TypeScript }
+    let .Some(path) = resolved_site(helpers.files, ImportTable {}, site) else { return "" }
+    helpers.exported.get_str("${path}\u{0}${link.exported}") ?? ""
+}
+
+// Count each static invocation, stopping recursive paths and bounding
+// repeated expansion of a branching call graph.
+priv fn follow_assertions(mut result: TestCase, calls: Vec<str>, helpers: TestHelpers, mut active: Vec<str>, mut budget: u64) {
+    if active.len() >= 16 { return }
+    for call in calls {
+        if budget == 0 { return }
+        budget -= 1
+        let id = test_helper_id(helpers, call)
+        let .Some(body) = helpers.bodies.get_view(id) else { continue }
+        if active.contains(id) { continue }
+        result.count += body.count
+        result.helpers.push(body.location.clone())
+        for key in body.checks.keys_view() {
+            let .Some(checks) = body.checks.get_view(key) else { continue }
+            for check in checks { result.checks.push_entry(key.clone(), check.clone()) }
+        }
+        active.push(move id)
+        follow_assertions(mut result, body.calls, helpers, mut active, mut budget)
+        let _ = active.pop() ?? ""
+    }
+}
+
+priv fn expanded_case(item: TestCase, helpers: TestHelpers) -> TestCase {
+    let result = item.clone()
+    let active: Vec<str> = []
+    let budget: u64 = 4096
+    follow_assertions(mut result, item.calls, helpers, mut active, mut budget)
+    result
+}
+
+// The test file may be unchanged, and a helper losing its final assertion
+// may no longer be indexed. Keep the original site as evidence in that case.
+priv fn cite_changed_helper(mut row: Insight, a: TestCase, b: TestCase, scope: ReviewScope) {
+    for loc in b.helpers {
+        if scope.changed.contains_str(loc.path) { row.location = loc.clone(); return }
+    }
+    for loc in a.helpers {
+        if !scope.changed.contains_str(loc.path) { continue }
+        row.location = loc.clone()
+        row.side = "before"
+        return
+    }
+}

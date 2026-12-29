@@ -7,6 +7,7 @@ priv struct ReviewIndex {
     lines: Map<str, Vec<CodeLine>> = Map.new(),
     catches: Map<str, Vec<u64>> = Map.new(),
     copies: Vec<CopyContent> = [],
+    test_helpers: TestHelpers = TestHelpers {},
     cases: Map<str, Vec<TestCase>> = Map.new(),
 }
 
@@ -146,7 +147,7 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
 }
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
-    collect_cases(mut index, path, lang, t)
+    collect_cases(mut index, path, lang, t, scopes)
     review_sites(mut index, path, t)
     let frames: Vec<Container> = []
     let cursor: u64 = 0

@@ -1,0 +1,70 @@
+namespace jeny
+
+// Resolve free calls within the enclosing block. Methods, object properties
+// and function expressions passed as arguments do not introduce local names.
+@derive(Copy)
+priv struct LocalFunction {
+    scope: u64,
+    head: u64,
+    first: u64,
+    limit: u64,
+}
+
+priv struct LocalFunctions {
+    names: Map<str, Vec<LocalFunction>> = Map.new(),
+    ends: Map<u64, u64> = Map.new(),
+}
+
+priv fn local_function(t: Vec<Token>, s: Scope) -> bool {
+    let i = s.head
+    if before(t, i) == "async" { i -= 1 }
+    if before(t, i) == "=" {
+        if i < 3 || !identifier_at(t, i - 2) || t[i - 2].text != s.name { return false }
+        return t[i - 3].text == "const"
+    }
+    if t[s.head].text != "function" || !identifier_at(t, s.head + 1) { return false }
+    match before(t, i) {
+        "" | "export" | "default" | "{" | "}" | ";" => true,
+        "(" | "," | ":" | "return" => false,
+        _ => t[i - 1].last < t[i].line,
+    }
+}
+
+priv fn helper_block(mut blocks: Vec<u64>, t: Vec<Token>, mut cursor: u64, head: u64) -> u64 {
+    while cursor < head {
+        if t[cursor].text == "{" && paired(t, cursor) { blocks.push(cursor + 1) }
+        if t[cursor].text == "}" && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
+        cursor += 1
+    }
+    blocks[blocks.len() - 1]
+}
+
+priv fn local_functions(t: Vec<Token>, scopes: Vec<Scope>) -> LocalFunctions {
+    let result = LocalFunctions {}
+    let blocks: Vec<u64> = [0]
+    let cursor: u64 = 0
+    for k in 0..scopes.len() {
+        let s = scopes[k]
+        if !local_function(t, s) { continue }
+        let first = helper_block(mut blocks, t, mut cursor, s.head)
+        let limit = if first == 0 { t.len() } else { t[first - 1].mate }
+        let entry = LocalFunction { scope: k, head: s.head, first: first, limit: limit }
+        result.names.push_entry(s.name.clone(), entry)
+        result.ends.insert(s.head, s.last)
+    }
+    result
+}
+
+priv fn local_scope(locals: LocalFunctions, t: Vec<Token>, i: u64) -> Option<LocalFunction> {
+    if !named_reference(t, i) { return .None }
+    let .Some(entries) = locals.names.get_view(t[i].text) else { return .None }
+    let best: Option<LocalFunction> = .None
+    let start: u64 = 0
+    for entry in entries {
+        if i < entry.first || i >= entry.limit || entry.first < start { continue }
+        if entry.first == start && best.is_some() { return .None }
+        start = entry.first
+        best = .Some(entry)
+    }
+    best
+}

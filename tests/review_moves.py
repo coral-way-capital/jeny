@@ -59,6 +59,52 @@ class ReviewMoves(unittest.TestCase):
                 self.assertIs(row["changed_file"], row["location"]["path"] in changed)
         return out
 
+    def test_assertions_follow_called_helpers_and_still_detect_deletions(self):
+        checks = [f"expect(row[{n}]).toEqual({n});" for n in range(102)]
+        path = self.write("payments.test.ts",
+                          "test('records', async () => {\n" + "\n".join(checks) + "\n});")
+        self.commit()
+        split = ("test('records', async () => { await first(); second(); });\n"
+                 "async function first() { verify(); }\n"
+                 "const verify = () => {\n" + "\n".join(checks[:53]) + "\n};\n"
+                 "function second() {\n" + "\n".join(checks[53:]) + "\n}")
+        path.write_text(split)
+        args = ["--since", "main", "--no-duplicates"]
+        self.assertFalse([f for f in self.review(*args)["findings"] if "assertion" in f["rule"]])
+        path.write_text(split.replace(checks[-1], "").replace("toEqual(0)", "toBeTruthy()"))
+        rows = {r["rule"]: r for r in self.review(*args)["findings"]}
+        self.assertIn("102 to 101", rows["fewer-assertions"]["reason"])
+        self.assertEqual(rows["assertion-changed"]["location"]["line"], 4)
+
+    def test_assertion_calls_respect_scope_recursion_and_multiplicity(self):
+        path = self.write("suite.js", "it('numbers', () => { assert(1); assert(2); });")
+        self.commit()
+        body = ("describe('group', () => { const check = n => assert.ok(n);\n"
+                "it('numbers', () => { check(1); check(2); }); });")
+        path.write_text(body)
+        self.assertFalse([r for r in self.review()["findings"] if "assertion" in r["rule"]])
+        for changed in [body.replace("check(2);", ""),
+                        "it('numbers', () => { function uncalled() { assert(1); assert(2); } });",
+                        "it('numbers', () => { obj.check(); }); function check(){ assert(1); assert(2); }",
+                        "it('numbers', check); function check(){ assert(1); check(); }",
+                        "it('numbers', (check) => check()); function check(){ assert(1); assert(2); }"]:
+            path.write_text(changed)
+            self.assertIn("fewer-assertions", {r["rule"] for r in self.review()["findings"]}, changed)
+
+    def test_imported_assertions_retain_matcher_location_and_changed_scope(self):
+        path = self.write("tests/count.test.ts", "it('counts', () => expect(count).toBe(2));")
+        self.commit()
+        path.write_text("import { verify as check } from '../checks';\nit('counts', check);")
+        helper = self.write("checks.ts", "export function verify() {\n expect(count).toBe(2);\n}")
+        self.assertFalse([r for r in self.review()["findings"] if "assertion" in r["rule"]])
+        self.commit()
+        helper.write_text("export function verify() {\n expect(count).toBeDefined();\n}")
+        row, = [r for r in self.review()["findings"] if r["rule"] == "assertion-changed"]
+        self.assertEqual((row["location"]["path"], row["location"]["line"]), ("checks.ts", 2))
+        helper.write_text("export function verify() {}")
+        row, = [r for r in self.review()["findings"] if r["rule"] == "fewer-assertions"]
+        self.assertEqual(row["location"]["path"], "checks.ts")
+
     def test_unchanged_and_shifted_fallback_returns(self):
         text = "export function value(input) { if (ok) return input; return null; }\n"
         self.write("stable.js", text)

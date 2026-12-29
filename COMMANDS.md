@@ -572,7 +572,12 @@ helper alone need not fail CI.
 - Jeny pairs uniquely named tests in the same language even across files.
   It checks for skips, missing titles, fewer recognizable assertions and
   a small set of JS and TypeScript matcher changes such as `toEqual` to
-  `toBeDefined`. A rename can appear as a missing test. Check the evidence.
+  `toBeDefined`. For JavaScript and TypeScript, review follows direct
+  calls to named local functions and constant arrows, including helpers
+  brought in by a named local import. Each call site counts. Recursive
+  paths stop at the repeated call, and expansion is limited to 16 levels
+  and 4,096 calls per test. Dynamic dispatch, unrecognized imports and
+  renamed tests can still need manual review.
 - Jeny compares new violations and increases above a configured limit.
   Clone comparisons reserve unchanged copies first. After a split, review
   can match at least two thirds of a block to unused token sequences from
