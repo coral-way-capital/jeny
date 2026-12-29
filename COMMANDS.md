@@ -13,7 +13,10 @@ to either command to request model advice.
 
 ## Agent workflow
 
-`jeny next [PATH] --json` returns `available` and an ordered `tasks` array.
+`jeny next [PATH] --json` reports the full in-scope queue in
+`summary.available_tasks` and the number returned in `summary.selected_tasks`.
+For example, a queue of 24 tasks with the default limit shows 24 available
+and 1 selected. The top-level `available` also counts the full queue.
 `findings` mirrors the selected tasks in rank order, keyed by the same
 `id`. `summary.findings` counts the selected rows. Use `tasks` for the full
 constraints and edit instructions. Paths in `next src` include `src/` so
@@ -27,8 +30,10 @@ on exit 0 means the selection has no ranked tasks. Exit 2 means the scan was
 incomplete. Manual tasks sort after eligible edits and carry `manual_reason`.
 Review uncertain deletions, silent errors, tests and unnamed functions by hand.
 
-Use `jeny next --path 'src/**' --rule simplify-function --limit 5` to skip
-hotspots outside the current cleanup. Filters apply to the task's primary
+An unscoped `jeny next` can rank a hotspot outside your planned cleanup
+first. Pass `--path 'src/**'` when other directories are out of scope.
+Use `jeny next --path 'src/**' --rule simplify-function --limit 5` for
+just the first five simplifications there. Filters apply to the task's primary
 path and rule before the limit and provider selection. `available` counts
 matching tasks and `filtered_out` counts tasks outside the requested scope.
 An unfiltered queue with tasks includes a `scope_hint` in JSON. Task IDs

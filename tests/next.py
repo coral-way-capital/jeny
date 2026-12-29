@@ -30,6 +30,11 @@ class NextTests(unittest.TestCase):
 
     def assert_selected(self, result):
         tasks = result["tasks"]
+        if "available" in result:
+            self.assertEqual(result["summary"]["available_tasks"], result["available"])
+            self.assertEqual(result["summary"]["selected_tasks"], len(tasks))
+        else:
+            self.assertNotIn("available_tasks", result["summary"])
         self.assertEqual(result["summary"]["findings"], len(tasks))
         self.assertEqual(len(result["findings"]), len(tasks))
         for task, finding in zip(tasks, result["findings"]):
@@ -43,10 +48,29 @@ class NextTests(unittest.TestCase):
         for number in range(24):
             (self.src / f"file{number}.ts").write_text(
                 f'import {{ unused }} from "./lib"; export const value = {number};\n')
+        default = self.data("next")
+        self.assertEqual(default["summary"]["available_tasks"], 24)
+        self.assertEqual(default["summary"]["selected_tasks"], 1)
+        self.assert_selected(default)
         result = self.data("next", "--limit", "20", "--fail-on-findings", code=1)
         self.assertEqual(result["available"], 24)
         self.assertEqual(len(result["tasks"]), 20)
         self.assert_selected(result)
+
+    def test_unscoped_queue_can_rank_an_out_of_scope_hotspot_first(self):
+        self.src.mkdir()
+        (self.src / "job.ts").write_text('import { unused } from "./lib";')
+        (self.root / "landing.ts").write_text("export function busy(x){if (x) return 1; return 0;}")
+        args = ("next", "--max-complexity=1")
+        default = self.data(*args)
+        self.assertEqual(default["tasks"][0]["location"]["path"], "landing.ts")
+        self.assertIn("--path", default["scope_hint"])
+        self.assertIn("--path", self.cli(*args))
+        scoped = self.data(*args, "--path", "src/**")
+        self.assertEqual(scoped["tasks"][0]["location"]["path"], "src/job.ts")
+        self.assertEqual(scoped["filtered_out"], 1)
+        self.assertEqual(scoped["available"], 1)
+        self.assert_selected(scoped)
 
     def test_findings_follow_agent_selection(self):
         shutil.copytree(ROOT / "demo", self.src)

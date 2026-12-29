@@ -36,6 +36,10 @@ The examples below assume `$HOME/.local/bin` is on `PATH`.
 Run from a clean repository root to use HEAD as your baseline. Jeny selects
 one task by default. Your existing coding agent can consume the JSON, make
 a change and ask Jeny to check the result. Jeny saves no task database.
+An unscoped queue may rank a hotspot outside your cleanup first. Use
+`jeny next --path 'src/**' --json` to narrow the queue before selecting
+the top result. `summary.available_tasks` counts the tasks in scope and
+`summary.selected_tasks` counts the tasks returned.
 
 ```sh
 jeny next --json

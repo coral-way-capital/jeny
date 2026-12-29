@@ -79,6 +79,10 @@ priv struct Insight {
 priv struct Totals {
     files: u64,
     functions: u64,
+    @std.Json(omit_empty: true)
+    available_tasks: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    selected_tasks: Option<u64> = .None,
     findings: u64 = 0,
     suppressed: u64 = 0,
     warnings: u64 = 0,
@@ -164,6 +168,10 @@ priv fn complete(mut result: Outcome, mut report: Report, opts: Options) {
     result.summary.uncertain = result.uncertain.len()
     result.summary.unmatched = result.unmatched.len()
     result.summary.findings = result.findings.len()
+    if result.available is .Some(n) {
+        result.summary.available_tasks = .Some(n)
+        result.summary.selected_tasks = .Some(result.summary.findings)
+    }
     result.summary.warnings = result.warnings.len()
     if opts.functions { result.files = std.mem.take(mut report.files) }
     if opts.command is .Improve { result.source_findings = std.mem.take(mut report.findings) }
