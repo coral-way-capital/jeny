@@ -22,16 +22,21 @@ priv fn filter_roots(mut opts: Options, root: str) needs { std.sys.Fs } {
     if opts.filters.paths.is_empty() || opts.command is .Review { return }
     let .Ok(full) = try std.path.resolve(root) else { return }
     if (try std.path.resolve(".")) is .Ok(cwd) { add_path_prefix(mut opts.filters, cwd, full) }
+    if checkout_root(full) is .Some(dir) { add_path_prefix(mut opts.filters, dir, full) }
+}
+
+// A worktree has a .git file in place of the usual directory.
+priv fn checkout_root(full: str) -> Option<str> needs { std.sys.Fs } {
     let dir = full.clone()
     while !dir.is_empty() {
         if (try std.sys.Fs.lstat(std.path.join(dir, ".git"))) is .Ok(_) {
-            add_path_prefix(mut opts.filters, dir, full)
-            break
+            return .Some(move dir)
         }
         let parent = std.path.parent(dir) ?? ""
         if parent == dir { break }
         dir = move parent
     }
+    .None
 }
 
 priv fn add_filter(mut filters: Filters, name: str, value: str) -> bool {

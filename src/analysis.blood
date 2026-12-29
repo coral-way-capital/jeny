@@ -11,6 +11,7 @@ priv struct Facts {
     drift: DriftIndex = DriftIndex {},
     links: ImportTable = ImportTable {},
     config: ProjectConfig = ProjectConfig {},
+    inherited: InheritedAllowlist = InheritedAllowlist {},
     ignored_lines: Map<str, str> = Map.new(),
     git: Option<GitSources> = .None,
     command: Command = .Scan,

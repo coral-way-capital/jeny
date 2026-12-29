@@ -399,8 +399,12 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
 - `boundaries` lists forbidden internal dependencies. Here code under
   `src/domain` may not import files under `src/ui`. Paths in boundary
   pairs are rooted at the scan directory. See `jeny coupling --explain`.
-- Directory scans read configuration at the selected root only. A direct
-  file bypasses directory configuration. Git comparisons use the repository root, combine
+- Directory scans read configuration in the selected directory and also
+  inherit the nearest Git checkout's root `allowlist`. Outside Git, running
+  `jeny scan src` also uses the working directory's allowlist. Each
+  allowlist matches paths relative to its own configuration file. Ignores
+  and boundaries still come from the selected directory. A direct file
+  bypasses directory configuration. Git comparisons use the repository root, combine
   exclusions across both snapshots and respect Git ignores when discovering
   untracked files. Ordinary directory scans use Jeny’s own patterns.
 - The walker skips symlinks, dependency and output folders including

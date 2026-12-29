@@ -225,6 +225,10 @@ In text and JSON, `scan src`, `check src` and `metrics src` include the
 `src/` prefix on files, warnings and both sides of copies. Open those paths
 from the working directory without adding `root` again. When exceptions
 apply, the scan summary shows the suppressed count next to visible findings.
+Directory scans such as `jeny scan src` and `jeny next src` combine local
+exceptions with the allowlists in the checkout's root `jeny.json` and
+`.jeny.json`. A root entry for `src/lib/**` matches `lib/**` inside that
+scan. The selected directory still controls exclusions and boundaries.
 Quote globs to prevent shell expansion. A bare `*.ts` matches basenames.
 Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.

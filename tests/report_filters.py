@@ -114,6 +114,48 @@ class Filters(unittest.TestCase):
         shown = self.run_cli("check", "--path", "ui", "--rule", "dead-code")
         self.assertIn("Quality check passed   0 findings   1 suppressed", shown)
 
+    def test_subdirectory_inherits_root_allowlist_with_each_pattern_at_its_origin(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write("src/lib/read.ts", self.a)
+        self.write("src/rest/write.ts", self.a)
+        self.write("jeny.json", json.dumps({
+            "ignore": ["src/rest"],
+            "allowlist": [{"rule": "dead-code", "symbol": "stale", "path": "src/lib/**"},
+                          {"rule": "unused-import", "path": "lib/**"}],
+        }))
+        self.write(".jeny.json", '{"allowlist":[{"rule":"unused-import","path":"src/rest"}]}')
+        self.write("src/jeny.json", '{"allowlist":[{"rule":"dead-code","path":"rest/**"}]}')
+        for path in ("./src/", self.root / "src"):
+            data = self.data("scan", path)
+            self.assertEqual(data["summary"]["files"], 2)
+            self.assertEqual(data["summary"]["suppressed"], 3)
+            self.assertEqual(data["health"]["other"]["count"], 1)
+            row, = data["findings"]
+            self.assertEqual((row["rule"], row["location"]["path"]),
+                             ("unused-import", str(Path(path) / "lib/read.ts")))
+            self.assertEqual(self.data("next", path)["available"], 1)
+        self.assertEqual(self.data("scan", "src/lib/read.ts")["summary"]["suppressed"], 0)
+        self.assertEqual(self.data("check", "src", "--rule", "dead-code")["summary"]["suppressed"], 2)
+
+    def test_worktree_allowlist_without_git_and_nested_checkout_boundary(self):
+        self.write(".git", "gitdir: worktrees/fixture\n")
+        self.write("pkg/src/lib/read.ts", "export function read() { try { load() } catch { return [] } }")
+        self.config([{"rule": "silent-failure", "path": "pkg/src/**"}])
+        args = [APP, "scan", "src", "--json"]
+        def run():
+            out = subprocess.run(args, cwd=self.root / "pkg", env={"PATH": ""}, capture_output=True, check=True)
+            return json.loads(out.stdout)["summary"]
+        self.assertEqual(run()["suppressed"], 1)
+        (self.root / "pkg/.git").mkdir()
+        self.assertEqual(run()["findings"], 1)
+
+    def test_invalid_inherited_policy_is_reported_before_scanning(self):
+        (self.root / ".git").mkdir()
+        self.write("jeny.json", '{"allowlist":[{"rule":"dead-code","path":"../bad"}]}')
+        report = self.data("scan", "ui", code=2)
+        self.assertEqual(report["summary"]["files"], 0)
+        self.assertIn("Invalid Jeny configuration", report["warnings"][0]["message"])
+
     def test_prune_coupling_and_review(self):
         data = self.data("prune", "--path", "qa", "--rule", "unused-import")
         self.assertEqual([(r["location"]["path"], r["rule"]) for r in data["findings"]],

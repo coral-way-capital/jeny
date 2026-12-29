@@ -73,6 +73,7 @@ priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str
         return files
     }
     facts.config = read_project(opts.root, mut report)
+    if !(opts.command is .Review) { facts.inherited = inherited_allowlist(opts.root, mut report) }
     if !report.warnings.is_empty() { return files }
     for pattern in opts.excludes { facts.config.ignore.push(pattern.clone()) }
     walk(opts.root, facts.config.ignore, mut report)

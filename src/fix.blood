@@ -7,6 +7,7 @@ priv fn candidate_scan(a: Analysis, target: str, edited: str, opts: Options) -> 
     report.root = a.report.root.clone()
     let corpus = start_corpus(report, opts)
     corpus.facts.config = a.facts.config.clone()
+    corpus.facts.inherited = a.facts.inherited.clone()
     corpus.facts.review.single = a.facts.review.single
     for file in a.report.files {
         let path = file.path
