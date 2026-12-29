@@ -393,6 +393,44 @@ export function finish(job) { return job.catch(() => false); }
             self.write("wrapper.ts", wrapper.replace("allowed(values.length, values)", replacement))
             self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
+    def test_method_guard_follows_a_flat_object_into_a_called_helper(self):
+        path = self.write("editor.ts", """export class Editor {
+  submit(chosen) { if (chosen.length > 250) return false; return send(chosen); }
+}""")
+        self.commit()
+        wrapper = "export class Editor { submit(chosen) { return save({ chosen, note: label() }); } }"
+        path.write_text(wrapper)
+        body = """export function save(input: Request) {
+  if (input.chosen.length > 250) return false;
+  return send(input.chosen);
+}"""
+        helper = self.write("save.ts", body)
+        args = ("--rule=guard-removed", "--rule=threshold-change", "--rule=boundary-change")
+        self.assertFalse(self.review(*args)["findings"])
+        helper.write_text(body.replace("> 250", ">= 250"))
+        row, = self.review(*args)["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "save.ts"))
+        self.assertIn("input.chosen.length", row["after"])
+        helper.write_text(body.replace("250", "200"))
+        self.assertEqual(self.review(*args)["findings"][0]["rule"], "threshold-change")
+        helper.write_text(body)
+        for value in ("chosen: other", "chosen: []", "chosen, ...overrides", "chosen, chosen: other"):
+            path.write_text(wrapper.replace("{ chosen,", "{ " + value + ","))
+            row, = self.review(*args)["findings"]
+            self.assertEqual(row["rule"], "guard-removed")
+            self.assertEqual(row["symbol"], "Editor.submit")
+
+    def test_forwarded_object_aliases_and_repeated_calls(self):
+        path = self.write("run.ts", "export function run(x){ if(x.rows.length > 9) return false; return go(x) }")
+        self.commit()
+        wrapper = ("export function run(x){ return fast ? check({list: x.rows}) : check({list: x.rows}); }"
+                   "function check({list: items}) { return validate({rows: items}); }")
+        path.write_text(wrapper)
+        self.write("validate.ts", "export function validate(opts){ if(opts.rows.length > 9) return false; return go(opts) }")
+        self.assertFalse(self.review("--rule=guard-removed")["findings"])
+        path.write_text(wrapper.replace("x.rows", "x.other", 1))
+        self.assertTrue(self.review("--rule=guard-removed")["findings"])
+
     def test_guard_in_a_flat_destructured_parameter_keeps_its_input_path(self):
         self.write("a.ts", """export function run(items) {
   if (items.limit === 0) return false;
