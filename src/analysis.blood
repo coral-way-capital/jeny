@@ -75,7 +75,7 @@ priv struct Insight {
     id: str = "",
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct Totals {
     files: u64,
     functions: u64,
