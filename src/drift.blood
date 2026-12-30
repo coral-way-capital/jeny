@@ -15,6 +15,9 @@ priv struct Formula {
     family: Language,
     start: u64,
     handler: bool,
+    head_line: u64,
+    last_line: u64,
+    stored_step: Option<u64> = .None,
     tokens: Vec<DriftToken> = [],
 }
 
@@ -54,12 +57,39 @@ priv fn handler_formula(t: Vec<Token>, s: Scope, lang: Language) -> bool {
     head >= 3 && before(t, head) == ":" && (t[head - 3].text == "{" || t[head - 3].text == ",")
 }
 
-priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols: Map<str, u8>, spans: Vec<BindingSpan>) -> Formula {
+// A block handler can name a step before passing it unchanged to its
+// setter. Require a single local declaration and a single use of it.
+priv fn stored_handler_step(t: Vec<Token>, s: Scope) -> Option<u64> {
+    let name = s.first + 1
+    if word(t, s.first) != "const" || !identifier_at(t, name) { return .None }
+    let .Some(value) = initializer_value(t, s.first, s.limit) else { return .None }
+    let op = input_path_end(t, value, s.limit)
+    if op == value || (word(t, op) != "-" && word(t, op) != "+") { return .None }
+    setter_step(t, s, name, op)
+}
+
+priv fn setter_step(t: Vec<Token>, s: Scope, name: u64, op: u64) -> Option<u64> {
+    let setter = after_statement(t, op + 2)
+    if setter + 4 > s.limit || after_statement(t, setter + 4) != s.limit { return .None }
+    if setter == op + 2 && t[setter].line == t[op + 1].last { return .None }
+    if !ui_setter(t[setter].text) || word(t, setter + 1) != "(" || word(t, setter + 3) != ")" { return .None }
+    if t[setter + 2].previous.to_u64() != setter + 2 - name { return .None }
+    .Some(op - s.first)
+}
+
+priv fn formula_header(t: Vec<Token>, s: Scope, path: str, lang: Language) -> Formula {
     let family = if is_web(lang) { Language.JavaScript } else { lang }
     let f = Formula {
         path: path.clone(), label: s.name.clone(), family: family, start: s.first,
-        handler: handler_formula(t, s, lang),
+        handler: handler_formula(t, s, lang), head_line: t[s.head].line,
+        last_line: t[std.num.min(s.last, t.len() - 1)].last,
     }
+    if f.handler && is_web(lang) { f.stored_step = stored_handler_step(t, s) }
+    f
+}
+
+priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols: Map<str, u8>, spans: Vec<BindingSpan>) -> Formula {
+    let f = formula_header(t, s, path, lang)
     let names: Map<u64, u64> = Map.new()
     for i in s.params_at..s.first {
         if t[i].previous == std.u32.MAX { let id = names.len(); names.insert(i, id) }

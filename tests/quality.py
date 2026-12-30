@@ -772,6 +772,31 @@ function next(n) { return go(n + 2, true); }""")
         self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
 
+    def test_inverse_steps_stored_in_jsx_callback_blocks(self):
+        def compare(right="+ 1", action="setPage(next);", multiline=False, semicolons=True):
+            def handler(step):
+                block = f"const next = page {step}; {action}"
+                if multiline:
+                    block = "\n      " + block.replace("; ", ";\n      ") + "\n    "
+                if not semicolons:
+                    block = block.replace(";", "")
+                return "<button onClick={() => { " + block + " }} />"
+
+            self.write("pager.tsx", "export function Pager() { return <>\n    " +
+                       handler("- 1") + "\n    " + handler(right) + "\n  </>; }")
+            row, = self.report("drift")["findings"]
+            return row
+
+        for multiline in (False, True):
+            row = compare(multiline=multiline)
+            self.assertEqual(row["rule"], "likely-inverse")
+            changed = compare("+ 2", multiline=multiline)
+            self.assertEqual((changed["rule"], changed["before"], changed["after"]),
+                             ("inconsistent-duplicate", "- 1", "+ 2"))
+        self.assertEqual(compare(multiline=True, semicolons=False)["rule"], "likely-inverse")
+        for action in ("setPage(page);", "audit(next);", "setPage(convert(next));", "log(); setPage(next);"):
+            self.assertEqual(compare(action=action)["rule"], "inconsistent-duplicate")
+
     def test_inverse_steps_in_object_properties_and_clamped_click_handlers(self):
         for template in (
             "export const actions = {\n  back: () => %s,\n  next: () => %s\n};",

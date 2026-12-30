@@ -464,6 +464,8 @@ Paired names such as `previousPage` and `nextPage` with opposite unit
 steps get the `likely-inverse` label and keep both locations. So do
 adjacent handlers in JSX or object properties that update the same
 destination, including steps clamped with `Math.max` or `Math.min`.
+A block callback can also store the step in a `const` and immediately
+pass that value to a setter such as `setPage(next)`.
 They still appear in findings. A different offset, including
 `- 1` paired with `+ 2`, stays an `inconsistent-duplicate`. When a function
 and its nested callback show the same two differing tokens, one finding
