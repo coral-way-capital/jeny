@@ -747,7 +747,9 @@ helper alone need not fail CI.
   TypeScript calls with type arguments and named test callbacks. It
   resolves named and default imports of those functions from local files
   with recognizable assertions. Each call site counts, including calls
-  to a callback returned by a local helper. When a lower assertion count
+  to a callback returned by a local helper. This includes a local callback
+  returned in a plain object and destructured by the caller, as in
+  `const { verify } = await prepare()`. When a lower assertion count
   involves an ambiguous returned callback, review lists the unresolved
   calls in `uncertain`. Recursive paths stop at the repeated call.
   Expansion is limited to 16 levels and 4,096 calls per test. Dynamic

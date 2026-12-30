@@ -262,30 +262,16 @@ priv fn result_use(t: Vec<Token>, i: u64, callee: Scope, calls: LocalCalls) -> O
     value_use(t, first, after_group(t, i + 1), calls)
 }
 
-// Accept one flat literal with unique static keys. The flag must be the
-// entire field value, either shorthand or an explicit property.
-priv fn signal_property(t: Vec<Token>, open: u64, value: HandlerBody) -> str {
-    let seen: Set<str> = Set.new()
-    let field = ""
-    let i = open + 1
-    while i < t[open].mate {
-        if !identifier_at(t, i) || !seen.insert_str_view(t[i].text) { return "" }
-        let start = if word(t, i + 1) == ":" { i + 2 } else { i }
-        let end = field_end(t, start, t[open].mate)
-        if start == i && end != i + 1 { return "" }
-        if start == value.start && end == value.end { field = t[i].text.clone() }
-        i = end + 1
-    }
-    field
-}
-
 priv fn returned_property(t: Vec<Token>, s: Scope, value: HandlerBody) -> str {
     let start = last_return(t, s)
     if !result_expression(t, start) { return "" }
     for k in s.first..start - 1 { if t[k].text == "return" { return "" } }
     let obj = handler_body(t, start, s.limit)
     if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return "" }
-    signal_property(t, obj.start, value)
+    for field in plain_fields(t, obj.start) {
+        if field.start == value.start && field.end == value.end { return field.name.clone() }
+    }
+    ""
 }
 
 @derive(Copy)

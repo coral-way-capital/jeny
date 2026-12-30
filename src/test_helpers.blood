@@ -85,11 +85,14 @@ priv fn other_return(t: Vec<Token>, first: u64, start: u64, locals: LocalFunctio
     false
 }
 
-priv fn returned_callback(t: Vec<Token>, scopes: Vec<Scope>, k: u64, locals: LocalFunctions) -> Option<u64> {
-    let s = scopes[k]
+priv fn unique_result(t: Vec<Token>, s: Scope, locals: LocalFunctions) -> Option<HandlerBody> {
     let start = last_return(t, s)
     if !result_expression(t, start) || other_return(t, s.first, start, locals) { return .None }
-    let value = handler_body(t, start, s.limit)
+    .Some(handler_body(t, start, s.limit))
+}
+
+priv fn returned_callback(t: Vec<Token>, scopes: Vec<Scope>, k: u64, locals: LocalFunctions) -> Option<u64> {
+    let .Some(value) = unique_result(t, scopes[k], locals) else { return .None }
     if value.end == value.start + 1 {
         let .Some(entry) = local_scope(locals, t, value.start) else { return .None }
         return .Some(entry.scope)
@@ -111,10 +114,38 @@ priv fn bound_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingS
     }
 }
 
-priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, i: u64, target: u64, lang: Language) {
+priv fn callback_fields(t: Vec<Token>, s: Scope, locals: LocalFunctions, awaited: bool) -> Map<str, u64> {
+    let fields: Map<str, u64> = Map.new()
+    if !awaited { return fields }
+    let .Some(obj) = unique_result(t, s, locals) else { return fields }
+    if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return fields }
+    for field in plain_fields(t, obj.start) {
+        if field.end != field.start + 1 { continue }
+        let .Some(entry) = local_scope(locals, t, field.start) else { continue }
+        if entry.head >= s.first && entry.head < s.limit { fields.insert(field.name.clone(), entry.head) }
+    }
+    fields
+}
+
+priv fn field_calls(mut calls: Map<u64, u64>, t: Vec<Token>, bindings: Vec<ObjectLocal>, fields: Map<str, u64>, lang: Language) {
+    for binding in bindings {
+        let head = if binding.certain { fields.get_str(binding.field) ?? std.u64.MAX } else { std.u64.MAX }
+        for i in binding.uses {
+            if free_call(t, i) || generic_test_call(t, i, lang) { calls.insert(i, head) }
+        }
+    }
+}
+
+priv fn callback_value(t: Vec<Token>, i: u64) -> HandlerBody {
     let start = if before(t, i) == "await" { i - 1 } else { i }
     let end = after_group(t, after_generics(t, i + 1))
     enclosing_parentheses(t, mut start, mut end)
+    HandlerBody { start: start, end: end }
+}
+
+priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, value: HandlerBody, target: u64, lang: Language) {
+    let start = value.start
+    let end = value.end
     if word(t, end) == "(" && word(t, start) != "await" {
         if before(t, start) == "await" || direct_value_start(before(t, start)) { calls.insert(end, target) }
         return
@@ -134,8 +165,7 @@ priv fn inline_callback_result(t: Vec<Token>, s: Scope) -> bool {
     first > 0 && returns_value(t, first - 1) && initializer_ends(t, first, end)
 }
 
-priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>, lang: Language) -> TestLocals {
-    let result = TestLocals { functions: local_functions(t, scopes) }
+priv fn callback_targets(mut result: TestLocals, t: Vec<Token>, scopes: Vec<Scope>) -> Map<u64, u64> {
     let targets: Map<u64, u64> = Map.new()
     for k in 0..scopes.len() {
         let head = scopes[k].head
@@ -147,12 +177,24 @@ priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>, 
         // A directly returned arrow belongs to its invocations as well.
         result.functions.ends.insert(s.head, s.last)
     }
+    targets
+}
+
+priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>, lang: Language) -> TestLocals {
+    let result = TestLocals { functions: local_functions(t, scopes) }
+    let targets = callback_targets(mut result, t, scopes)
     for i in 0..t.len() {
         if !free_call(t, i) && !generic_test_call(t, i, lang) { continue }
         let .Some(entry) = local_scope(result.functions, t, i) else { continue }
         let awaited = before(t, entry.head) != "async" || before(t, i) == "await"
-        let head = if awaited { targets.get(entry.head) ?? std.u64.MAX } else { std.u64.MAX }
-        callback_calls(mut result.callbacks, t, spans, i, head, lang)
+        let value = callback_value(t, i)
+        if object_pattern(t, value.start, value.end) is .Some(open) {
+            let fields = callback_fields(t, scopes[entry.scope], result.functions, awaited)
+            field_calls(mut result.callbacks, t, object_locals(t, open, value.end), fields, lang)
+        } else {
+            let head = if awaited { targets.get(entry.head) ?? std.u64.MAX } else { std.u64.MAX }
+            callback_calls(mut result.callbacks, t, spans, value, head, lang)
+        }
     }
     result
 }

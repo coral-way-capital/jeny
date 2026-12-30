@@ -58,3 +58,26 @@ priv fn object_locals(t: Vec<Token>, open: u64, end: u64) -> Vec<ObjectLocal> {
     }
     bindings
 }
+
+priv struct ObjectField {
+    name: str,
+    start: u64,
+    end: u64,
+}
+
+// Shorthand and explicit properties are safe to project only when a
+// spread, computed name or later field cannot replace the selected value.
+priv fn plain_fields(t: Vec<Token>, open: u64) -> Vec<ObjectField> {
+    let seen: Set<str> = Set.new()
+    let fields: Vec<ObjectField> = []
+    let i = open + 1
+    while i < t[open].mate {
+        if !identifier_at(t, i) || !seen.insert_str_view(t[i].text) { return [] }
+        let start = if word(t, i + 1) == ":" { i + 2 } else { i }
+        let end = field_end(t, start, t[open].mate)
+        if start == i && end != i + 1 { return [] }
+        fields.push(ObjectField { name: t[i].text.clone(), start: start, end: end })
+        i = end + 1
+    }
+    fields
+}

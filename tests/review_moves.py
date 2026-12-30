@@ -135,6 +135,47 @@ class ReviewMoves(unittest.TestCase):
         path.write_text(helper + shadow % "await prepare()")
         self.assertIn("3 to 2", self.review(*args, code=1)["findings"][0]["reason"])
 
+    def test_destructured_callback_from_async_helper_counts_each_invocation(self):
+        path = self.write("items.test.ts", """test('items', async () => {
+  expect(first).toBe(1);
+  expect(second).toBe(1);
+  assert(done);
+});""")
+        self.commit()
+        helper = """async function prepare() {
+  const verify = async (n: number) => { expect(n).toBe(1); };
+  return { verify, ready: true };
+}
+"""
+        case = """test('items', async () => {
+  const { verify } = await prepare();
+  await verify(first);
+  await verify(second);
+  assert(done);
+});"""
+        for caller in (case, case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")):
+            path.write_text(helper + caller)
+            result = self.review("--rule", "fewer-assertions", "--fail-on-findings")
+            self.assertEqual(result["findings"], [])
+            self.assertFalse(result.get("uncertain"))
+            path.write_text(helper + caller.replace("  await verify(first);", "").replace("  await check(first);", ""))
+            row, = self.review("--rule", "fewer-assertions", "--fail-on-findings", code=1)["findings"]
+            self.assertIn("3 to 2", row["reason"])
+        path.write_text(helper + case.replace("await verify(first);", "{ const verify = other; await verify(first); }"))
+        row, = self.review("--rule", "fewer-assertions")["findings"]
+        self.assertIn("3 to 2", row["reason"])
+        for source in (helper.replace("return", "if (skip) return other; return") + case,
+                       helper.replace("ready: true", "...extra") + case,
+                       helper.replace("ready: true", "verify: other") + case,
+                       helper + case.replace("await prepare()", "prepare()"),
+                       helper + case.replace("const { verify }", "let { verify }").replace("await verify(first)", "verify = other; await verify(first)")):
+            path.write_text(source)
+            result = self.review()
+            note, = [r for r in result["uncertain"] if r["rule"] == "unresolved-callback"]
+            self.assertEqual([e["location"]["line"] for e in note["evidence"]], [7, 8])
+            row, = [r for r in result["findings"] if r["rule"] == "fewer-assertions"]
+            self.assertIn("3 to 1", row["reason"])
+
     def test_imported_assertions_retain_matcher_location_and_changed_scope(self):
         path = self.write("tests/count.test.ts", "it('counts', () => expect(count).toBe(2));")
         self.commit()
