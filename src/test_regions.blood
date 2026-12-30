@@ -80,6 +80,69 @@ priv fn callback_label(t: Vec<Token>, s: Scope) -> Option<str> {
     .Some(move name)
 }
 
+// Limit the evidence to diagnostic identifiers in an actual assertion.
+// Strings such as a test title or a rejection message are insufficient.
+priv fn diagnostic_name(name: str) -> bool {
+    let key = std.text.ascii_lower_str(name)
+    key.contains("reject") || key.contains("cancel") || key.contains("timeout") ||
+        key.contains("timedout") || key.contains("abort") || key.contains("failurecount") ||
+        key.contains("errorcount") || key.ends_with("failures")
+}
+
+priv fn diagnostic_assertion(t: Vec<Token>, first: u64, end: u64) -> bool {
+    let open = input_path_end(t, first, end)
+    if word(t, open) != "(" || !paired(t, open) { return false }
+    if t[first].text == "expect" {
+        let next = after_group(t, open)
+        if word(t, next) != "." { return false }
+        let matcher = input_path_end(t, next + 1, end)
+        if word(t, matcher) != "(" || after_group(t, matcher) != end { return false }
+    } else if after_group(t, open) != end { return false }
+    diagnostic_arguments(t, open + 1, end)
+}
+
+priv fn diagnostic_arguments(t: Vec<Token>, first: u64, end: u64) -> bool {
+    for i in first..end {
+        if word(t, i) == "=>" || word(t, i) == "function" { return false }
+        if identifier_at(t, i) && diagnostic_name(t[i].text) { return true }
+    }
+    false
+}
+
+priv fn cite_test_diagnostic(mut row: Finding, t: Vec<Token>, s: Scope, i: u64, kind: str) {
+    if kind != "fallback undefined" && kind != "empty handler" { return }
+    let .Some(span) = callback_registration(t, s) else { return }
+    if span.group || span.skipped || s.last >= span.last { return }
+    let .Some(start) = after_test_catch(t, i, kind) else { return }
+    cite_diagnostics(mut row, t, s, i, kind, start)
+}
+
+priv fn after_test_catch(t: Vec<Token>, i: u64, kind: str) -> Option<u64> {
+    let next = after_group(t, i + 1)
+    if before(t, i) != "." && before(t, i) != "?." {
+        if kind != "empty handler" { return .None }
+        if word(t, i + 1) == "(" { next = after_group(t, next) }
+    }
+    .Some(after_statement(t, next))
+}
+
+priv fn cite_diagnostics(mut row: Finding, t: Vec<Token>, s: Scope, i: u64, kind: str, start: u64) {
+    let next = start
+    while next < s.limit && next - i < 256 && assertion(t, next, .JavaScript) {
+        let end = expression_end(t, next)
+        if end > s.limit || end - next > 128 { return }
+        if diagnostic_assertion(t, next, end) {
+            row.reason = "Possible swallowed error (${kind}). This test checks failure diagnostics after the catch. Confirm the assertion covers the expected rejection or cancellation."
+            row.evidence.push(Evidence {
+                role: "test assertion", location: at_line(row.location.path, t[next].line),
+                detail: "The test checks failure diagnostics here.",
+            })
+            return
+        }
+        next = after_statement(t, end)
+    }
+}
+
 priv fn blood_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
     if t[i].text != "test" || word(t, i + 2) != "{" || !paired(t, i + 2) { return .None }
     if !(t[i + 1].kind is .Literal) { return .None }

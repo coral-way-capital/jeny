@@ -350,6 +350,11 @@ finding with `"confidence":"low"` when every known use checks the flag.
 A discarded result, a write before the check or an unresolved consumer
 keeps ordinary confidence. Look for `caller branch` in `evidence`.
 
+Inside a recognized test callback, an assertion on rejection, cancellation
+or timeout diagnostics immediately after an empty or undefined fallback
+can add `test assertion` evidence. The warning remains visible. Check that
+the assertion covers the error caught by this handler.
+
 Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
 `.catch(() => ({}))` counts as a silent failure. Upgrading from an older
 version can raise the count on an unchanged tree.

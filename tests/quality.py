@@ -511,6 +511,41 @@ export function route(blocked) {
         self.assertFalse(failures((catch % "fallback()").replace("(raw) {", "(raw, fallback) {") +
                                   "\nfunction fallback(){return []}"))
 
+    def test_expected_rejection_cites_the_following_diagnostic_assertion(self):
+        def report(body):
+            self.write("queue.test.ts", body)
+            row, = self.report("scan", "--rule=silent-failure")["findings"]
+            return row
+
+        source = """test("rejects", async () => {
+  await pending.catch(() => undefined);
+  %s
+});"""
+        for check in ("expect(stats.rejections).toBe(1);",
+                      "assert.strictEqual(stats.checkoutTimeouts, 1);",
+                      "expect(diagnostics()).toMatchObject({ cancelled: 1 });"):
+            row = report(source % check)
+            self.assertIn("test", row["reason"])
+            self.assertIn("failure diagnostics", row["reason"])
+            assertion, = row["evidence"]
+            self.assertEqual((assertion["role"], assertion["location"]["line"]), ("test assertion", 3))
+        observed = source % "expect(stats.rejected).toEqual(1);"
+        caught = observed.replace("await pending.catch(() => undefined);", "try { await pending; } catch (err) {}")
+        self.assertEqual(report(caught)["evidence"][0]["role"], "test assertion")
+        later = observed.replace("expect(stats", "expect(started).toBe(true);\n  expect(stats")
+        self.assertEqual(report(later)["evidence"][0]["location"]["line"], 4)
+        for code in (source % "", source % "expect(stats.total).toBe(1);",
+                     source % 'expect(message).toBe("rejected");',
+                     source % "log(stats.rejections);", source % "expect(stats.rejections);",
+                     source % "function later() { expect(stats.rejections).toBe(1); }",
+                     (source % "") + '\nit("another", () => { expect(stats.rejections).toBe(1); });',
+                     observed.replace("test(", "describe("),
+                     observed.replace('test("rejects", async () =>', "async function run()").replace("});", "}")):
+            row = report(code)
+            self.assertIn("Possible swallowed error", row["reason"])
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
+
     def test_empty_object_fallback_and_intentional_recovery_guidance(self):
         self.write("handler.ts", """export function read() { try { load() } catch { return {}; } }
 read().catch(() => ({}));

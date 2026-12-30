@@ -663,6 +663,22 @@ priv fn catch_owner(path: str, t: Vec<Token>, scopes: Vec<Scope>, scope: u64) ->
     metric_name_id(path, t[scopes[scope].head].line, scopes[scope].name)
 }
 
+priv struct FailureSite {
+    keyword: u64,
+    kind: str,
+}
+
+priv fn silent_finding(path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, scope: u64, site: FailureSite) -> Finding {
+    let i = site.keyword
+    let row = Finding {
+        function: handler_name(scopes, scope),
+        rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
+        reason: failure_reason(site.kind), value: 1, threshold: 0,
+    }
+    if is_web(lang) && scope < scopes.len() { cite_test_diagnostic(mut row, t, scopes[scope], i, site.kind) }
+    row
+}
+
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
@@ -684,11 +700,8 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
             site.owner = catch_owner(path, t, scopes, scope)
             facts.review.catches.insert(report.findings.len(), move site)
         }
-        report.findings.push(Finding {
-            function: handler_name(scopes, scope),
-            rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
-            reason: failure_reason(kind), value: 1, threshold: 0,
-        })
+        let row = silent_finding(path, lang, t, scopes, scope, FailureSite { keyword: i, kind: move kind })
+        report.findings.push(move row)
     }
     if signals.is_empty() && parsers.is_empty() { return }
     let calls = local_calls(t, locals)
