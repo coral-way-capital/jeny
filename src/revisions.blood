@@ -163,14 +163,20 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
     name
 }
 
+priv fn inspect_web_guard(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64) {
+    if t[i].text == "if" {
+        list_guard(mut rev.conditions, t, i, limit)
+        presence_guard(mut rev.conditions, t, i, limit)
+    } else if i == rev.result_shape.start && result_expression(t, i) {
+        fallback_guard(mut rev.conditions, t, i, limit)
+    }
+}
+
 priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool, numbers: Map<u64, GuardNumber>) {
     if !global { body_token(mut rev, t, i) }
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
-    if !global && is_web(rev.family) && t[i].text == "if" {
-        list_guard(mut rev.conditions, t, i, limit)
-        presence_guard(mut rev.conditions, t, i)
-    }
+    if !global && is_web(rev.family) { inspect_web_guard(mut rev, t, i, limit) }
     if !comparison(t[i].text) { return }
     let .Some(c) = simple_condition(t, i, numbers) else { return }
     let row = c.clone()
@@ -222,8 +228,10 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         if is_web(lang) {
             let scope = scopes[k]
             rev.guard_body = guard_body(t, scope, rev, returned)
-            final_loop_input(mut rev, t, scope)
+            final_loop_input(mut rev, t, scope, spans)
             for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
+            let calls = rev.arguments.values_view_mut()
+            for call in mut calls { list_arguments(mut call, t, spans) }
         }
         save_revision(mut index, move key, move rev)
     }
@@ -303,15 +311,55 @@ priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end:
     .Some(move lookup)
 }
 
+// Project a list alias only while neither name has been used since the
+// assignment. Even a const binding can refer to a mutated array.
+priv fn list_alias(t: Vec<Token>, spans: Vec<BindingSpan>, init: HandlerBody, pos: u64, limit: u64) -> str {
+    if limit - init.start > 128 || t[init.start].previous == 0 { return "" }
+    if spans[spans[init.start].declaration].assigned { return "" }
+    let path = argument_path(t, init.start, init.end)
+    if path.is_empty() { return "" }
+    for i in init.end..limit {
+        if i == pos { continue }
+        if t[i].text == t[pos].text || t[i].text == t[init.start].text { return "" }
+    }
+    "${path}.length"
+}
+
+// A caller may name the list before passing it to the extracted helper.
+// Resolve only the length field at a single, unambiguous call site.
+priv fn list_arguments(mut call: ForwardedCall, t: Vec<Token>, spans: Vec<BindingSpan>) {
+    if call.line == 0 { return }
+    let stop = t[call.position + 1].mate
+    let pos = call.position + 2
+    for slot in 0..call.names.len() {
+        let end = field_end(t, pos, stop)
+        if pos + 1 == end && constant_expression(t, spans, pos) is .Some(init) {
+            let path = list_alias(t, spans, init, pos, stop)
+            if !path.is_empty() { call.fields.push(ParameterPath { slot: slot, name: move path, suffix: ".length" }) }
+        }
+        pos = end + 1
+    }
+}
+
 priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
-    if c.presence {
+    if c.kind == .Lookup {
         let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
-        c.receiver = lookup_receiver(t, spans, first, c.end)
+        c.receiver = lookup_receiver(t, spans, first, after_group(t, first + 3))
         return
     }
+    if c.source.is_some() { return }
     let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
+    if word(t, pos) == "!" { pos += 1 }
     let .Some(init) = constant_expression(t, spans, pos) else { return }
     let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
+    if suffix == ".length" {
+        c.alias = list_alias(t, spans, init, pos, pos)
+        if !c.alias.is_empty() {
+            c.flow.work = alias_work(c.flow.work, c.alias)
+            c.flow.after_exit = alias_work(c.flow.after_exit, c.alias)
+            return
+        }
+    }
     c.source = .Some(guard_source(t, init.start, init.end, suffix))
     if suffix.is_empty() && word(t, init.start + 2) == "indexOf" {
         c.receiver = lookup_receiver(t, spans, init.start, init.end)
@@ -324,21 +372,94 @@ priv fn single_needle(t: Vec<Token>, open: u64, end: u64) -> bool {
     !argument_path(t, open + 1, end - 1).is_empty()
 }
 
-// indexOf(needle) < 0 tests absence. Only match a whole includes call
-// with the same receiver and argument, without a different start offset.
-priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64) {
-    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
-    let negated = word(t, guard + 2) == "!"
-    let first = if negated { guard + 3 } else { guard + 2 }
-    let end = t[guard + 1].mate
+priv fn index_presence(t: Vec<Token>, stop: u64, end: u64) -> Option<str> {
+    let op = word(t, stop)
+    if stop + 2 == end && word(t, stop + 1) == "0" && (op == "<" || op == ">=") {
+        return .Some(t[stop].text.clone())
+    }
+    if stop + 3 != end || word(t, stop + 1) != "-" || word(t, stop + 2) != "1" { return .None }
+    match op {
+        "===" | "==" => .Some("<"),
+        "!==" | "!=" => .Some(">="),
+        _ => .None,
+    }
+}
+
+// The same zero boundary applies to a direct indexOf comparison or its
+// includes equivalent. A start offset would change the lookup.
+priv fn lookup_test(mut check: Condition, t: Vec<Token>, first: u64, open: u64) -> bool {
+    if open < first + 3 || !paired(t, open) { return false }
+    let stop = after_group(t, open)
+    if !single_needle(t, open, stop) { return false }
+    if before(t, open) == "includes" && stop == check.end {
+        check.operand = source_path(t, check.start, stop)
+    } else if before(t, open) == "indexOf" && first == check.start {
+        let .Some(op) = index_presence(t, stop, check.end) else { return false }
+        check.operand = tokens_text(t, first, check.end)
+        check.operator = move op
+    } else { return false }
+    check.kind = .Lookup
+    check.source = .Some(guard_source(t, first, stop, "", open - 1))
+    true
+}
+
+priv fn missing_literal(text: str) -> bool {
+    text == "undefined" || text == "null"
+}
+
+priv fn nullish_test(mut check: Condition, t: Vec<Token>, open: u64) -> bool {
+    let end = check.end
+    if end - check.start < 3 { return false }
+    let reversed = missing_literal(t[check.start].text)
+    let op = if reversed { check.start + 1 } else { open }
+    if reversed {
+        if input_path_end(t, op + 1, end) != end { return false }
+        check.operand = tokens_text(t, op + 1, end)
+    } else if op + 2 != end || !missing_literal(word(t, op + 1)) { return false }
+    check.operator = match word(t, op) {
+        "===" | "==" => "<",
+        "!==" | "!=" => ">=",
+        _ => return false,
+    }
+    check.kind = .Nullish
+    check.literal = tokens_text(t, check.start, end)
+    check.reversed = reversed
+    true
+}
+
+// Record the tested path separately so a helper can rename it. The
+// operator describes whether the branch tests absence or presence.
+priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    if start >= end { return .None }
+    let negated = word(t, start) == "!"
+    let first = if negated { start + 1 } else { start }
     let open = input_path_end(t, first, end)
-    if open < first + 3 || before(t, open) != "includes" { return }
-    if !single_needle(t, open, end) { return }
-    rows.push(Condition {
-        operand: tokens_text(t, guard + 2, end), operator: if negated { "<" } else { ">=" },
-        value: 0, line: t[guard].line, start: guard + 2, end: end, presence: true,
-        source: .Some(guard_source(t, first, end, "", open - 1)),
-    })
+    let check = Condition {
+        operand: tokens_text(t, first, open), operator: if negated { "<" } else { ">=" },
+        value: 0, line: t[start].line, start: start, end: end, kind: .Truth,
+    }
+    if lookup_test(mut check, t, first, open) { return .Some(move check) }
+    if open > first && open == end {
+        if check.operand.ends_with(".length") { return .None }
+        check.literal = source_path(t, start, end)
+    } else if negated || !nullish_test(mut check, t, open) { return .None }
+    .Some(move check)
+}
+
+priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
+    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
+    let end = t[guard + 1].mate
+    let .Some(test_at) = presence_test(t, guard + 2, end) else { return }
+    let row = test_at.clone()
+    row.early = exits_early(t, end)
+    if value_test(row) {
+        let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
+        if word(t, first) != "return" { return }
+        let stop = guard_statement_end(t, first)
+        row.flow.result = guard_return(t, first, stop)
+        if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return }
+    } else { row.flow = guard_flow(t, row, limit) }
+    rows.push(move row)
 }
 
 priv fn source_key(origin: Option<GuardSource>) -> str {

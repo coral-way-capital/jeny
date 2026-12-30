@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.16.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.17.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.16.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.16.0)
+Download the executable and checksum list from the [v0.17.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.17.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.16.0
-name=jeny-0.16.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.17.0
+name=jeny-0.17.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -106,6 +106,8 @@ exit codes cover all matching results, including those beyond the text limit.
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.
 Penalty saturation shows how close each component is to its cap.
+For an incomplete scan, JSON keeps `score` and `health` as `null` and
+explains why in `score_unavailable_reason`.
 Review shows both snapshots and uses each revision's own allowlist
 for its health score. Use the same settings when comparing scores.
 The [score formula and filters](COMMANDS.md#summaries-and-health)
@@ -278,6 +280,8 @@ Jeny compares tokens within and across files. JavaScript and TypeScript
 share one comparison group. Rust and Blood each have their own. Whitespace
 between tokens and comments are ignored. Jeny finds candidates using rolling
 fingerprints and verifies the sequences before reporting them.
+Matches stop at recognized test case boundaries. Each fragment must
+meet both `--min-tokens` and `--min-lines` on its own.
 
 `duplicate` preserves every token spelling. `renamed-duplicate` allows
 consistent renaming of simple parameters and local bindings, including

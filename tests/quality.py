@@ -35,6 +35,54 @@ class QualityTests(unittest.TestCase):
         self.run_cmd("git", "add", "-A")
         self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
 
+    def test_duplicate_fragments_stop_before_the_next_test_title(self):
+        body = """describe('%s', () => {
+  it('first %s', () => {
+    %s();
+    expect(one).toBe(1);
+    expect(two).toBe(2);
+    expect(three).toBe(3);
+    expect(four).toBe(4);
+  });
+  it.skip('common title', () => {
+    %s();
+  });
+});
+"""
+        self.write("a.test.ts", body % ("fruit", "apple", "startA", "endA"))
+        self.write("b.test.js", body % ("colors", "red", "startB", "endB"))
+        # The shared tail has 46 tokens including the end of the first case.
+        # The following title must not bring the tail over the default minimum.
+        for flags in ([], ["--exact-only"]):
+            self.assertFalse(self.report("scan", "--rule=duplicate", *flags)["findings"])
+            row, = self.report("scan", "--min-tokens=46", "--rule=duplicate", *flags)["findings"]
+            self.assertEqual(row["value"], 46)
+            for key in ("original", "location"):
+                self.assertEqual((row[key]["line"], row[key]["end_line"]), (3, 8))
+            self.assertFalse(self.report("scan", "--min-tokens=46", "--min-lines=7",
+                                         "--rule=duplicate", *flags)["findings"])
+
+    def test_each_qualifying_sibling_copy_keeps_its_own_range_and_renames(self):
+        cases = """test('packs orders', () => {
+  const %s = pack();
+  ship(%s);
+});
+test('opens boxes', () => {
+  const %s = open();
+  store(%s);
+});
+"""
+        self.write("cases.ts", cases % (("parcel",) * 4) + cases % (("box",) * 4))
+        args = ("scan", "--min-tokens=23", "--min-lines=4", "--rule=renamed-duplicate")
+        rows = self.report(*args)["findings"]
+        self.assertEqual(len(rows), 2)
+        for i, row in enumerate(rows):
+            self.assertEqual(row["value"], 23)
+            self.assertEqual(row["renames"], [{"original": "parcel", "replacement": "box"}])
+            for key, start in (("original", 1 + i * 4), ("location", 9 + i * 4)):
+                self.assertEqual((row[key]["line"], row[key]["end_line"]), (start, start + 3))
+        self.assertFalse(self.report(*args, "--min-tokens=24")["findings"])
+
     def test_fallback_count_is_stable_when_extracted_in_the_same_file(self):
         def failures(text):
             self.write("parse.ts", text)
@@ -214,6 +262,84 @@ export async function route() {
             row = self.signal_report(source + use)
             self.assertNotIn("confidence", row)
             self.assertIn("Other calls", row["evidence"][0]["detail"])
+
+    def test_failure_flag_caller_through_a_unique_direct_return(self):
+        source = """function read() { return { failed: attempt() }; }
+async function packageResult() {
+  const item = read();
+  return { blocked: item.failed };
+}
+function forward() { return packageResult(); }
+export async function route(busy) {
+  const result = await forward();
+  if (result.blocked || busy) retry();
+}
+"""
+        for code in (source, source.replace("function forward() { return packageResult(); }",
+                                           "const forward = () => packageResult();"),
+                     source.replace("function forward() { return", "async function forward() { return await"),
+                     source.replace("return packageResult();", "return (packageResult());")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual((evidence["role"], evidence["location"]["line"]), ("caller branch", 14))
+            for name in ("attempt", "read", "packageResult", "forward"):
+                self.assertIn(name, evidence["detail"])
+        for code in (source.replace("await forward()", "forward()"),
+                     source.replace("return packageResult();", "log(); return packageResult();"),
+                     source.replace("return packageResult();", "return convert(packageResult());"),
+                     source.replace("return packageResult();", "return\npackageResult();"),
+                     source.replace("if (result", "result.blocked = false; if (result"),
+                     source.replace("retry();", "retry(); consume(result);"),
+                     source + "forward();", source + "register(forward);"):
+            self.assertNotIn("confidence", self.signal_report(code))
+        direct = "function forward() { return attempt(); }\nexport function run() { if (forward()) retry(); }"
+        self.assertEqual(self.signal_report(direct)["confidence"], "low")
+        copied = direct.replace("if (forward())", "const flag = forward(); if (flag)")
+        self.assertNotIn("confidence", self.signal_report(copied.replace("retry();", "retry(); audit(flag);")))
+
+    def test_failure_flag_caller_in_a_unique_local_consumer(self):
+        source = """function read() { return { failed: attempt() }; }
+function relay() { return { blocked: read().failed }; }
+export function route(busy) {
+  const result = relay();
+  return decide(result, busy);
+}
+function decide(status: Status, pending: boolean) {
+  if (status.blocked || pending) return retry();
+  return done();
+}
+"""
+        for code in (source, source.replace("const result = relay();", "").replace("decide(result,", "decide(relay(),"),
+                     source.replace("result, busy", "busy, result").replace("status: Status, pending: boolean",
+                                                                           "pending: boolean, status: Status"),
+                     source.replace("status.blocked || pending", "status.blocked")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual((evidence["role"], evidence["location"]["line"]), ("caller branch", 13))
+            self.assertIn("decide", evidence["detail"])
+        arrow = source.split("function decide")[0].replace("decide(result, busy)", "decide(result)")
+        arrow += "const decide = state => state.blocked ? retry() : done();"
+        combined = arrow.replace("const result = relay();", "const result = forward();")
+        combined += "\nfunction forward() { return relay(); }"
+        for code in (arrow, combined):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 12)
+        for work in ("status.blocked = false;", "const alias = status; alias.blocked = false;",
+                     "audit(status);", "status = cached;", "if (cached) return done();"):
+            row = self.signal_report(source.replace("if (status", work + " if (status"))
+            self.assertNotIn("confidence", row)
+        for code in (source.replace("return decide", "use(result); return decide"),
+                     source.replace("return decide", "result.blocked = false; return decide"),
+                     source.replace("return decide", "return service.decide"),
+                     source.replace("return decide", "return unresolved"),
+                     source.replace("route(busy)", "route(busy, decide)"),
+                     source.replace("status.blocked", "status.other"),
+                     source.replace("return done();", "status.blocked = false; return done();"),
+                     source + "decide(other, false);", source + "register(decide);"):
+            self.assertNotIn("confidence", self.signal_report(code))
 
     def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
         source = """async function run() { return { failed: attempt(), id: 1 }; }

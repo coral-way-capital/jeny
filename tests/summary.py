@@ -76,7 +76,30 @@ class Summary(unittest.TestCase):
         self.assertEqual(report["health"]["other"]["saturation_percent"], 0)
         self.assertIn("Health", self.cli("review", "old", "new"))
         (self.root / "bug.ts").write_text("function bad(){")
-        self.assertNotIn("score", self.data("scan", code=2))
+        partial = self.data("scan", code=2)
+        self.assertIsNone(partial["score"])
+        self.assertIsNone(partial["health"])
+        self.assertIn("incomplete", partial["score_unavailable_reason"])
+
+    def test_incomplete_scan_keeps_health_keys_and_distinguishes_file_errors(self):
+        missing = self.data("scan", "gone.ts", code=2)
+        large = self.root / "oversize.ts"
+        large.write_bytes(b" " * (4 * 1024 * 1024 + 1))
+        partial = self.data("scan", code=2)
+        for report in (missing, partial):
+            self.assertIsNone(report["score"])
+            self.assertIsNone(report["health"])
+            self.assertIn("incomplete", report["score_unavailable_reason"])
+            self.assertEqual(report["summary"]["warnings"], 1)
+        self.assertIn("missing", missing["warnings"][0]["message"])
+        self.assertNotIn("4 MiB", missing["warnings"][0]["message"])
+        self.assertIn("exceeds", partial["warnings"][0]["message"])
+        self.assertIn("4 MiB", partial["warnings"][0]["message"])
+        self.assertEqual(partial["summary"]["files"], 1)
+        large.unlink()
+        complete = self.data("scan")
+        self.assertEqual(complete["score"], complete["health"]["score"])
+        self.assertNotIn("score_unavailable_reason", complete)
 
     def test_top_and_details(self):
         self.many()

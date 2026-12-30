@@ -1,6 +1,5 @@
 namespace jeny
 
-// Test regions are used by prune for provenance and review for test edits.
 // An explicit test declaration takes precedence over a filename convention.
 priv struct TestSpan {
     first: u64,
@@ -54,6 +53,31 @@ priv fn web_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
     .Some(TestSpan {
         first: i, last: t[p].mate, title: t[p + 1].text.clone(), title_at: p + 1, group: group, skipped: skipped,
     })
+}
+
+// Look back from the callback across an optional options object.
+priv fn callback_registration(t: Vec<Token>, s: Scope) -> Option<TestSpan> {
+    let pos = s.head
+    if before(t, pos) == "async" { pos -= 1 }
+    if before(t, pos) != "," { return .None }
+    if before(t, pos - 1) == "}" { pos = previous_group(t, pos - 2) }
+    if pos < 4 || before(t, pos) != "," || t[pos - 3].text != "(" { return .None }
+    let first = pos - 4
+    if web_test_name(t[first].text) { return web_test(t, first) }
+    if first >= 2 && before(t, first) == "." { return web_test(t, first - 2) }
+    .None
+}
+
+// Only label a direct callback. Keep the lexical name for binding and
+// revision matching, including for named function expressions.
+priv fn callback_label(t: Vec<Token>, s: Scope) -> Option<str> {
+    let .Some(span) = callback_registration(t, s) else { return .None }
+    if s.last >= span.last { return .None }
+    if s.last + 1 != span.last && word(t, s.last + 1) != "," { return .None }
+    let kind = if span.group { "suite registration" } else { "test body" }
+    let name = "${tokens_text(t, span.first, span.title_at - 1)}(${span.title}) [${kind}]"
+    if s.name != "<anonymous>" { name.push(" ${s.name}") }
+    .Some(move name)
 }
 
 priv fn blood_test(t: Vec<Token>, i: u64) -> Option<TestSpan> {
@@ -111,6 +135,34 @@ priv fn test_regions(t: Vec<Token>, lang: Language) -> Vec<TestSpan> {
         if span is .Some(r) { regions.push(r.clone()) }
     }
     regions
+}
+
+// Keep attributes, qualified registrations and trailing semicolons with
+// their test. Two adjacent cases can share the same boundary.
+priv fn test_start(t: Vec<Token>, span: TestSpan, lang: Language) -> u64 {
+    let first = span.first
+    if lang is .Rust {
+        first = attr_start(t, first)
+        while attributed(t, first) { first = t[first - 1].mate - 1 }
+    } else if first >= 2 && before(t, first) == "." {
+        first -= 2
+    }
+    first
+}
+
+priv fn copy_boundaries(t: Vec<Token>, lang: Language) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    for span in test_regions(t, lang) {
+        if span.group { continue }
+        ends.push(test_start(t, span, lang))
+        let end = span.last + 1
+        if word(t, end) == ";" { end += 1 }
+        ends.push(end)
+    }
+    // A test can itself contain registrations.
+    ends.sort()
+    ends.push(t.len())
+    ends
 }
 
 test "test regions ignore strings and ordinary member calls" {

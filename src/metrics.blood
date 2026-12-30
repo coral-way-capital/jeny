@@ -227,8 +227,9 @@ priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, details: MetricOption
         i += 1
     }
     let count = function_lines(t, scopes, k, details.ranges)
+    let name = if is_web(lang) { callback_label(t, f) ?? f.name.clone() } else { f.name.clone() }
     Function {
-        name: f.name.clone(), line: t[f.head].line, end_line: t[f.last].last,
+        name: move name, line: t[f.head].line, end_line: t[f.last].last,
         complexity: tally.complexity, parameters: f.parameters, depth: tally.depth,
         lines: count.lines, line_ranges: move count.ranges,
         breakdown: tally.breakdown, decisions: move tally.decisions,

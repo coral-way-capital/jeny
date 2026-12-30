@@ -192,6 +192,87 @@ priv fn list_result(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
     if first + 2 == end { .EmptyList } else { .NonemptyList }
 }
 
+// A helper can fold the tested initializer directly into the optional
+// chain. Keep the same binding-aware expression used for a named local.
+priv fn fallback_test(t: Vec<Token>, first: u64, op: u64) -> Option<Condition> {
+    if presence_test(t, first, op) is .Some(c) { return .Some(c.clone()) }
+    if t[op].text != "?." || op - first > 128 { return .None }
+    let next = input_path_end(t, first, op)
+    if next == first || after_group(t, next) != op { return .None }
+    if word(t, next) != "(" && !fixed_index(t, next, op) { return .None }
+    let path = tokens_text(t, first, op)
+    .Some(Condition {
+        operand: path.clone(), operator: ">=", value: 0, line: t[first].line,
+        start: first, end: op, kind: .Truth, literal: move path,
+        source: .Some(guard_source(t, first, op, "")),
+    })
+}
+
+priv fn optional_fallback(t: Vec<Token>, row: Condition, end: u64) -> Option<HandlerBody> {
+    if row.kind != .Truth || row.operator != ">=" { return .None }
+    let first = row.end + 1
+    let open = input_path_end(t, first, end)
+    if open == first || word(t, open) != "(" || !paired(t, open) { return .None }
+    let next = after_group(t, open)
+    if word(t, next) != "??" { return .None }
+    .Some(HandlerBody { start: next + 1, end: end })
+}
+
+priv fn undefined_arm(t: Vec<Token>, row: Condition, exit: HandlerBody, other: HandlerBody) -> bool {
+    if exit.start + 1 != exit.end || word(t, exit.start) != "undefined" || t[exit.start].previous != 0 { return false }
+    if row.kind == .Lookup { return true }
+    argument_path(t, other.start, other.end) == row.operand
+}
+
+// Treat a conditional return like an early exit on the arm that yields
+// undefined. For a list, inspect only the arm selected by a missing input.
+priv fn missing_arm(t: Vec<Token>, mut row: Condition, end: u64) -> Option<HandlerBody> {
+    if t[row.end].text == "?." { return optional_fallback(t, row, end) }
+    let separator = row.end + 1
+    while separator < end && t[separator].text != ":" {
+        if t[separator].text == "?" { return .None }
+        separator = after_group(t, separator)
+    }
+    if separator >= end { return .None }
+    let yes = handler_body(t, row.end + 1, separator)
+    let no = handler_body(t, separator + 1, end)
+    if undefined_arm(t, row, yes, no) {
+        row.flow.result = .Undefined
+        return .Some(yes)
+    }
+    if undefined_arm(t, row, no, yes) {
+        row.flow.result = .Undefined
+        row.operator = complementary_operator(row.operator)
+        return .Some(no)
+    }
+    if row.operator == "<" { .Some(yes) } else { .Some(no) }
+}
+
+priv fn fallback_result(t: Vec<Token>, mut row: Condition, arm: HandlerBody, iterated: bool) -> bool {
+    if row.flow.result == .Undefined {
+        row.early = true
+        return !iterated
+    }
+    row.flow.result = list_result(t, arm.start, arm.end)
+    if row.flow.result == .Other { return false }
+    if iterated && row.flow.result == .EmptyList { row.flow.result = .EmptyLoop }
+    if t[row.end].text == "?." { row.kind = .Nullish }
+    row.operator = "<"
+    row.line = t[arm.start].line
+    true
+}
+
+priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
+    let body = handler_body(t, first, limit)
+    let op = body.start
+    while op < body.end && t[op].text != "?" && t[op].text != "?." { op = after_group(t, op) }
+    if op >= body.end { return }
+    let .Some(check) = fallback_test(t, body.start, op) else { return }
+    let row = check.clone()
+    let .Some(arm) = missing_arm(t, mut row, body.end) else { return }
+    if arm.start < arm.end && fallback_result(t, mut row, arm, iterated) { rows.push(move row) }
+}
+
 priv fn guard_return(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
     if word(t, first) != "return" { return .Other }
     if end == first + 1 || (end == first + 2 && word(t, first + 1) == "undefined") { return .Undefined }
@@ -236,21 +317,36 @@ priv fn undefined_tail(t: Vec<Token>, next: u64, limit: u64) -> bool {
     guard_return(t, next, stop) == .Undefined
 }
 
-priv fn final_loop_input(mut rev: Revision, t: Vec<Token>, s: Scope) {
+priv fn loop_fallback(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, end: u64, spans: Vec<BindingSpan>) {
+    if first + 1 != end {
+        fallback_guard(mut rows, t, first, end, true)
+        return
+    }
+    let .Some(value) = constant_expression(t, spans, first) else { return }
+    if t[first].previous.to_u64() != first - spans[first].declaration { return }
+    fallback_guard(mut rows, t, value.start, value.end, true)
+}
+
+priv fn final_iteration(t: Vec<Token>, s: Scope) -> Option<HandlerBody> {
     let i = s.first
     let header = s.limit
     while i < s.limit {
         if t[i].text == "for" { header = i + 1 }
         i = after_group(t, i)
     }
-    if header >= s.limit || !paired(t, header) || word(t, header + 3) != "of" { return }
+    if header >= s.limit || !paired(t, header) || word(t, header + 3) != "of" { return .None }
     let close = t[header].mate
     let body = close + 1
     let next = if word(t, body) == "{" { after_group(t, body) } else { after_statement(t, guard_statement_end(t, body)) }
-    if !undefined_tail(t, next, s.limit) { return }
-    let first = header + 4
-    rev.loop_call = input_provider(t, first, close)
-    rev.loops_over_input = first + 1 == close && !rev.inputs.is_empty() && rev.inputs[0].read_at == first
+    if !undefined_tail(t, next, s.limit) || header + 4 >= close { return .None }
+    .Some(HandlerBody { start: header + 4, end: close })
+}
+
+priv fn final_loop_input(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    let .Some(input) = final_iteration(t, s) else { return }
+    rev.loop_call = input_provider(t, input.start, input.end)
+    rev.loops_over_input = input.start + 1 == input.end && !rev.inputs.is_empty() && rev.inputs[0].read_at == input.start
+    if rev.loop_call.is_empty() { loop_fallback(mut rev.conditions, t, input.start, input.end, spans) }
 }
 
 priv fn project_loop(mut target: Condition, r: Revision, helper: Revision, callee: str, right: ReviewIndex, names: Map<str, str>) {
@@ -298,11 +394,11 @@ priv fn match_loop_inputs(mut m: RevisionMatches, old: Revision, new: Revision, 
 priv fn loop_guards(provider: Revision, helper: str, input: ForwardedCall) -> Vec<Condition> {
     let guards: Vec<Condition> = []
     for c in provider.conditions {
-        if c.flow.result != .EmptyList || provider.asynchronous { continue }
+        if provider.asynchronous || (c.flow.result != .EmptyList && c.flow.result != .NonemptyList) { continue }
         let target = c.clone()
         map_source(mut target, provider, input)
         target.helper = helper.clone()
-        target.flow.result = .EmptyLoop
+        if c.flow.result == .EmptyList { target.flow.result = .EmptyLoop }
         target.alias = forwarded_operand(c.operand, provider, input)
         guards.push(move target)
     }

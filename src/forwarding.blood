@@ -119,6 +119,9 @@ priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> ForwardedCall {
 // A helper result often has a small early-return guard. Only include
 // a direct check and return of that binding, never another operation.
 priv fn result_guard_end(t: Vec<Token>, i: u64, name: str) -> u64 {
+    if returns_value(t, i) && word(t, i + 1) == name && initializer_ends(t, i + 1, i + 2) {
+        return after_statement(t, i + 2)
+    }
     if word(t, i) != "if" || !paired(t, i + 1) { return i }
     let first = if word(t, i + 2) == "!" { i + 3 } else { i + 2 }
     let end = t[i + 1].mate
@@ -231,14 +234,14 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
 }
 
 priv fn project_path(call: ForwardedCall, slot: u64, suffix: str) -> Option<str> {
-    if slot < call.names.len() && !call.names[slot].is_empty() {
-        return .Some("${call.names[slot]}${suffix}")
-    }
     for field in call.fields {
         if field.slot != slot { continue }
         if suffix == field.suffix || suffix.starts_with("${field.suffix}.") {
             return .Some("${field.name}${suffix[field.suffix.len()..]}")
         }
+    }
+    if slot < call.names.len() && !call.names[slot].is_empty() {
+        return .Some("${call.names[slot]}${suffix}")
     }
     .None
 }
@@ -291,7 +294,7 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     let rows = delegated_conditions(r, right, names)
     for row in mut rows {
         row.helper = id.clone()
-        row.alias = row.operand.clone()
+        if row.alias.is_empty() { row.alias = row.operand.clone() }
     }
     if depth == 0 { return rows }
     let delegate = guard_delegate(r, names)
@@ -350,7 +353,7 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
 priv fn map_conditions(mut rows: Vec<Condition>, rev: Revision, inputs: ForwardedCall) {
     for row in mut rows {
         map_source(mut row, rev, inputs)
-        let name = forwarded_operand(row.operand, rev, inputs)
+        let name = forwarded_operand(if row.alias.is_empty() { row.operand } else { row.alias }, rev, inputs)
         row.alias = move name
     }
 }
@@ -383,6 +386,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matc
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
+                target.call_line = call.line
                 let .Some(mapped) = guard_argument(mut target, helper, call, id) else { continue }
                 name = mapped.clone()
                 forward_list(mut target, helper, call, name, new.result_shape, callee)

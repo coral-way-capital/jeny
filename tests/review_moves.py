@@ -579,6 +579,94 @@ export function read(lines) {
         self.write("after/list.ts", moved.replace("parseLine", "decode"))
         self.assertFalse(self.review(*args)["findings"])
 
+    def test_parse_null_sentinel_drops_a_valid_callback_argument(self):
+        loop = """export function consume(lines, deliver) {
+  for (const line of lines) {
+    %s
+  }
+}"""
+        original = """let item;
+    try { item = JSON.parse(line); } catch { continue; }
+    deliver(item);"""
+        moved = """function decode(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+""" + loop % """const item = decode(line);
+    if (item === null) continue;
+    deliver(item);"""
+        before = self.write("before.ts", loop % original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "valid-null-skipped")
+        self.assertIn("deliver", row["reason"])
+        self.assertIn("valid JSON null", row["reason"])
+        self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        for skip in ("if (item === null) continue;", "if (!item) continue;", "item = sanitize(item);"):
+            before.write_text(loop % original.replace("deliver(item);", skip + " deliver(item);"))
+            self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % original.replace("deliver(item);", "deliver(convert(item));"))
+        self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % "try { deliver(JSON.parse(line)); } catch { continue; }")
+        self.assertEqual({row["rule"] for row in self.review(*args, code=1)["findings"]},
+                         {"valid-null-skipped", "catch-scope-narrowed"})
+        before.write_text(loop % "try { if (JSON.parse(line)) deliver(line); } catch { continue; }")
+        self.assertFalse(self.review(*args, "--rule=valid-null-skipped")["findings"])
+        before.write_text(loop.replace("function", "async function") %
+                          "try { await deliver(JSON.parse(line)); } catch { continue; }")
+        row, = self.review(*args, "--rule=valid-null-skipped", code=1)["findings"]
+        self.assertIn("deliver", row["reason"])
+        before.write_text(moved.replace("null", "undefined"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "valid-null-skipped")
+        self.assertIn("deliver", row["reason"])
+        before.write_text(moved.replace("null", "undefined").replace("deliver(item);", "if (item) deliver(item);"))
+        self.assertFalse(self.review(*args)["findings"])
+
+    def test_parse_only_undefined_sentinel_keeps_valid_null(self):
+        loop = """export function decodeAll(lines) {
+  const values = [];
+  for (const line of lines) {
+    %s
+  }
+  return values;
+}"""
+        original = loop % """let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    values.push(value);"""
+        moved = """function parseOne(text) {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+""" + loop % """const value = parseOne(line);
+    if (value === undefined) continue;
+    values.push(value);"""
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for version in (moved, moved.replace("value === undefined", "undefined === value"),
+                        moved.replace("return undefined;", "return;")):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+        for check in ("value == undefined", "value == null", "!value"):
+            after.write_text(moved.replace("value === undefined", check))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped")
+        for edit in ("prepare(); return JSON.parse(text);", "return validate(JSON.parse(text));"):
+            after.write_text(moved.replace("return JSON.parse(text);", edit))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("scope", row["reason"])
+        for change in (moved.replace("=== undefined", "=== null"), moved.replace("continue;", "break;"),
+                       moved.replace("parseOne(line)", "parseOne(other)")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+        for parser in ("codec.parse(%s)", "JSON.parse(%s, revive)"):
+            before.write_text(original.replace("JSON.parse(line)", parser % "line"))
+            after.write_text(moved.replace("JSON.parse(text)", parser % "text"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+
     def test_skipped_malformed_event_and_callback_leaving_the_catch_are_separate(self):
         loop = """export function read(lines, onEvent) {
   for (const line of lines) {
@@ -598,12 +686,18 @@ export function read(lines) {
         for handler in ("continue;", "/* skip malformed input */"):
             original = loop % ("try { const event = JSON.parse(raw); onEvent(event); } catch { " + handler + " }")
             self.write("before/read.ts", original)
-            row, = self.review(*args, code=1)["findings"]
+            lost, row = self.review(*args, code=1)["findings"]
+            self.assertEqual(lost["rule"], "valid-null-skipped")
+            self.assertIn("onEvent", lost["reason"])
             self.assertEqual(row["rule"], "catch-scope-narrowed")
             self.assertIn("onEvent", row["reason"])
             self.assertIn("malformed", row["reason"])
             self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
             self.assertFalse(self.review(*args, "--rule", "new-silent-failure")["findings"])
+            self.write("after/read.ts", moved.replace("null", "undefined"))
+            narrowed, = self.review(*args, code=1)["findings"]
+            self.assertEqual(narrowed["rule"], "catch-scope-narrowed")
+            self.write("after/read.ts", moved)
         self.write("after/read.ts", moved.replace("return JSON.parse(input)", "return convert(JSON.parse(input))"))
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
         self.assertIn("convert", row["reason"])
@@ -612,7 +706,8 @@ export function read(lines) {
         nested = loop.replace("%s", "if (raw) { %s }")
         self.write("before/read.ts", nested % "try { onEvent(JSON.parse(raw)); } catch {}")
         self.write("after/read.ts", helper + nested % "const e = decode(raw); if (e === null) continue; onEvent(e);")
-        row, = self.review(*args, code=1)["findings"]
+        lost, row = self.review(*args, code=1)["findings"]
+        self.assertEqual(lost["rule"], "valid-null-skipped")
         self.assertEqual(row["rule"], "catch-scope-narrowed")
         self.write("after/read.ts", moved)
         self.write("before/read.ts", original.replace("/* skip malformed input */", "throw error;"))
@@ -665,6 +760,52 @@ export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""
                    "export function send(v){ try { return post(v); } catch { return null; } }")
         rows = [r for r in self.review()["findings"] if r["rule"] == "new-silent-failure"]
         self.assertEqual([r["location"]["line"] for r in rows], [2])
+
+    def test_moved_handler_keeps_its_catch_before_an_identical_new_attempt(self):
+        old = """export async function apply(key) {
+  try { await store.write(key); } catch {}
+  await store.read(key).catch(() => null);
+}"""
+        moved = old.replace("key", "id")
+        added = old.replace("function apply", "function retry")
+        self.write("before/source.ts", old)
+        after = self.write("after/actions.ts", moved)
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for version in (added + "\n" + moved, moved + "\n" + added, added + "\n" + old):
+            after.write_text(version)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual([r["symbol"] for r in rows], ["retry", "retry"])
+        for version in (moved.replace("store.write", "store.erase"), moved.replace("=> null", "=> false"),
+                        moved.replace("catch {}", "catch {}\n  try { await store.write(id); } catch {}")):
+            after.write_text(version)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], "apply")
+
+    def test_moved_named_handler_can_leave_a_followup_outside_its_catch(self):
+        before = """export function actions() {
+  const commit = async (entry) => {
+    try { await store.write(entry); refresh(); } catch {}
+  };
+  return commit;
+}"""
+        moved = """export function actions() {
+  setup();
+  const commit = async (record) => {
+    try { await store.write(record); } catch {}
+    refresh();
+  };
+  return commit;
+}"""
+        self.write("before/source.ts", before)
+        after = self.write("after/actions.ts", moved)
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for change in (moved.replace("write(", "remove("), moved.replace("; } catch", "; archive(); } catch"),
+                       moved.replace("catch {}", "catch { return false; }")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], "commit")
 
     def test_moved_try_and_promise_catches_keep_their_fallback_and_operation(self):
         self.write("route.ts", """export async function run(input) {
@@ -1027,6 +1168,47 @@ function lookup(position) {
             path.write_text(edit)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_inner_index_change_does_not_duplicate_the_outer_continue(self):
+        before = self.write("before.ts", """export function parse(lines) {
+  for (const line of lines) {
+    const parts = line.split(",");
+    if (parts.length >= 2) {
+      const index = parts[0].indexOf(":");
+      if (index >= 0) { save(parts[1], index); }
+    }
+  }
+}""")
+        moved = """export function parse(lines) {
+  for (const line of lines) {
+    const parts = line.split(",");
+    if (parts.length < 2) continue;
+    const offset = parts[0].indexOf(":");
+    if (offset < 0) continue;
+    save(parts[1], offset);
+  }
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for edit, rule in (("<= 0", "boundary-change"), ("< 1", "threshold-change")):
+            changed = moved.replace("< 0", edit)
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"]), (rule, "index >= 0"))
+            self.assertIn("index = 0", row["reason"])
+            after.write_text(changed.replace("< 2", "< 3"))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual({r["before"] for r in rows}, {"parts.length >= 2", "index >= 0"})
+        for change in (moved.replace("< 2", "<= 2"), moved.replace("save(", "erase("),
+                       moved.replace("parts[1]", "parts[0]"), moved.replace("< 0) continue", "< 0) break")):
+            after.write_text(change)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("parts.length >= 2", {r["before"] for r in rows})
+        before.write_text(before.read_text().replace("{ save(parts[1], index); }", "save(parts[1], index);"))
+        after.write_text(moved.replace("< 0", "<= 0"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["before"], "index >= 0")
+
     def test_zero_index_still_reaches_the_extracted_search(self):
         path = self.write("search.ts", """export function find(lines, index) {
   if (index >= 0) {
@@ -1093,6 +1275,63 @@ function update(ids, target) {
                      moved.replace("!gone", "gone"), moved.replace("return result", "return null")):
             path.write_text(edit)
             self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+
+    def test_extracted_update_follows_the_unmodified_list_alias(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) { save(result.pending); }
+  return result;
+}""")
+        moved = """export function poll(result) {
+  update(result.pending);
+  return result;
+}
+function update(rows) {
+  const items = rows;
+  if (items.length === 0) return;
+  save(items);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for version in (moved, moved.replace("save(items)", "save(rows)")):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(version.replace("=== 0", "<= 1"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["after"]), ("threshold-change", "items.length <= 1"))
+            self.assertIn("result.pending.length = 1", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        after.write_text(moved.replace("save(items)", "save(other)"))
+        self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "boundary-change")
+        for alias in ("let items = rows; items = other;", "const items = other;",
+                      "const items = rows; items.pop();", "const items = rows; rows.length = 0;"):
+            after.write_text(moved.replace("const items = rows;", alias).replace("=== 0", "<= 1"))
+            self.assertFalse(self.review(before, after, "--rule=threshold-change")["findings"])
+
+    def test_update_guard_follows_a_list_alias_at_the_call_site(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) { save(result.pending); }
+  return result;
+}""")
+        moved = """export function poll(result) {
+  const selected: Row[] = result.pending;
+  update(selected);
+  return result;
+}
+function update(rows) {
+  if (rows.length === 0) return;
+  save(rows);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        changed = moved.replace("=== 0", "<= 1")
+        after.write_text(changed)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "threshold-change")
+        self.assertIn("result.pending.length = 1", row["reason"])
+        for mutation in ("selected.pop();", "result.pending.length = 0;", "consume(selected);"):
+            after.write_text(changed.replace("update(selected)", mutation + " update(selected)"))
+            self.assertFalse(self.review(*args, "--rule=threshold-change")["findings"])
 
     def test_empty_collection_skips_the_same_extracted_mutation(self):
         path = self.write("sync.ts", """export function sync(result) {
@@ -1717,6 +1956,203 @@ function valueAt(text, name, pos) {
         path.write_text(moved.replace("!normalized.includes", "normalized.includes"))
         row, = self.review("--fail-on-findings", code=1)["findings"]
         self.assertEqual(row["rule"], "boundary-change")
+
+    def test_extracted_label_guard_is_checked_at_the_call(self):
+        before = self.write("before.ts", """export function pieces(text, marker) {
+  if (!text.includes(marker)) return undefined;
+  return text.split(marker);
+}""")
+        moved = """export function pieces(text, marker) {
+  return separate(text, marker);
+}
+function separate(input, separator) {
+  if (!input.includes(separator)) return undefined;
+  return input.split(separator);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        indexed = moved.replace("!input.includes(separator)", "input.indexOf(separator) < 0")
+        after.write_text(indexed)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(indexed.replace("< 0", "=== -1"))
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(indexed.replace("< 0", "!== -1"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 2))
+        conditional = moved.replace("if (!input.includes(separator)) return undefined;\n  return input.split(separator);",
+                                    "return input.includes(separator) ? input.split(separator) : undefined;")
+        after.write_text(conditional)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(conditional.replace("return input.includes", "return !input.includes"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 2))
+        for edit, rule in (("input.includes(separator)", "boundary-change"),
+                           ("!input.includes(other)", "guard-removed"),
+                           ("", "guard-removed")):
+            guard = "if (!input.includes(separator)) return undefined;"
+            after.write_text(moved.replace(guard, f"if ({edit}) return undefined;" if edit else ""))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["location"]["line"]), (rule, 2))
+            self.assertEqual(row["before"], "!text.includes(marker)")
+            self.assertIn("absent", row["reason"])
+        after.write_text(moved.replace("input", "text").replace("separator", "marker")
+                         .replace("return separate(text, marker)", "return separate(text, other)"))
+        self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "guard-removed")
+        saved = moved.replace("return separate(text, marker);", "const parts = separate(text, marker);\n  return parts;")
+        after.write_text(saved)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(saved.replace("if (!input.includes(separator)) return undefined;", ""))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("guard-removed", 2))
+
+    def test_extracted_string_guard_distinguishes_the_empty_string(self):
+        before = self.write("before.ts", """export function read(source: string) {
+  const value = source.trim();
+  if (!value) return undefined;
+  return value;
+}""")
+        moved = """export function read(source: string) { return check(source); }
+function check(text: string) {
+  const part = text.trim();
+  if (!part) return undefined;
+  return part;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for test in ("part === undefined", "undefined === part", "part == null"):
+            after.write_text(moved.replace("!part", test))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"], row["after"]),
+                             ("boundary-change", "!value", test))
+            self.assertIn("empty string", row["reason"])
+            self.assertIn('""', row["examples"])
+        forwarded = moved.replace("check(source)", "check(source.trim())").replace(
+            "function check(text: string) {\n  const part = text.trim();", "function check(part: string) {")
+        after.write_text(forwarded)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(forwarded.replace("!part", "part === undefined"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertIn("empty string", row["reason"])
+        for guard in ("if (part) return part;", "return part ? part : undefined;",
+                      "return !part ? undefined : part;"):
+            version = moved.replace("if (!part) return undefined;\n  return part;", guard)
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            changed = version.replace("if (part)", "if (part !== undefined)").replace(
+                "return part ?", "return part !== undefined ?").replace("return !part ?", "return part === undefined ?")
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn('""', row["examples"])
+
+    def test_missing_label_fallback_is_compared_at_the_loop_input(self):
+        before = self.write("before.ts", """export function first(lines) {
+  const label = lines.find(line => line.startsWith("tag"));
+  if (!label) return undefined;
+  for (const item of label.split(",")) {
+    if (item) return item;
+  }
+}""")
+        moved = """export function first(lines) {
+  const parts = tokens(lines);
+  for (const item of parts) {
+    if (item) return item;
+  }
+}
+function tokens(rows) {
+  const match = rows.find(value => value.startsWith("tag"));
+  return match?.split(",") ?? [];
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for fallback in ('return match?.split(",") ?? [];', 'return match ? match.split(",") : [];',
+                         'return !match ? [] : match.split(",");',
+                         'if (!match) return []; return match.split(",");'):
+            source = moved.replace('return match?.split(",") ?? [];', fallback)
+            inline = source.replace("  const parts = tokens(lines);\n", "").replace("of parts", "of tokens(lines)")
+            for version in (source, inline):
+                after.write_text(version)
+                self.assertFalse(self.review(*args)["findings"])
+                after.write_text(version.replace("[]", '["extra"]'))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual(row["rule"], "boundary-change")
+                self.assertIn("nonempty", row["reason"])
+                self.assertIn("loop", row["reason"])
+
+    def test_missing_label_fallback_follows_the_lookup_into_the_iteration(self):
+        body = 'for (const item of %s) if (item) return item;'
+        for lookup in ('rows[0]', 'rows.find(row => row.startsWith("tag"))'):
+            before = self.write("before.ts", f"""export function read(rows) {{
+  const label = {lookup};
+  if (!label) return undefined;
+  {body % 'label.split(",")'}
+}}""")
+            fallback = f'{lookup}?.split(",") ?? []'
+            for source in (body % fallback, f'const items = {fallback};\n  ' + body % "items",
+                           body % "parts(rows)" + "\n}\nfunction parts(lines) {\n  return "
+                           + fallback.replace("rows", "lines") + ";"):
+                moved = f"export function read(rows) {{\n  {source}\n}}"
+                after = self.write("after.ts", moved)
+                args = (before, after, "--fail-on-findings")
+                self.assertFalse(self.review(*args)["findings"])
+                after.write_text(moved.replace("[]", '["extra"]'))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual(row["rule"], "boundary-change")
+                self.assertIn("nonempty", row["reason"])
+                after.write_text(moved.replace("[]", '["extra"].slice(1)'))
+                self.assertFalse(self.review(*args)["findings"])
+
+    def test_missing_marker_includes_guard_preserves_zero_iterations(self):
+        before = self.write("before.ts", """export function first(text, marker) {
+  if (!text.includes(marker)) return undefined;
+  for (const item of text.split(marker)) if (item) return item;
+}""")
+        moved = """export function first(text, marker) {
+  for (const item of parts(text, marker)) if (item) return item;
+}
+function parts(line, key) {
+  if (!line.includes(key)) return [];
+  return line.split(key);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        ternary = moved.replace("if (!line.includes(key)) return [];\n  return line.split(key);",
+                                "return line.includes(key) ? line.split(key) : [];")
+        for version in (moved, ternary):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(version.replace("[]", '["extra"]'))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("nonempty", row["reason"])
+
+    def test_missing_label_when_the_caller_prepares_shared_items(self):
+        before = self.write("before.ts", """export function summary(data) {
+  return [first(data), count(data)];
+}
+function first(rows) {
+  const label = rows[0];
+  if (!label) return undefined;
+  for (const item of label.split(",")) if (item) return item;
+}""")
+        moved = """export function summary(data) {
+  const items = parts(data);
+  return [first(items), count(items)];
+}
+function parts(input) {
+  const tag = input[0];
+  return tag?.split(",") ?? [];
+}
+function first(rows) {
+  for (const item of rows) if (item) return item;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(moved.replace("[]", '["unexpected"]'))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "boundary-change")
+        self.assertIn("nonempty", row["reason"])
 
     def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
         path = self.write("window.ts", """export function read(lines) {
