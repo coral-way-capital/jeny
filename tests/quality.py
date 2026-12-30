@@ -114,6 +114,7 @@ export function route() {
 
     def test_ternary_consumes_a_returned_failure_flag(self):
         for body in ("return attempt() ? retry() : done();", "const job = !attempt() ? done : retry;",
+                     "start()\nattempt() ? retry() : done()",
                      "const bad = attempt();\nreturn (bad === true) ? retry() : done();"):
             row = self.signal_report("export function run() {\n" + body + "\n}")
             self.assertEqual(row["confidence"], "low")
@@ -124,9 +125,10 @@ export function route() {
             row = self.signal_report("export function run() { " + body + " }")
             self.assertNotIn("evidence", row)
             self.assertNotIn("confidence", row)
-        mixed = self.signal_report("export function run() { attempt(); return attempt() ? 1 : 0; }")
-        self.assertNotIn("confidence", mixed)
-        self.assertIn("Other calls", mixed["evidence"][0]["detail"])
+        for use in ("attempt();", "register(attempt);"):
+            mixed = self.signal_report("export function run() { " + use + " return attempt() ? 1 : 0; }")
+            self.assertNotIn("confidence", mixed)
+            self.assertIn("Other calls", mixed["evidence"][0]["detail"])
 
     def test_failure_flag_forwarded_through_a_returned_property(self):
         wrapper = """function run() {
@@ -143,6 +145,8 @@ export function route() {
                        wrapper.replace("failed,", "failed: attempt(),").replace("const failed = attempt();", "") + caller,
                        "async " + wrapper + caller.replace("function", "async function").replace("= run();", "= await run();"),
                        wrapper + caller.replace("if (result.failed) retry();", "return result.failed ? retry() : done();"),
+                       wrapper + caller.replace("result.failed", "result?.failed"),
+                       wrapper + caller.replace("if (result.failed)", "const bad = result.failed; if (bad)"),
                        wrapper + caller.replace("const result = run();", "").replace("result.", "run().")):
             row = self.signal_report(source)
             self.assertEqual(row["confidence"], "low")
@@ -152,6 +156,7 @@ export function route() {
             self.assertIn("run", branch["detail"])
         for source in (wrapper + caller.replace("if (", "result.failed = false; if ("),
                        wrapper + caller.replace("if (", "consume(result); if ("),
+                       wrapper + caller.replace("if (result.failed)", "let bad = result.failed; bad = false; if (bad)"),
                        wrapper + caller.replace(".failed", ".other"),
                        wrapper.replace("failed,", "failed, ...extra,") + caller,
                        wrapper.replace("failed,", "failed, failed: true,") + caller,
@@ -165,8 +170,9 @@ export function route() {
         mixed = self.signal_report(wrapper + caller + "run();")
         self.assertNotIn("confidence", mixed)
         self.assertIn("Other calls", mixed["evidence"][0]["detail"])
-        escaped = self.signal_report(wrapper + caller + "other(run);")
-        self.assertNotIn("confidence", escaped)
+        for name in ("run", "attempt"):
+            escaped = self.signal_report(wrapper + caller + f"other({name});")
+            self.assertNotIn("confidence", escaped)
 
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
