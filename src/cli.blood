@@ -32,6 +32,7 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for selected findings
   --fail-on-unmatched             Review only. Return 1 for unmatched functions in changed files
+  --fail-on-new-exceptions        Review only. Return 1 for new allowlist entries
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
@@ -210,6 +211,7 @@ priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) ->
     match arg {
         "--fail-on-findings" => opts.fail_on_findings = true,
         "--fail-on-unmatched" => opts.fail_on_unmatched = true,
+        "--fail-on-new-exceptions" if opts.command is .Review => opts.fail_on_new_exceptions = true,
         "--all-files" if opts.command is .Review => opts.all_files = true,
         "--preview" => opts.work.preview = true,
         "--patch" => opts.work.patch = true,

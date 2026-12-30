@@ -101,6 +101,7 @@ priv fn review(before: Analysis, after: Analysis, opts: Options) -> Outcome {
     compare_findings(mut result, before, after, matches, scope)
     compare_work(mut result, before, after, matches.paths)
     if opts.command is .Review {
+        result.new_exceptions = added_exceptions(before.facts.config, after, opts.filters)
         mark_scope(mut result.findings, scope, opts.all_files)
         mark_scope(mut result.unmatched, scope, opts.all_files)
     }

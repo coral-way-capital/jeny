@@ -570,6 +570,14 @@ The flag respects `--path` and `--rule`. Even with `--all-files`, unmatched
 rows in unchanged files do not trigger it. Combine the two flags to fail
 on either condition. Both leave the report and finding counts unchanged.
 
+Review lists new entries from `jeny.json` and `.jeny.json` separately in
+`new_exceptions`, including the rule, path, symbol and reason. Editing only
+the reason or reordering entries adds no exception. The list is informational
+even with `--fail-on-findings`. Use `--fail-on-new-exceptions` to exit 1
+for additions. Select them by the configured rule or `--rule new-suppression`.
+`--path` matches the configured path or a scanned file within its scope.
+New inline suppressions remain findings.
+
 ```sh
 jeny review --since main --explain
 jeny review --last --fail-on-findings --json

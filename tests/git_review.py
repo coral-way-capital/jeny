@@ -100,6 +100,43 @@ class GitReview(unittest.TestCase):
         self.assertEqual(restored["before_score"], 100)
         self.assertEqual(restored["health"], scan["health"])
 
+    def test_new_allowlist_exceptions_are_separate_from_findings(self):
+        self.write("src/read.ts", "export function read() { try { load() } catch { return null } }")
+        original = {"rule": "unused-import", "path": "src/read.ts"}
+        policy = self.write("jeny.json", json.dumps({"allowlist": [original]}))
+        self.commit()
+        added = [
+            {"rule": "silent-failure", "path": "src/read.ts", "symbol": "read", "reason": "Cache miss"},
+            {"rule": "dead-code", "symbol": "reserved"},
+            {"rule": "complexity", "path": "src/**"},
+        ]
+        policy.write_text(json.dumps({"allowlist": [added[0], dict(original, reason="edited")]}))
+        self.write(".jeny.json", json.dumps({"allowlist": added[1:]}))
+        gate = "--fail-on-new-exceptions"
+        default = self.review("--fail-on-findings")
+        self.assertFalse(default["findings"])
+        self.assertEqual(default["summary"]["findings"], 0)
+        self.assertEqual(default["new_exceptions"],
+                         [{"path": "", "symbol": "", "reason": "", **entry} for entry in added])
+        self.assertEqual(self.review(gate, code=1), default)
+        self.assertNotIn("new_exceptions", self.review("--staged", gate))
+        self.git("add", "jeny.json")
+        staged = self.review("--staged", gate, code=1)
+        self.assertEqual(staged["new_exceptions"], [added[0]])
+        self.assertNotIn("new_exceptions", self.review("--path", "other.ts", gate))
+        self.assertNotIn("new_exceptions", self.review("--rule", "boundary-change", gate))
+        self.assertEqual(self.review("--rule", "silent-failure", gate, code=1)["new_exceptions"], [added[0]])
+        self.assertEqual(len(self.review("--path", "src/read.ts", gate, code=1)["new_exceptions"]), 3)
+        text = subprocess.check_output([JENY, "review"], cwd=self.repo, env=self.env, text=True)
+        for phrase in ("New allowlist exceptions", "silent-failure", "src/read.ts", "read", "Cache miss"):
+            self.assertIn(phrase, text)
+        self.commit()
+        self.assertEqual(self.review("--last", gate, code=1)["new_exceptions"], default["new_exceptions"])
+        policy.write_text(json.dumps({"allowlist": [original, dict(added[0], path="./src/read.ts")]}))
+        self.assertNotIn("new_exceptions", self.review(gate))
+        policy.write_text("{")
+        self.review(gate, code=2)
+
     def test_unmatched_gate_only_checks_selected_changed_files(self):
         self.write("stable.ts", "function f() {} function f() {}")
         self.write("main.ts", "export function run() { return 1; }")

@@ -404,8 +404,8 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   immediately above the flagged line. The file still contributes to other checks.
   Scan and check show the suppressed count beside the finding total when
   exceptions apply. JSON keeps the count in `summary.suppressed`.
-  Review flags new suppression
-  comments and distinguishes scoped exceptions with a reason.
+  Review flags new suppression comments and lists new allowlist entries
+  separately. Use `--fail-on-new-exceptions` to fail review on those entries.
   See [silent failures](COMMANDS.md#metrics-and-silent-failures) for how
   to interpret fail-closed values and empty-object fallbacks.
 - `boundaries` lists forbidden internal dependencies. Here code under

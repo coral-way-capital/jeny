@@ -66,6 +66,7 @@ priv struct Options {
     all_files: bool = false,
     fail_on_findings: bool = false,
     fail_on_unmatched: bool = false,
+    fail_on_new_exceptions: bool = false,
     checks: Checks = Checks {},
     root: str = ".",
     limits: Limits = Limits {},
