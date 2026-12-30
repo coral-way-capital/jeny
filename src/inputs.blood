@@ -218,21 +218,48 @@ priv fn optional_fallback(t: Vec<Token>, row: Condition, end: u64) -> Option<Han
     .Some(HandlerBody { start: next + 1, end: end })
 }
 
-// The array must be the complete arm selected when the input is missing.
-// Skip calls and their arguments when locating the ternary separator.
-priv fn missing_arm(t: Vec<Token>, row: Condition, end: u64) -> Option<HandlerBody> {
+priv fn undefined_arm(t: Vec<Token>, row: Condition, exit: HandlerBody, other: HandlerBody) -> bool {
+    if exit.start + 1 != exit.end || word(t, exit.start) != "undefined" || t[exit.start].previous != 0 { return false }
+    if row.kind == .Lookup { return true }
+    argument_path(t, other.start, other.end) == row.operand
+}
+
+// Treat a conditional return like an early exit on the arm that yields
+// undefined. For a list, inspect only the arm selected by a missing input.
+priv fn missing_arm(t: Vec<Token>, mut row: Condition, end: u64) -> Option<HandlerBody> {
     if t[row.end].text == "?." { return optional_fallback(t, row, end) }
-    let arm = row.end + 1
-    if row.operator == "<" {
-        let stop = after_group(t, arm)
-        if word(t, stop) != ":" || stop >= end { return .None }
-        return .Some(HandlerBody { start: arm, end: stop })
+    let separator = row.end + 1
+    while separator < end && t[separator].text != ":" {
+        if t[separator].text == "?" { return .None }
+        separator = after_group(t, separator)
     }
-    while arm < end && t[arm].text != ":" {
-        if t[arm].text == "?" { return .None }
-        arm = after_group(t, arm)
+    if separator >= end { return .None }
+    let yes = handler_body(t, row.end + 1, separator)
+    let no = handler_body(t, separator + 1, end)
+    if undefined_arm(t, row, yes, no) {
+        row.flow.result = .Undefined
+        return .Some(yes)
     }
-    .Some(HandlerBody { start: arm + 1, end: end })
+    if undefined_arm(t, row, no, yes) {
+        row.flow.result = .Undefined
+        row.operator = complementary_operator(row.operator)
+        return .Some(no)
+    }
+    if row.operator == "<" { .Some(yes) } else { .Some(no) }
+}
+
+priv fn fallback_result(t: Vec<Token>, mut row: Condition, arm: HandlerBody, iterated: bool) -> bool {
+    if row.flow.result == .Undefined {
+        row.early = true
+        return !iterated
+    }
+    row.flow.result = list_result(t, arm.start, arm.end)
+    if row.flow.result == .Other { return false }
+    if iterated && row.flow.result == .EmptyList { row.flow.result = .EmptyLoop }
+    if t[row.end].text == "?." { row.kind = .Nullish }
+    row.operator = "<"
+    row.line = t[arm.start].line
+    true
 }
 
 priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
@@ -241,16 +268,9 @@ priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limi
     while op < body.end && t[op].text != "?" && t[op].text != "?." { op = after_group(t, op) }
     if op >= body.end { return }
     let .Some(check) = fallback_test(t, body.start, op) else { return }
-    let .Some(arm) = missing_arm(t, check, body.end) else { return }
-    if arm.start >= arm.end { return }
     let row = check.clone()
-    row.flow.result = list_result(t, arm.start, arm.end)
-    if row.flow.result == .Other { return }
-    if iterated && row.flow.result == .EmptyList { row.flow.result = .EmptyLoop }
-    if t[op].text == "?." { row.kind = .Nullish }
-    row.operator = "<"
-    row.line = t[arm.start].line
-    rows.push(move row)
+    let .Some(arm) = missing_arm(t, mut row, body.end) else { return }
+    if arm.start < arm.end && fallback_result(t, mut row, arm, iterated) { rows.push(move row) }
 }
 
 priv fn guard_return(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {

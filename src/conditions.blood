@@ -668,11 +668,18 @@ priv fn presence_change(old: Revision, new: Revision, a: Condition, b: Condition
     row
 }
 
+// A positive return of the input can replace a negative early exit.
+priv fn returns_present_value(c: Condition) -> bool {
+    (c.operator == "<" && c.flow.result == .Undefined) ||
+        (c.operator == ">=" && c.flow.result == .Other)
+}
+
 priv fn changed_presence(a: Condition, b: Condition) -> bool {
     if !value_test(a) { return !same_boundary(a, b) }
     if a.source.is_some() && b.source.is_some() && a.source != b.source { return false }
     if changed_loop_result(a.flow, b.flow) { return true }
-    a.kind != b.kind && a.operator == b.operator && b.flow.result != .EmptyLoop
+    if a.kind == b.kind || b.flow.result == .EmptyLoop { return false }
+    a.operator == b.operator || (returns_present_value(a) && returns_present_value(b))
 }
 
 priv fn compare_presence(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, a: Condition, b: Condition) {

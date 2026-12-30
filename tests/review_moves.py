@@ -1307,6 +1307,32 @@ function update(rows) {
             after.write_text(moved.replace("const items = rows;", alias).replace("=== 0", "<= 1"))
             self.assertFalse(self.review(before, after, "--rule=threshold-change")["findings"])
 
+    def test_update_guard_follows_a_list_alias_at_the_call_site(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) { save(result.pending); }
+  return result;
+}""")
+        moved = """export function poll(result) {
+  const selected: Row[] = result.pending;
+  update(selected);
+  return result;
+}
+function update(rows) {
+  if (rows.length === 0) return;
+  save(rows);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        changed = moved.replace("=== 0", "<= 1")
+        after.write_text(changed)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "threshold-change")
+        self.assertIn("result.pending.length = 1", row["reason"])
+        for mutation in ("selected.pop();", "result.pending.length = 0;", "consume(selected);"):
+            after.write_text(changed.replace("update(selected)", mutation + " update(selected)"))
+            self.assertFalse(self.review(*args, "--rule=threshold-change")["findings"])
+
     def test_empty_collection_skips_the_same_extracted_mutation(self):
         path = self.write("sync.ts", """export function sync(result) {
   if (result.missing.length > 0) {
@@ -1949,6 +1975,18 @@ function separate(input, separator) {
         indexed = moved.replace("!input.includes(separator)", "input.indexOf(separator) < 0")
         after.write_text(indexed)
         self.assertFalse(self.review(*args)["findings"])
+        after.write_text(indexed.replace("< 0", "=== -1"))
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(indexed.replace("< 0", "!== -1"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 2))
+        conditional = moved.replace("if (!input.includes(separator)) return undefined;\n  return input.split(separator);",
+                                    "return input.includes(separator) ? input.split(separator) : undefined;")
+        after.write_text(conditional)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(conditional.replace("return input.includes", "return !input.includes"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 2))
         for edit, rule in (("input.includes(separator)", "boundary-change"),
                            ("!input.includes(other)", "guard-removed"),
                            ("", "guard-removed")):
@@ -1997,6 +2035,16 @@ function check(text: string) {
         after.write_text(forwarded.replace("!part", "part === undefined"))
         row, = self.review(*args, code=1)["findings"]
         self.assertIn("empty string", row["reason"])
+        for guard in ("if (part) return part;", "return part ? part : undefined;",
+                      "return !part ? undefined : part;"):
+            version = moved.replace("if (!part) return undefined;\n  return part;", guard)
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            changed = version.replace("if (part)", "if (part !== undefined)").replace(
+                "return part ?", "return part !== undefined ?").replace("return !part ?", "return part === undefined ?")
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn('""', row["examples"])
 
     def test_missing_label_fallback_is_compared_at_the_loop_input(self):
         before = self.write("before.ts", """export function first(lines) {
