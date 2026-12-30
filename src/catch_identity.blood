@@ -462,9 +462,10 @@ priv fn parse_calls(t: Vec<Token>, start: u64, end: u64, parser: u64) -> Vec<str
     let names: Vec<str> = []
     for i in start..end {
         if i == parser || !identifier_at(t, i) || reserved_method(t[i].text) { continue }
-        if t[i].text == "push" && before(t, i) == "." { continue }
         let open = if word(t, i + 1) == "?." { i + 2 } else { i + 1 }
-        if word(t, open) == "(" { names.push(t[i].text.clone()) }
+        if word(t, open) != "(" { continue }
+        if t[i].text == "push" && before(t, i) == "." { names.push("Array.push") }
+        else { names.push(t[i].text.clone()) }
     }
     names
 }
@@ -521,6 +522,9 @@ priv struct ParseMatches {
 
 priv fn changed_parse_call(from: ParseSkip, to: ParseSkip, leaving: bool) -> str {
     for name in from.inside {
+        // Keep the existing delivery evidence when accumulation moves
+        // out of the catch. Newly protected pushes can swallow errors.
+        if leaving && name == "Array.push" { continue }
         if to.inside.contains(name) { continue }
         if leaving && (!to.outside.contains(name) || from.outside.contains(name)) { continue }
         return name.clone()

@@ -510,6 +510,32 @@ export function read(lines) {
         self.assertEqual(row["rule"], "new-silent-failure")
         self.assertIn("transform", row["reason"])
 
+    def test_parse_catch_widened_to_cover_accumulation(self):
+        loop = """export function collect(rows) {
+  const out = [];
+  for (const row of rows) {
+    %s
+  }
+  return out;
+}"""
+        outside = "let event; try { event = JSON.parse(row); } catch { continue; } out.push(event);"
+        inside = "try { out.push(JSON.parse(row)); } catch { continue; }"
+        split = "try { const event = JSON.parse(row); out.push(event); } catch { continue; }"
+        before = self.write("before.ts", loop % outside)
+        after = self.write("after.ts", loop % inside)
+        args = (before, after, "--fail-on-findings")
+        for target in (inside, split):
+            after.write_text(loop % target)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("push", row["reason"])
+            self.assertIn("scope", row["reason"])
+        after.write_text(loop % outside.replace("event", "value"))
+        self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % split)
+        after.write_text(loop % inside)
+        self.assertFalse(self.review(*args)["findings"])
+
     def test_parse_helper_called_inside_the_original_catch(self):
         before = """export function read(lines, transform) {
   const items = [];
