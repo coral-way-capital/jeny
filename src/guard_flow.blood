@@ -304,6 +304,7 @@ priv fn returns_value(t: Vec<Token>, i: u64) -> bool {
 // Record the paths in output order as well as the element tokens. A
 // helper can rename the rows or columns, but swapping their uses matters.
 priv struct ListInputs {
+    slots: Map<u64, u64> = Map.new(),
     paths: Vec<str> = [],
     uses: Vec<str> = [],
     until: u64 = 0,
@@ -320,6 +321,8 @@ priv fn list_inputs(tests: Vec<Condition>) -> ListInputs {
 priv fn list_token(t: Vec<Token>, i: u64, seed: u64, setup: bool, mut inputs: ListInputs) -> u64 {
     if i < inputs.until || (setup && operation_separator(t, i)) { return seed }
     let digest = if setup { std.hash.wyhash("\u{0}", seed) } else { seed }
+    let slot = work_binding(mut inputs.slots, t, i)
+    if slot > 0 { return std.hash.wyhash("\u{0}${slot}", digest) }
     for path in inputs.paths {
         let next = work_argument(t, i, t.len(), path)
         if next == i { continue }
@@ -579,4 +582,46 @@ priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u
         tests[i].flow = flow.clone()
         rows.push(tests[i].clone())
     }
+}
+
+priv fn guard_origin(c: Condition) -> str {
+    let .Some(rows) = c.flow.fetched else { return source_key(c.source) }
+    "fetch\u{0}${rows.operation}\u{0}${std.text.join(rows.inputs, "\u{0}")}"
+}
+
+// Once a fetch has a unique counterpart, use its original binding for
+// both dimensions and the references in the output. Keep other helpers
+// with the same local spelling separate.
+priv fn align_fetched_rows(sources: Vec<Condition>, mut targets: Vec<Condition>, pairs: GuardPairs) {
+    let names: Map<str, str> = Map.new()
+    for i in 0..sources.len() {
+        let a = sources[i]
+        if a.flow.fetched.is_none() { continue }
+        let .Ok(k) = try pairs.old.get(i) else { continue }
+        let b = targets[k]
+        if a.alias == b.alias || a.flow.fetched != b.flow.fetched { continue }
+        let .Ok(old) = try a.alias.strip_suffix(".length") else { continue }
+        let .Ok(new) = try b.alias.strip_suffix(".length") else { continue }
+        unique_key(mut names, "${b.helper}\u{0}${new}", old)
+    }
+    if names.is_empty() { return }
+    for c in mut targets {
+        let .Some(list) = c.flow.list else { continue }
+        let output = original_inputs(names, c.helper, list)
+        c.flow.list = .Some(move output)
+    }
+}
+
+priv fn original_inputs(names: Map<str, str>, helper: str, list: ListGuard) -> ListGuard {
+    let output = list.clone()
+    if (try list.peer.strip_suffix(".length")) is .Ok(peer) {
+        output.peer = "${original_row(names, helper, peer)}.length"
+    }
+    for i in 0..output.inputs.len() { output.inputs[i] = original_row(names, helper, list.inputs[i]) }
+    output
+}
+
+priv fn original_row(names: Map<str, str>, helper: str, name: str) -> str {
+    let value = names.get_str("${helper}\u{0}${name}") ?? ""
+    if value.is_empty() { name.clone() } else { value }
 }

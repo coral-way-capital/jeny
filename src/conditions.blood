@@ -433,7 +433,7 @@ priv enum GuardKey { Exact, Source, Receiver, Value, Direction, Operand }
 priv fn guard_key(c: Condition, by: GuardKey) -> str {
     match by {
         .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
-        .Source => source_key(c.source),
+        .Source => guard_origin(c),
         .Receiver => source_key(c.receiver),
         .Value => "${c.alias}\u{0}${c.value}",
         .Direction => "${c.alias}\u{0}${at(c.operator, 0)}",
@@ -493,6 +493,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     map_conditions(mut sources, old, prior_inputs(old, old))
     let targets = condition_targets(old, new, right, matches, key)
     let pairs = pair_guards(sources, targets)
+    align_fetched_rows(sources, mut targets, pairs)
     for k in 0..sources.len() {
         let a = sources[k]
         if a.presence { continue }

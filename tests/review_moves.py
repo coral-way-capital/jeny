@@ -1325,11 +1325,20 @@ async function section(key, fields) {
                 rows = self.review(*args, code=1)["findings"]
                 self.assertEqual([r["rule"] for r in rows], ["boundary-change", "boundary-change"])
                 self.assertTrue(all("nonempty" in r["reason"] for r in rows))
+                renamed = after.replace("rows", "records").replace("row", "record")
+                self.write("after/report.ts", renamed)
+                self.assertFalse(self.review(*args)["findings"])
+                self.write("after/report.ts", renamed.replace("return []", 'return ["None"]'))
+                rows = self.review(*args, code=1)["findings"]
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all("nonempty" in r["reason"] for r in rows))
         self.write("before/report.ts", original)
         for bad in (moved.replace("request.key, request.columns", "request.key, request.hidden"),
                     moved.replace("load(key)", "load(other)"), moved.replace("format(", "hide("),
                     moved.replace("...(await", "(await"), moved.replace("await section", "section"),
-                    moved.replace("rows.length === 0", "rows.length <= 1")):
+                    moved.replace("rows.length === 0", "rows.length <= 1"),
+                    moved.replace("format(row, fields)", "format(fields, row)"),
+                    moved.replace("rows", "records").replace("load(key)", "load(other)")):
             self.write("after/report.ts", bad)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
