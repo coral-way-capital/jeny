@@ -255,6 +255,33 @@ export const delimiter = 'a\x00b';""")
         self.assertEqual(self.report("drift","--min-lines=2")["findings"],[])
         self.run_cmd(APP,"drift","--exact-only",code=2)
 
+    def test_drift_distinguishes_named_inverse_steps_and_unexpected_offsets(self):
+        def compare(left, right, a="- 1", b="+ 1"):
+            self.write("paired.ts", f"""export function controls() {{
+  const {left} = () => setPage((page) => page {a});
+  const {right} = () => setPage((page) => page {b});
+  return {{{left}, {right}}};
+}}""")
+            row, = self.report("drift")["findings"]
+            self.assertEqual([item["location"]["line"] for item in row["evidence"]], [2, 3])
+            return row
+
+        for names in (("previous", "next"), ("goPrevPage", "goNextPage"),
+                      ("decrement_count", "increment_count")):
+            row = compare(*names)
+            self.assertEqual(row["rule"], "likely-inverse")
+            self.assertEqual((row["before"], row["after"], row["similarity_percent"]), ("-", "+", 90))
+        self.assertEqual(compare("next", "previous", "+ 1", "- 1")["rule"], "likely-inverse")
+        for names in (("previousPage", "nextStep"), ("next", "previous"), ("tax", "fee")):
+            self.assertEqual(compare(*names)["rule"], "inconsistent-duplicate")
+        for a, b in (("- 2", "+ 2"), ("- 1 * 3", "+ 1 * 3"), ("- 1", "+ 2")):
+            row = compare("previous", "next", a, b)
+            self.assertEqual(row["rule"], "inconsistent-duplicate")
+        self.assertEqual((row["before"], row["after"], row["similarity_percent"]), ("- 1", "+ 2", 80))
+        self.write("paired.ts", """function previous(n) { return go(n - 1, true); }
+function next(n) { return go(n + 2, true); }""")
+        self.assertEqual(self.report("drift")["findings"][0]["rule"], "inconsistent-duplicate")
+
     def test_lost_input_and_redistribution(self):
         self.write("v1/calc.ts","export function f(x){ if(x) use(x); if(x) use(x); }")
         self.write("v2/calc.ts","export function f(x){ if(x) use(x); g(x); } function g(x){ if(x) use(x); }")

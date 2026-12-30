@@ -420,6 +420,10 @@ It reports one changed operator, numeric value, boolean or recognized math
 method, with evidence from both copies. The sample formulas agree on 11 of 12
 tokens. At 104 × 0.16, `round` gives 17 and `floor` gives 16. This example
 isolates a subexpression. It cannot determine which policy is correct.
+Paired names such as `previousPage` and `nextPage` with opposite unit
+steps get the `likely-inverse` label and keep both locations. They still
+appear in findings. A different offset, including `- 1` paired with
+`+ 2`, stays an `inconsistent-duplicate`.
 The defaults are 8 tokens and 1 line, with a hard range of 5–4096 tokens.
 Very common patterns are sampled, with a notice in `uncertain`.
 

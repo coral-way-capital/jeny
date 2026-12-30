@@ -66,34 +66,61 @@ priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols:
 }
 
 @overflow(wrap)
-priv fn half_key(f: Formula, from: u64, to: u64) -> u64 {
+priv fn half_key(f: Formula, from: u64, to: u64, symbols: Map<str, u8>) -> u64 {
     let hash = f.tokens.len()
-    for i in from..to { hash = hash * 1000003 + f.tokens[i].id }
+    for i in from..to {
+        let id = f.tokens[i].id
+        // A sign and an unexpected offset can straddle the two halves.
+        if from == 0 && i + 1 == to {
+            match formula_word(f, i, symbols) {
+                "+" | "-" | "+=" | "-=" => id = std.u64.MAX,
+                _ => {},
+            }
+        }
+        hash = hash * 1000003 + id
+    }
     hash
 }
 
-priv fn one_difference(a: Formula, b: Formula) -> Option<u64> {
+priv fn formula_difference(a: Formula, b: Formula, symbols: Map<str, u8>) -> Option<u64> {
     if a.family != b.family || a.tokens.len() != b.tokens.len() { return .None }
-    let position = a.tokens.len()
+    let position: Option<u64> = .None
     for i in 0..a.tokens.len() {
         if a.tokens[i].id == b.tokens[i].id { continue }
-        if position < a.tokens.len() || !a.tokens[i].comparable || !b.tokens[i].comparable { return .None }
-        position = i
+        if !a.tokens[i].comparable || !b.tokens[i].comparable { return .None }
+        if position is .Some(first) {
+            if i != first + 1 || !opposite_steps(a, b, first, symbols) { return .None }
+        } else { position = .Some(i) }
     }
-    if position == a.tokens.len() { return .None }
-    .Some(position)
+    position
 }
 
 priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insight {
     let names = symbols.keys_view()
-    let left = names[a.tokens[i].id / 2]
-    let right = names[b.tokens[i].id / 2]
+    let left = names[a.tokens[i].id / 2].clone()
+    let right = names[b.tokens[i].id / 2].clone()
     let size = b.tokens.len()
-    let pct = (size - 1) * 100 / size
+    let same = size - 1
+    let rule = "inconsistent-duplicate"
+    let advice = "Check whether these calculations should differ."
+    if opposite_steps(a, b, i, symbols) {
+        let step = formula_word(a, i + 1, symbols)
+        let other = formula_word(b, i + 1, symbols)
+        if step != other {
+            left.push(" ${step}")
+            right.push(" ${other}")
+            same -= 1
+            advice = "These opposite operations use different offsets."
+        } else if step == "1" {
+            rule = "likely-inverse"
+            advice = "The paired names and opposite unit steps suggest intentional inverse operations."
+        }
+    }
+    let pct = same * 100 / size
     let row = Insight {
-        rule: "inconsistent-duplicate", symbol: b.label.clone(), location: at_line(b.path, b.tokens[i].line),
+        rule: move rule, symbol: b.label.clone(), location: at_line(b.path, b.tokens[i].line),
         before: left.clone(), after: right.clone(), similarity_percent: .Some(pct),
-        reason: "${size - 1} of ${size} normalized tokens match (${pct}%). Check whether these calculations should differ.",
+        reason: "${same} of ${size} normalized tokens match (${pct}%). ${advice}",
     }
     cite(mut row, "other copy", at_line(a.path, a.tokens[i].line), "${a.label} uses ${left}")
     cite(mut row, "difference", row.location, "${b.label} uses ${right}")
@@ -104,7 +131,7 @@ priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insi
 priv fn drift_match(rows: Vec<Formula>, bucket: Map<u64, Vec<u64>>, key: u64, f: Formula, symbols: Map<str,u8>) -> Option<Insight> {
     let .Some(ids) = bucket.get_view(key) else { return .None }
     for id in ids {
-        let .Some(offset) = one_difference(rows[id], f) else { continue }
+        let .Some(offset) = formula_difference(rows[id], f, symbols) else { continue }
         return .Some(drift_row(rows[id], f, offset, symbols))
     }
     .None
@@ -112,8 +139,8 @@ priv fn drift_match(rows: Vec<Formula>, bucket: Map<u64, Vec<u64>>, key: u64, f:
 
 priv fn save_formula(mut idx: DriftIndex, move f: Formula) {
     let half = f.tokens.len() / 2
-    let left = half_key(f, 0, half)
-    let right = half_key(f, half, f.tokens.len())
+    let left = half_key(f, 0, half, idx.symbols)
+    let right = half_key(f, half, f.tokens.len(), idx.symbols)
     let hit = drift_match(idx.rows, idx.heads, left, f, idx.symbols)
     if hit.is_none() { hit = drift_match(idx.rows, idx.tails, right, f, idx.symbols) }
     if hit is .Some(row) { idx.results.push(row.clone()) }
