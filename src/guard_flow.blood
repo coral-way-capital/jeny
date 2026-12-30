@@ -191,6 +191,7 @@ priv fn same_inverted_boundary(a: Condition, b: Condition) -> bool {
 @derive(Eq)
 priv struct ListGuard {
     peer: str = "",
+    inputs: Vec<str> = [],
     digest: u64,
     nonempty: bool = false,
 }
@@ -243,8 +244,9 @@ priv fn saved_spread(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
 priv fn appended_tail(t: Vec<Token>, start: u64, name: str, seed: u64) -> Option<u64> {
     let next = start
     let digest = seed
+    let inputs = ListInputs {}
     while word(t, next) == name && list_push(t, next) {
-        digest = list_elements(t, next + 3, digest)
+        digest = list_elements(t, next + 3, digest, mut inputs)
         next = after_statement(t, after_group(t, next + 3))
     }
     if !returns_value(t, next) || t[next + 1].text != name { return .None }
@@ -279,7 +281,8 @@ priv fn spread_tail(t: Vec<Token>, i: u64, end: u64) -> Option<u64> {
     let close = t[i - 2].mate
     if end == close { return returned_spread(t, i - 2, 0) }
     if word(t, end) != "," || end >= close { return .None }
-    returned_spread(t, i - 2, element_tokens(t, end + 1, close, 0))
+    let inputs = ListInputs {}
+    returned_spread(t, i - 2, element_tokens(t, end + 1, close, 0, mut inputs))
 }
 
 priv fn after_statement(t: Vec<Token>, end: u64) -> u64 {
@@ -291,36 +294,60 @@ priv fn returns_value(t: Vec<Token>, i: u64) -> bool {
     word(t, i) == "return" && i + 1 < t.len() && t[i].last == t[i + 1].line
 }
 
+// Record the paths in output order as well as the element tokens. A
+// helper can rename the rows or columns, but swapping their uses matters.
+priv struct ListInputs {
+    paths: Vec<str> = [],
+    uses: Vec<str> = [],
+    until: u64 = 0,
+}
+
+priv fn list_inputs(tests: Vec<Condition>) -> ListInputs {
+    let inputs = ListInputs {}
+    for test_case in tests {
+        if (try test_case.operand.strip_suffix(".length")) is .Ok(path) { inputs.paths.push(path.clone()) }
+    }
+    inputs
+}
+
+priv fn list_token(t: Vec<Token>, i: u64, seed: u64, setup: bool, mut inputs: ListInputs) -> u64 {
+    if i < inputs.until || (setup && operation_separator(t, i)) { return seed }
+    let digest = if setup { std.hash.wyhash("\u{0}", seed) } else { seed }
+    for path in inputs.paths {
+        let next = work_argument(t, i, t.len(), path)
+        if next == i { continue }
+        inputs.until = next
+        inputs.uses.push(path.clone())
+        return std.hash.wyhash("\u{0}input", digest)
+    }
+    std.hash.wyhash(t[i].text, digest)
+}
+
 // Flatten push(a); push(b) and [a, b] to the same sequence of tokens.
 // Keep literal values, spread operators and calls inside each element.
-priv fn element_tokens(t: Vec<Token>, start: u64, end: u64, seed: u64) -> u64 {
+priv fn element_tokens(t: Vec<Token>, start: u64, end: u64, seed: u64, mut inputs: ListInputs) -> u64 {
     if start == end { return seed }
     let digest = seed
-    for i in start..end { digest = std.hash.wyhash(t[i].text, digest) }
+    for i in start..end { digest = list_token(t, i, digest, false, mut inputs) }
     if before(t, end) == "," { digest } else { std.hash.wyhash(",", digest) }
 }
 
-priv fn list_elements(t: Vec<Token>, open: u64, seed: u64) -> u64 {
-    element_tokens(t, open + 1, t[open].mate, seed)
+priv fn list_elements(t: Vec<Token>, open: u64, seed: u64, mut inputs: ListInputs) -> u64 {
+    element_tokens(t, open + 1, t[open].mate, seed, mut inputs)
 }
 
-priv fn list_setup_token(t: Vec<Token>, i: u64, seed: u64) -> u64 {
-    if operation_separator(t, i) { return seed }
-    std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", seed))
-}
-
-priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: u64) -> Option<u64> {
+priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: u64, mut inputs: ListInputs) -> Option<u64> {
     let i = start
     let digest = seed
     let pushed = seed != 0
     while i < limit {
         if t[i].text == name && list_push(t, i) {
-            digest = list_elements(t, i + 3, digest)
+            digest = list_elements(t, i + 3, digest, mut inputs)
             pushed = true
             i = after_statement(t, after_group(t, i + 3))
         } else {
             // Preserve surrounding control flow separately from list elements.
-            digest = list_setup_token(t, i, digest)
+            digest = list_token(t, i, digest, true, mut inputs)
             i += 1
         }
     }
@@ -348,7 +375,8 @@ priv fn list_tail(t: Vec<Token>, guard: u64, next: u64, limit: u64, receiver: st
     let last = if before(t, limit) == ";" { limit - 1 } else { limit }
     if !returns_value(t, last - 2) || t[last - 1].text != receiver { return .None }
     if next == last - 2 { return .Some(0) }
-    pushed_elements(t, next, last - 2, receiver, 0)
+    let inputs = ListInputs {}
+    pushed_elements(t, next, last - 2, receiver, 0, mut inputs)
 }
 
 priv fn initializer_value(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
@@ -392,48 +420,49 @@ priv fn fetched_rows(t: Vec<Token>, c: Condition) -> Option<RowSource> {
     .Some(row_source(t, value, open))
 }
 
-priv fn list_expression(t: Vec<Token>, start: u64, end: u64, seed: u64) -> Option<u64> {
+priv fn list_expression(t: Vec<Token>, start: u64, end: u64, seed: u64, mut inputs: ListInputs) -> Option<u64> {
     if t[start].text == "[" && after_group(t, start) == end {
-        return .Some(list_elements(t, start, seed))
+        return .Some(list_elements(t, start, seed, mut inputs))
     }
     if expression_end(t, start) != end { return .None }
-    .Some(element_tokens(t, start, end, std.hash.wyhash("...", seed)))
+    .Some(element_tokens(t, start, end, std.hash.wyhash("...", seed), mut inputs))
 }
 
 // Preserve any setup before the output using the same token stream as
 // the original guarded pushes. Stop at the returned list's declaration.
-priv fn list_setup(t: Vec<Token>, mut i: u64, end: u64) -> u64 {
+priv fn list_setup(t: Vec<Token>, mut i: u64, end: u64, mut inputs: ListInputs) -> u64 {
     let seed: u64 = 0
     while i + 1 < end {
         let .Some(value) = initializer_value(t, i, end) else { break }
         if returns_value(t, end - 2) && t[end - 1].text == t[i + 1].text { break }
         let next = after_statement(t, expression_end(t, value))
         if next >= end { break }
-        for k in i..next { seed = list_setup_token(t, k, seed) }
+        for k in i..next { seed = list_token(t, k, seed, true, mut inputs) }
         i = next
     }
     seed
 }
 
-priv fn returned_elements(t: Vec<Token>, start: u64, limit: u64) -> Option<u64> {
+priv fn returned_elements(t: Vec<Token>, start: u64, limit: u64, mut inputs: ListInputs) -> Option<u64> {
     let end = if before(t, limit) == ";" { limit - 1 } else { limit }
     let i = start
-    let seed = list_setup(t, mut i, end)
+    let seed = list_setup(t, mut i, end, mut inputs)
     if i + 1 >= end { return .None }
-    if returns_value(t, i) { return list_expression(t, i + 1, end, seed) }
+    if returns_value(t, i) { return list_expression(t, i + 1, end, seed, mut inputs) }
     let .Some(open) = initializer_value(t, i, end) else { return .None }
     let name = t[i + 1].text
     if !returns_value(t, end - 2) || t[end - 1].text != name { return .None }
     if word(t, open) != "[" || !paired(t, open) {
         let stop = expression_end(t, open)
         if after_statement(t, stop) != end - 2 { return .None }
-        return list_expression(t, open, stop, seed)
+        return list_expression(t, open, stop, seed, mut inputs)
     }
     let next = after_statement(t, after_group(t, open))
-    pushed_elements(t, next, end - 2, name, list_elements(t, open, seed))
+    let initial = list_elements(t, open, seed, mut inputs)
+    pushed_elements(t, next, end - 2, name, initial, mut inputs)
 }
 
-priv fn list_return(t: Vec<Token>, start: u64, limit: u64) -> Option<ListGuard> {
+priv fn list_return(t: Vec<Token>, start: u64, limit: u64, mut inputs: ListInputs) -> Option<ListGuard> {
     let first = if word(t, start) == "{" { start + 1 } else { start }
     if !returns_value(t, first) || word(t, first + 1) != "[" { return .None }
     let open = first + 1
@@ -443,7 +472,7 @@ priv fn list_return(t: Vec<Token>, start: u64, limit: u64) -> Option<ListGuard> 
         if word(t, next) != "}" { return .None }
         next += 1
     }
-    let .Some(digest) = returned_elements(t, next, limit) else { return .None }
+    let .Some(digest) = returned_elements(t, next, limit, mut inputs) else { return .None }
     .Some(ListGuard { digest: digest, nonempty: t[open].mate > open + 1 })
 }
 
@@ -465,19 +494,28 @@ priv fn length_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
     })
 }
 
+priv fn length_term(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    if word(t, start) != "(" { return length_test(t, start, end) }
+    let .Some(test_at) = length_test(t, start + 1, t[start].mate) else { return .None }
+    if test_at.end != t[start].mate { return .None }
+    let term = test_at.clone()
+    term.end += 1
+    .Some(move term)
+}
+
 priv fn length_tests(t: Vec<Token>, open: u64) -> Vec<Condition> {
     if word(t, open) != "(" || !paired(t, open) { return [] }
     let end = t[open].mate
-    let .Some(a) = length_test(t, open + 1, end) else { return [] }
+    let .Some(a) = length_term(t, open + 1, end) else { return [] }
     if !a.operand.ends_with(".length") { return [] }
     if a.end == end { return [a.clone()] }
     if word(t, a.end) != "&&" && word(t, a.end) != "||" { return [] }
-    let .Some(b) = length_test(t, a.end + 1, end) else { return [] }
+    let .Some(b) = length_term(t, a.end + 1, end) else { return [] }
     if b.end != end || !b.operand.ends_with(".length") { return [] }
     [a.clone(), b.clone()]
 }
 
-priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u64, tests: Vec<Condition>) -> Option<u64> {
+priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u64, tests: Vec<Condition>, mut inputs: ListInputs) -> Option<u64> {
     let start = t[guard + 1].mate + 1
     let braced = word(t, start) == "{"
     if !braced && !list_push(t, start) { return .None }
@@ -489,24 +527,44 @@ priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u6
     flow.action = name.clone()
     flow.return_tail = list_tail(t, guard, next, limit, name)
     if tests.len() == 1 { flow.work = work_tokens(t, first, end, next, tests[0].operand) }
-    pushed_elements(t, first, if braced { end } else { next }, name, 0)
+    pushed_elements(t, first, if braced { end } else { next }, name, 0, mut inputs)
+}
+
+// Flatten two nested positive checks only when the inner if is the
+// entire outer branch. Statements on the outer path would also run when
+// the inner dimension is empty.
+priv fn nested_list_guard(t: Vec<Token>, guard: u64, mut tests: Vec<Condition>) -> u64 {
+    if tests.len() != 1 { return guard }
+    let outer = after_group(t, guard + 1)
+    let inner = outer + 1
+    if word(t, outer) != "{" || word(t, inner) != "if" { return guard }
+    let more = length_tests(t, inner + 1)
+    if more.len() != 1 { return guard }
+    let body = after_group(t, inner + 1)
+    let next = if word(t, body) == "{" { after_group(t, body) } else { after_statement(t, guard_statement_end(t, body)) }
+    if next != t[outer].mate { return guard }
+    tests.push(more[0].clone())
+    inner
 }
 
 priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
     let tests = length_tests(t, guard + 1)
     if tests.is_empty() { return }
+    let inner = nested_list_guard(t, guard, mut tests)
+    let inputs = list_inputs(tests)
     let start = t[guard + 1].mate + 1
     let join = word(t, tests[0].end)
     let flow = GuardFlow {}
     let list = ListGuard { digest: 0 }
-    if join != "&&" && list_return(t, start, limit) is .Some(output) {
+    if join != "&&" && list_return(t, start, limit, mut inputs) is .Some(output) {
         list = output.clone()
         flow.inverse = true
     } else {
         if join == "||" { return }
-        let .Some(digest) = guarded_pushes(mut flow, t, guard, limit, tests) else { return }
+        let .Some(digest) = guarded_pushes(mut flow, t, inner, limit, tests, mut inputs) else { return }
         list.digest = digest
     }
+    list.inputs = move inputs.uses
     for i in 0..tests.len() {
         if tests.len() == 2 { list.peer = tests[1 - i].operand.clone() }
         flow.fetched = fetched_rows(t, tests[i])

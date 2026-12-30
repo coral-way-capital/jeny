@@ -727,7 +727,8 @@ helper alone need not fail CI.
   When a renderer is extracted, one or two positive length checks can
   become an early `return []` when a length is zero. For these list
   branches Jeny also recognizes bare `rows.length` and `!rows.length`.
-  Review checks the inputs and the sequence of elements pushed or returned.
+  The two checks can be combined or nested. Review follows renamed
+  arguments and checks the sequence of elements pushed or returned.
   A nonempty list in the empty case can produce a `boundary-change`
   even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.

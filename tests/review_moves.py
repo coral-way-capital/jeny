@@ -1154,6 +1154,50 @@ async function render(key): Promise<string[]> {
             path.write_text(code)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_awaited_section_checks_both_dimensions_and_the_spread_at_zero(self):
+        original = """export async function report(request) {
+  const lines = ["Start"];
+  const rows = await load(request.key);
+  if (rows.length > 0 && request.columns.length > 0) {
+    lines.push("Rows");
+    for (const row of rows) lines.push(format(row, request.columns));
+  }
+  lines.push("End");
+  return lines;
+}"""
+        moved = """export async function report(request) {
+  const lines = ["Start"];
+  lines.push(...(await section(request.key, request.columns)));
+  lines.push("End");
+  return lines;
+}
+async function section(key, fields) {
+  const rows = await load(key);
+  if (fields.length === 0 || rows.length === 0) return [];
+  const result = ["Rows"];
+  for (const row of rows) result.push(format(row, fields));
+  return result;
+}"""
+        args = ("before", "after", "--fail-on-findings")
+        nested = original.replace(" && request", ") { if (request").replace('lines.push("End")', '} lines.push("End")')
+        for source in (original, nested):
+            self.write("before/report.ts", source)
+            for check in ("fields.length === 0 || rows.length === 0", "(!rows.length) || (!fields.length)"):
+                after = moved.replace("fields.length === 0 || rows.length === 0", check)
+                self.write("after/report.ts", after)
+                self.assertFalse(self.review(*args)["findings"])
+                self.write("after/report.ts", after.replace("return []", 'return ["None"]'))
+                rows = self.review(*args, code=1)["findings"]
+                self.assertEqual([r["rule"] for r in rows], ["boundary-change", "boundary-change"])
+                self.assertTrue(all("nonempty" in r["reason"] for r in rows))
+        self.write("before/report.ts", original)
+        for bad in (moved.replace("request.key, request.columns", "request.key, request.hidden"),
+                    moved.replace("load(key)", "load(other)"), moved.replace("format(", "hide("),
+                    moved.replace("...(await", "(await"), moved.replace("await section", "section"),
+                    moved.replace("rows.length === 0", "rows.length <= 1")):
+            self.write("after/report.ts", bad)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
     def test_awaited_rows_move_from_a_single_push_to_a_returned_local(self):
         path = self.write("report.ts", """export async function report(key) {
   const rows = await readRows(key);

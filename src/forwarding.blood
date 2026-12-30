@@ -274,13 +274,20 @@ priv fn forward_rows(mut flow: GuardFlow, helper: Revision, call: ForwardedCall)
     true
 }
 
-// The output tokens retain their names. Check both arguments before
-// attaching that output to a call, including when one input was replaced.
-priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, mapped: str, result: ReturnShape, callee: str) {
-    if !target.flow.inverse || mapped != target.operand { return }
+// Project both dimensions and each use in the output through the same
+// call. A missing or ambiguous argument cannot establish equivalence.
+priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, result: ReturnShape, callee: str) {
+    if !target.flow.inverse { return }
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
-    if peer != list.peer || !forward_rows(mut target.flow, helper, call) { return }
+    if !forward_rows(mut target.flow, helper, call) { return }
+    let output = list.clone()
+    output.peer = peer.clone()
+    for i in 0..output.inputs.len() {
+        let .Some(path) = forwarded_path(output.inputs[i], helper, call, true) else { return }
+        output.inputs[i] = path.clone()
+    }
+    target.flow.list = .Some(move output)
     if !helper.asynchronous || call.awaited {
         target.flow.action = call.spread_into.clone()
         target.flow.return_tail = call.return_tail
@@ -312,7 +319,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
             if new.arguments.get_view(callee) is .Some(call) {
                 let .Some(mapped) = forwarded_path(target.alias, helper, call, target.helper == id) else { continue }
                 name = mapped.clone()
-                forward_list(mut target, helper, call, name, new.result_shape, callee)
+                forward_list(mut target, helper, call, new.result_shape, callee)
                 forward_predicate(mut target, helper, call)
             }
             target.alias = forwarded_operand(name, new, inputs)
