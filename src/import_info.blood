@@ -53,6 +53,7 @@ priv fn annotation_end(t: Vec<Token>, start: u64) -> u64 {
     let i = start + 1
     while i < t.len() {
         match t[i].text {
+            "," if identifier_at(t, i + 1) && word(t, i + 2) == ":" => {},
             "=" | ";" | "," | ")" | "}" => break,
             "<" => {
                 let next = after_generics(t, i)
@@ -66,25 +67,62 @@ priv fn annotation_end(t: Vec<Token>, start: u64) -> u64 {
     i
 }
 
-priv fn class_field(t: Vec<Token>, name: u64) -> bool {
-    if before(t, name) != "{" && before(t, name) != ";" { return false }
-    let i = name
-    while i > 0 && name - i < 256 {
+priv fn class_body(t: Vec<Token>, open: u64) -> bool {
+    let i = open
+    while i > 0 && open - i < 128 {
         i = previous_group(t, i - 1)
-        if word(t, i) != "{" { continue }
-        return before(t, i) == "class" || (i >= 2 && t[i - 2].text == "class")
+        if t[i].text == "class" { return true }
+        if !identifier_at(t, i) && t[i].text != "<" && t[i].text != "." && t[i].text != "," { break }
     }
     false
 }
 
+priv fn class_field(t: Vec<Token>, name: u64) -> bool {
+    if before(t, name) != "{" && before(t, name) != ";" && !new_expression(t, 0, name) { return false }
+    let i = name
+    while i > 0 && name - i < 256 {
+        i = previous_group(t, i - 1)
+        if word(t, i) != "{" || t[i].mate < name { continue }
+        return class_body(t, i)
+    }
+    false
+}
+
+priv fn declared_return(t: Vec<Token>, i: u64) -> bool {
+    if before(t, i) != ")" { return false }
+    let open = t[i - 1].mate
+    open >= 2 && open < i && t[open - 2].text == "function"
+}
+
 priv fn colon_type_end(t: Vec<Token>, i: u64, returns: Map<u64, u64>) -> u64 {
     if (try returns.get(i)) is .Ok(end) { return end }
+    if declared_return(t, i) { return annotation_end(t, i) }
     let name = if i >= 2 && before(t, i) == "?" { i - 2 } else { i - 1 }
     if !identifier_at(t, name) { return i }
     if t[name].previous == std.u32.MAX || typed_binding(t, name) || class_field(t, name) {
         return annotation_end(t, i)
     }
     i
+}
+
+// A comparison can also end in > followed by a parenthesized expression.
+// Runtime operators inside the brackets rule out type arguments.
+priv fn type_arguments_end(t: Vec<Token>, i: u64) -> u64 {
+    if i == 0 || !identifier_at(t, i - 1) { return i }
+    let end = after_generics(t, i)
+    if end == i { return i }
+    match before(t, i - 1) {
+        "as" | "satisfies" | "extends" | "implements" | "new" => {},
+        _ if word(t, end) != "(" => return i,
+        _ => {},
+    }
+    for k in i + 1..end {
+        match t[k].text {
+            "&&" | "||" | "??" | "!" | "await" | "==" | "===" | "!=" | "!==" => return i,
+            _ => {},
+        }
+    }
+    end
 }
 
 // Visit the imports inside erased syntax without adding runtime edges.
@@ -96,7 +134,9 @@ priv fn import_type_end(t: Vec<Token>, i: u64, returns: Map<u64, u64>) -> u64 {
             if word(t, eq) == "=" { return annotation_end(t, eq) }
             i
         },
-        "interface" | "<" => skip_type(t, i),
+        "as" | "satisfies" if word(t, i + 1) == "{" => after_group(t, i + 1),
+        "interface" => skip_type(t, i),
+        "<" => type_arguments_end(t, i),
         _ => i,
     }
 }

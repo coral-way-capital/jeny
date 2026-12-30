@@ -310,15 +310,25 @@ function copy(x: import('./b').Value): import('./b').Value { return x; }
 class Box { value: import('./b').Value; }
 const cast = source as import('./b').Value;
 const checked = source satisfies import('./b').Value;
+const typed = source as Array<import('./b').Value>;
+const checkedObject = source satisfies {value: import('./b').Value};
+class Collection extends Base<import('./b').Value> {
+  size = 1
+  first?: import('./b').Value
+}
+declare function item(): import('./b').Value;
+let position: number, value: import('./b').Value;
 """
         self.write("a.ts", types)
         cycle, = self.report("coupling")["findings"]
         self.assertFalse(cycle["runtime_cycle"])
         links = [e for e in cycle["edges"] if e["from"] == "a.ts"]
-        self.assertEqual([e["names"] for e in links], [["Value"], ["Value"], ["*"]] + [["Value"]] * 7)
+        self.assertEqual([e["names"] for e in links], [["Value"], ["Value"], ["*"]] + [["Value"]] * 13)
         self.assertTrue(all(e["kind"] == "type-only" and not e["dynamic"] for e in links))
         for expr in ("import('./b')", "({ value: import('./b') })", "ready ? cached() : import('./b')",
-                     "typeof import('./b')", "import('./b').then(use)", "x as unknown || import('./b')"):
+                     "typeof import('./b')", "import('./b').then(use)", "x as unknown || import('./b')",
+                     "a < b && !!import('./b') && c > (d + 1)",
+                     "x satisfies Record<string, unknown> && import('./b')"):
             self.write("a.ts", types + "export const load = () => " + expr + ";")
             cycle, = self.report("coupling")["findings"]
             self.assertTrue(cycle["runtime_cycle"], expr)
