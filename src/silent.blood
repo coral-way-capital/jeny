@@ -271,7 +271,11 @@ priv fn returned_property(t: Vec<Token>, s: Scope, value: HandlerBody) -> str {
     for k in s.first..start - 1 { if t[k].text == "return" { return "" } }
     let obj = handler_body(t, start, s.limit)
     if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return "" }
-    for field in plain_fields(t, obj.start) {
+    signal_property(t, obj.start, value)
+}
+
+priv fn signal_property(t: Vec<Token>, open: u64, value: HandlerBody) -> str {
+    for field in plain_fields(t, open) {
         if field.start == value.start && field.end == value.end { return field.name.clone() }
     }
     ""
@@ -398,7 +402,8 @@ priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<Failu
         let .Some(items) = signals.get_view(scope) else { continue }
         for item in items {
             let branch = signal_branches(t, scopes, calls, scope, item.positive)
-            if branch.line > 0 { cite_branch(mut rows[item.finding], branch) }
+            if branch.line == 0 { continue }
+            cite_branch(mut rows[item.finding], branch)
         }
     }
 }

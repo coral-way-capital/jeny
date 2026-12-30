@@ -306,11 +306,11 @@ priv fn forward_rows(mut flow: GuardFlow, helper: Revision, call: ForwardedCall)
 
 // Project both dimensions and each use in the output through the same
 // call. A missing or ambiguous argument cannot establish equivalence.
-priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, result: ReturnShape, callee: str) {
-    if !target.flow.inverse { return }
+priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, mapped: str, result: ReturnShape, callee: str) {
+    if !target.flow.inverse || !mapped.ends_with(".length") { return }
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
-    if !forward_rows(mut target.flow, helper, call) { return }
+    if peer == mapped || !forward_rows(mut target.flow, helper, call) { return }
     let output = list.clone()
     output.peer = peer.clone()
     for i in 0..output.inputs.len() {
@@ -358,7 +358,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matc
                 let local = target.helper == id || target.source.is_some()
                 let .Some(mapped) = forwarded_path(target.alias, helper, call, local) else { continue }
                 name = mapped.clone()
-                forward_list(mut target, helper, call, new.result_shape, callee)
+                forward_list(mut target, helper, call, name, new.result_shape, callee)
                 forward_predicate(mut target, helper, call)
                 resume_after_call(mut target.flow, call)
                 project_loop(mut target, new, helper, callee, right, matches.helper_names)

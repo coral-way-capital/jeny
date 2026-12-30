@@ -232,3 +232,119 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
     save_revision(mut index, "${file}\u{0}<module>", move root)
 }
 
+// A renamed local can still be traced to the same initializer. Keep
+// operators, field names, methods and literals, then map each free input
+// through the call that supplies the helper's arguments.
+@derive(Eq)
+priv struct GuardSource {
+    expression: u64,
+    inputs: Vec<str> = [],
+}
+
+priv fn source_input(t: Vec<Token>, i: u64) -> bool {
+    if !identifier_at(t, i) || atomic_value(t, i) { return false }
+    if before(t, i) == "." || before(t, i) == "?." { return false }
+    if word(t, i + 1) == "(" || word(t, i + 1) == ":" { return false }
+    !reserved_method(t[i].text)
+}
+
+priv fn guard_source(t: Vec<Token>, start: u64, end: u64, suffix: str, presence: u64 = 0) -> GuardSource {
+    let source = GuardSource { expression: std.hash.wyhash(suffix, 0) }
+    for i in start..end {
+        let token = t[i].text.clone()
+        if i == presence { token = "indexOf" }
+        else if source_input(t, i) {
+            source.inputs.push(move token)
+            token = "\u{0}input"
+        }
+        source.expression = std.hash.wyhash(token, source.expression)
+    }
+    source
+}
+
+priv fn constant_expression(t: Vec<Token>, spans: Vec<BindingSpan>, pos: u64) -> Option<HandlerBody> {
+    if pos >= t.len() || t[pos].previous == 0 { return .None }
+    let decl = spans[pos].declaration
+    if !constant_at(t, decl) || spans[decl].assigned { return .None }
+    let .Some(first) = initializer_value(t, decl - 1, pos) else { return .None }
+    let end = expression_end(t, first)
+    if end >= pos || end - first > 128 || !initializer_ends(t, first, end) { return .None }
+    .Some(HandlerBody { start: first, end: end })
+}
+
+// A normalized receiver may itself have a new local name. Keep its
+// initializer as a second way to identify the same lookup.
+priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end: u64) -> Option<GuardSource> {
+    if word(t, first + 1) != "." || word(t, first + 3) != "(" { return .None }
+    let method = word(t, first + 2)
+    if method != "indexOf" && method != "includes" { return .None }
+    let .Some(init) = constant_expression(t, spans, first) else { return .None }
+    let receiver = guard_source(t, init.start, init.end, "")
+    let lookup = guard_source(t, first + 3, end, "${receiver.expression}")
+    for name in move receiver.inputs { lookup.inputs.push(move name) }
+    .Some(move lookup)
+}
+
+priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
+    if c.presence {
+        let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
+        c.receiver = lookup_receiver(t, spans, first, c.end)
+        return
+    }
+    let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
+    let .Some(init) = constant_expression(t, spans, pos) else { return }
+    let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
+    c.source = .Some(guard_source(t, init.start, init.end, suffix))
+    if suffix.is_empty() && word(t, init.start + 2) == "indexOf" {
+        c.receiver = lookup_receiver(t, spans, init.start, init.end)
+    }
+}
+
+priv fn single_needle(t: Vec<Token>, open: u64, end: u64) -> bool {
+    if word(t, open) != "(" || after_group(t, open) != end { return false }
+    if open + 3 == end { return true }
+    !argument_path(t, open + 1, end - 1).is_empty()
+}
+
+// indexOf(needle) < 0 tests absence. Only match a whole includes call
+// with the same receiver and argument, without a different start offset.
+priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64) {
+    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
+    let negated = word(t, guard + 2) == "!"
+    let first = if negated { guard + 3 } else { guard + 2 }
+    let end = t[guard + 1].mate
+    let open = input_path_end(t, first, end)
+    if open < first + 3 || before(t, open) != "includes" { return }
+    if !single_needle(t, open, end) { return }
+    rows.push(Condition {
+        operand: tokens_text(t, guard + 2, end), operator: if negated { "<" } else { ">=" },
+        value: 0, line: t[guard].line, start: guard + 2, end: end, presence: true,
+        source: .Some(guard_source(t, first, end, "", open - 1)),
+    })
+}
+
+priv fn source_key(origin: Option<GuardSource>) -> str {
+    let .Some(source) = origin else { return "" }
+    "${source.expression}\u{0}${std.text.join(source.inputs, "\u{0}")}"
+}
+
+priv fn map_source(mut c: Condition, rev: Revision, call: ForwardedCall) {
+    c.source = project_source(c.source, rev, call)
+    c.receiver = project_source(c.receiver, rev, call)
+    c.flow.work = project_work(c.flow.work, rev, call)
+    c.flow.after_exit = project_work(c.flow.after_exit, rev, call)
+}
+
+priv fn project_source(origin: Option<GuardSource>, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
+    let .Some(source) = origin else { return .None }
+    mapped_source(source, rev, call)
+}
+
+priv fn mapped_source(source: GuardSource, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
+    let result = source.clone()
+    for i in 0..source.inputs.len() {
+        let .Some(path) = forwarded_path(source.inputs[i], rev, call, true) else { return .None }
+        result.inputs[i] = path.clone()
+    }
+    .Some(move result)
+}
