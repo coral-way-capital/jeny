@@ -1718,6 +1718,124 @@ function valueAt(text, name, pos) {
         row, = self.review("--fail-on-findings", code=1)["findings"]
         self.assertEqual(row["rule"], "boundary-change")
 
+    def test_extracted_label_guard_is_checked_at_the_call(self):
+        before = self.write("before.ts", """export function pieces(text, marker) {
+  if (!text.includes(marker)) return undefined;
+  return text.split(marker);
+}""")
+        moved = """export function pieces(text, marker) {
+  return separate(text, marker);
+}
+function separate(input, separator) {
+  if (!input.includes(separator)) return undefined;
+  return input.split(separator);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        indexed = moved.replace("!input.includes(separator)", "input.indexOf(separator) < 0")
+        after.write_text(indexed)
+        self.assertFalse(self.review(*args)["findings"])
+        for edit, rule in (("input.includes(separator)", "boundary-change"),
+                           ("!input.includes(other)", "guard-removed"),
+                           ("", "guard-removed")):
+            guard = "if (!input.includes(separator)) return undefined;"
+            after.write_text(moved.replace(guard, f"if ({edit}) return undefined;" if edit else ""))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["location"]["line"]), (rule, 2))
+            self.assertEqual(row["before"], "!text.includes(marker)")
+            self.assertIn("absent", row["reason"])
+        after.write_text(moved.replace("input", "text").replace("separator", "marker")
+                         .replace("return separate(text, marker)", "return separate(text, other)"))
+        self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "guard-removed")
+
+    def test_extracted_string_guard_distinguishes_the_empty_string(self):
+        before = self.write("before.ts", """export function read(source: string) {
+  const value = source.trim();
+  if (!value) return undefined;
+  return value;
+}""")
+        moved = """export function read(source: string) { return check(source); }
+function check(text: string) {
+  const part = text.trim();
+  if (!part) return undefined;
+  return part;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for test in ("part === undefined", "undefined === part", "part == null"):
+            after.write_text(moved.replace("!part", test))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"], row["after"]),
+                             ("boundary-change", "!value", test))
+            self.assertIn("empty string", row["reason"])
+            self.assertIn('""', row["examples"])
+        forwarded = moved.replace("check(source)", "check(source.trim())").replace(
+            "function check(text: string) {\n  const part = text.trim();", "function check(part: string) {")
+        after.write_text(forwarded)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(forwarded.replace("!part", "part === undefined"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertIn("empty string", row["reason"])
+
+    def test_missing_label_fallback_is_compared_at_the_loop_input(self):
+        before = self.write("before.ts", """export function first(lines) {
+  const label = lines.find(line => line.startsWith("tag"));
+  if (!label) return undefined;
+  for (const item of label.split(",")) {
+    if (item) return item;
+  }
+}""")
+        moved = """export function first(lines) {
+  const parts = tokens(lines);
+  for (const item of parts) {
+    if (item) return item;
+  }
+}
+function tokens(rows) {
+  const match = rows.find(value => value.startsWith("tag"));
+  return match?.split(",") ?? [];
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for fallback in ('return match?.split(",") ?? [];', 'return match ? match.split(",") : [];',
+                         'return !match ? [] : match.split(",");',
+                         'if (!match) return []; return match.split(",");'):
+            source = moved.replace('return match?.split(",") ?? [];', fallback)
+            inline = source.replace("  const parts = tokens(lines);\n", "").replace("of parts", "of tokens(lines)")
+            for version in (source, inline):
+                after.write_text(version)
+                self.assertFalse(self.review(*args)["findings"])
+                after.write_text(version.replace("[]", '["extra"]'))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual(row["rule"], "boundary-change")
+                self.assertIn("nonempty", row["reason"])
+                self.assertIn("loop", row["reason"])
+
+    def test_missing_marker_includes_guard_preserves_zero_iterations(self):
+        before = self.write("before.ts", """export function first(text, marker) {
+  if (!text.includes(marker)) return undefined;
+  for (const item of text.split(marker)) if (item) return item;
+}""")
+        moved = """export function first(text, marker) {
+  for (const item of parts(text, marker)) if (item) return item;
+}
+function parts(line, key) {
+  if (!line.includes(key)) return [];
+  return line.split(key);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        ternary = moved.replace("if (!line.includes(key)) return [];\n  return line.split(key);",
+                                "return line.includes(key) ? line.split(key) : [];")
+        for version in (moved, ternary):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(version.replace("[]", '["extra"]'))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("nonempty", row["reason"])
+
     def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
         path = self.write("window.ts", """export function read(lines) {
   const pos = lastIndex(lines);

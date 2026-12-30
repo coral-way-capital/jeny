@@ -383,6 +383,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matc
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
+                target.call_line = call.line
                 let .Some(mapped) = guard_argument(mut target, helper, call, id) else { continue }
                 name = mapped.clone()
                 forward_list(mut target, helper, call, name, new.result_shape, callee)

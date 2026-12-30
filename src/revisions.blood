@@ -167,9 +167,13 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     if !global { body_token(mut rev, t, i) }
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
-    if !global && is_web(rev.family) && t[i].text == "if" {
-        list_guard(mut rev.conditions, t, i, limit)
-        presence_guard(mut rev.conditions, t, i)
+    if !global && is_web(rev.family) {
+        if t[i].text == "if" {
+            list_guard(mut rev.conditions, t, i, limit)
+            presence_guard(mut rev.conditions, t, i, limit)
+        } else if i == rev.result_shape.start && result_expression(t, i) {
+            fallback_guard(mut rev.conditions, t, i, limit)
+        }
     }
     if !comparison(t[i].text) { return }
     let .Some(c) = simple_condition(t, i, numbers) else { return }
@@ -304,12 +308,13 @@ priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end:
 }
 
 priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
-    if c.presence {
+    if c.kind == .Lookup {
         let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
-        c.receiver = lookup_receiver(t, spans, first, c.end)
+        c.receiver = lookup_receiver(t, spans, first, after_group(t, first + 3))
         return
     }
     let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
+    if word(t, pos) == "!" { pos += 1 }
     let .Some(init) = constant_expression(t, spans, pos) else { return }
     let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
     c.source = .Some(guard_source(t, init.start, init.end, suffix))
@@ -324,21 +329,73 @@ priv fn single_needle(t: Vec<Token>, open: u64, end: u64) -> bool {
     !argument_path(t, open + 1, end - 1).is_empty()
 }
 
-// indexOf(needle) < 0 tests absence. Only match a whole includes call
-// with the same receiver and argument, without a different start offset.
-priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64) {
-    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
-    let negated = word(t, guard + 2) == "!"
-    let first = if negated { guard + 3 } else { guard + 2 }
-    let end = t[guard + 1].mate
+// The same zero boundary applies to a direct indexOf comparison or its
+// includes equivalent. A start offset would change the lookup.
+priv fn lookup_test(mut check: Condition, t: Vec<Token>, first: u64, open: u64) -> bool {
+    if open < first + 3 || !paired(t, open) { return false }
+    let stop = after_group(t, open)
+    if !single_needle(t, open, stop) { return false }
+    if before(t, open) == "includes" && stop == check.end {
+        check.operand = source_path(t, check.start, stop)
+    } else if before(t, open) == "indexOf" && first == check.start && stop + 2 == check.end {
+        if word(t, stop + 1) != "0" || (word(t, stop) != "<" && word(t, stop) != ">=") { return false }
+        check.operand = tokens_text(t, first, check.end)
+        check.operator = t[stop].text.clone()
+    } else { return false }
+    check.kind = .Lookup
+    check.source = .Some(guard_source(t, first, stop, "", open - 1))
+    true
+}
+
+// Record the tested path separately so a helper can rename it. The
+// operator describes whether the branch tests absence or presence.
+priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    if start >= end { return .None }
+    let negated = word(t, start) == "!"
+    let first = if negated { start + 1 } else { start }
     let open = input_path_end(t, first, end)
-    if open < first + 3 || before(t, open) != "includes" { return }
-    if !single_needle(t, open, end) { return }
-    rows.push(Condition {
-        operand: tokens_text(t, guard + 2, end), operator: if negated { "<" } else { ">=" },
-        value: 0, line: t[guard].line, start: guard + 2, end: end, presence: true,
-        source: .Some(guard_source(t, first, end, "", open - 1)),
-    })
+    let check = Condition {
+        operand: tokens_text(t, first, open), operator: if negated { "<" } else { ">=" },
+        value: 0, line: t[start].line, start: start, end: end, kind: .Truth,
+    }
+    if lookup_test(mut check, t, first, open) { return .Some(move check) }
+    if open > first && open == end {
+        if check.operand.ends_with(".length") { return .None }
+        check.literal = source_path(t, start, end)
+    } else {
+        if negated || end - start < 3 { return .None }
+        let reversed = word(t, first) == "undefined" || word(t, first) == "null"
+        let op = if reversed { first + 1 } else { open }
+        if reversed {
+            if input_path_end(t, op + 1, end) != end { return .None }
+            check.operand = tokens_text(t, op + 1, end)
+        } else if op + 2 != end || (word(t, op + 1) != "undefined" && word(t, op + 1) != "null") { return .None }
+        check.operator = match word(t, op) {
+            "===" | "==" => "<",
+            "!==" | "!=" => ">=",
+            _ => return .None,
+        }
+        check.kind = .Nullish
+        check.literal = tokens_text(t, start, end)
+        check.reversed = reversed
+    }
+    .Some(move check)
+}
+
+priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
+    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
+    let end = t[guard + 1].mate
+    let .Some(test_at) = presence_test(t, guard + 2, end) else { return }
+    let row = test_at.clone()
+    row.early = exits_early(t, end)
+    if value_test(row) {
+        let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
+        if word(t, first) != "return" { return }
+        let stop = guard_statement_end(t, first)
+        row.flow.result = guard_return(t, first, stop)
+        if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return }
+    } else { row.flow = guard_flow(t, row, limit) }
+    rows.push(move row)
 }
 
 priv fn source_key(origin: Option<GuardSource>) -> str {

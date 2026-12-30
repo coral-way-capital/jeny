@@ -192,6 +192,45 @@ priv fn list_result(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
     if first + 2 == end { .EmptyList } else { .NonemptyList }
 }
 
+// The array must be the complete arm selected when the input is missing.
+// Skip calls and their arguments when locating the ternary separator.
+priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64) {
+    let end = if before(t, limit) == ";" { limit - 1 } else { limit }
+    if first >= end { return }
+    let split_at = first
+    while split_at < end && t[split_at].text != "?" && t[split_at].text != "?." {
+        split_at = after_group(t, split_at)
+    }
+    if split_at >= end { return }
+    let .Some(check) = presence_test(t, first, split_at) else { return }
+    let row = check.clone()
+    let arm = split_at + 1
+    if t[split_at].text == "?." {
+        if row.kind != .Truth || row.operator != ">=" { return }
+        let open = input_path_end(t, arm, end)
+        if open == arm || word(t, open) != "(" || !paired(t, open) { return }
+        let next = after_group(t, open)
+        if word(t, next) != "??" { return }
+        arm = next + 1
+        row.kind = .Nullish
+    } else if row.operator == "<" {
+        end = after_group(t, arm)
+        if word(t, end) != ":" { return }
+    } else {
+        while arm < end && word(t, arm) != ":" {
+            if word(t, arm) == "?" { return }
+            arm = after_group(t, arm)
+        }
+        arm += 1
+    }
+    if arm >= end { return }
+    row.flow.result = list_result(t, arm, end)
+    if row.flow.result == .Other { return }
+    row.operator = "<"
+    row.line = t[arm].line
+    rows.push(move row)
+}
+
 priv fn guard_return(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
     if word(t, first) != "return" { return .Other }
     if end == first + 1 || (end == first + 2 && word(t, first + 1) == "undefined") { return .Undefined }

@@ -3,12 +3,14 @@ namespace jeny
 @derive(Copy, Eq)
 priv enum LogicalLink { Single, And, Or }
 
-// Only a simple numeric comparison has a witness we can show without
-// evaluating the user's program. Arithmetic, calls and chained comparisons
-// are deliberately excluded.
+@derive(Copy, Eq)
+priv enum GuardKind { Numeric, Lookup, Truth, Nullish }
+
+// Keep the source spelling for evidence. Presence tests have their own
+// witnesses, separate from the integer comparisons.
 priv struct Condition {
     operand: str,
-    presence: bool = false,
+    kind: GuardKind = .Numeric,
     source: Option<GuardSource> = .None,
     receiver: Option<GuardSource> = .None,
     operator: str,
@@ -28,6 +30,11 @@ priv struct Condition {
     negated_at: u64 = 0,
     alias: str = "",
     helper: str = "",
+    call_line: u64 = 0,
+}
+
+priv fn value_test(c: Condition) -> bool {
+    c.kind == .Truth || c.kind == .Nullish
 }
 
 priv fn logical_link(t: Vec<Token>, c: Condition) -> LogicalLink {
@@ -452,7 +459,8 @@ priv fn returned_test(t: Vec<Token>, start: u64, limit: u64, c: Condition) -> bo
 }
 
 priv fn condition_text(c: Condition) -> str {
-    if c.presence { return c.operand.clone() }
+    if c.kind == .Lookup { return c.operand.clone() }
+    if value_test(c) { return c.literal.clone() }
     if c.implicit { return if c.operator == ">" { c.operand.clone() } else { "!${c.operand}" } }
     let n = if c.value < 0 { "-${c.literal}" } else { c.literal.clone() }
     if c.reversed { return "${n} ${reverse_comparison(c.operator)} ${c.operand}" }
@@ -551,6 +559,13 @@ priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
 priv enum GuardKey { Exact, Source, Receiver, Value, Direction, Operand }
 
 priv fn guard_key(c: Condition, by: GuardKey) -> str {
+    // A truth test and a comparison with undefined can refer to the same
+    // binding. Neither should consume a numeric bound on that binding.
+    if value_test(c) {
+        if by is .Source && c.source.is_some() { return "value\u{0}${source_key(c.source)}" }
+        if by is .Operand { return "value\u{0}${c.alias}" }
+        return ""
+    }
     match by {
         .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
         .Source => guard_origin(c),
@@ -607,7 +622,45 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
+priv fn presence_change(old: Revision, new: Revision, a: Condition, b: Condition) -> Insight {
+    let row = Insight {
+        rule: "boundary-change", symbol: new.name.clone(), location: at_line(new.location.path, b.line),
+        reason: "Check the result when the label is absent. The presence test has changed.",
+        before: condition_text(a), after: condition_text(b),
+    }
+    if changed_loop_result(a.flow, b.flow) {
+        row.reason = loop_result_detail(b.flow)
+    } else if value_test(a) {
+        row.reason = "An empty string is falsy and differs from null and undefined. Check which result the guard returns for it."
+        row.examples = ["\"\""]
+    }
+    cite(mut row, "before", at_line(old.location.path, a.line), row.before.clone())
+    cite(mut row, "after", row.location.clone(), row.after.clone())
+    row
+}
+
+priv fn compare_presence(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, a: Condition, b: Condition) {
+    if value_test(a) {
+        if !changed_loop_result(a.flow, b.flow) {
+            if a.kind == b.kind || a.operator != b.operator || b.flow.result == .EmptyLoop { return }
+        }
+        if a.source.is_some() && b.source.is_some() && a.source != b.source { return }
+    } else if same_boundary(a, b) { return }
+    if right.revisions.get_view(b.helper) is .Some(group) {
+        let row = presence_change(old, group[0], a, b)
+        if a.kind == .Lookup && b.call_line != 0 {
+            row.location = at_line(new.location.path, b.call_line)
+            cite(mut row, "caller", row.location.clone(), "Calls the extracted helper.")
+        }
+        out.findings.push(move row)
+    } else { out.findings.push(presence_change(old, new, a, b)) }
+}
+
 priv fn compare_guard(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, a: Condition, b: Condition) {
+    if a.kind != .Numeric {
+        compare_presence(mut out, old, new, right, a, b)
+        return
+    }
     if different_guard_value(a, b) {
         out.findings.push(removed_guard(old, new, a))
         return
@@ -620,6 +673,22 @@ priv fn compare_guard(mut out: Outcome, old: Revision, new: Revision, right: Rev
     }
 }
 
+priv fn missing_presence(mut out: Outcome, old: Revision, new: Revision, a: Condition, matches: RevisionMatches, key: str) {
+    let .Some(helpers) = matches.helpers.get_view(key) else { return }
+    for name in new.calls {
+        if !helpers.contains(helper_id(matches.helper_names, new, name)) { continue }
+        let .Some(call) = new.arguments.get_view(name) else { continue }
+        if call.line == 0 || (!call.returned && new.loop_call != name && new.result_shape.call != name) { continue }
+        let row = removed_guard(old, new, a)
+        row.location = at_line(new.location.path, call.line)
+        row.reason = "The extracted helper has no matching label guard. Check the result when the label is absent."
+        row.examples.clear()
+        cite(mut row, "caller", row.location.clone(), "Calls ${name}.")
+        out.findings.push(move row)
+        return
+    }
+}
+
 priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
     let sources = old.conditions.clone()
@@ -629,10 +698,13 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     align_fetched_rows(sources, mut targets, pairs)
     for k in 0..sources.len() {
         let a = sources[k]
-        if a.presence { continue }
         if (try pairs.old.get(k)) is .Ok(i) {
-            compare_guard(mut out, old, new, right, a, targets[i])
-        } else if a.early && !pairs.remaining.contains(a.alias) {
+            if a.kind == .Lookup && different_guard_value(a, targets[i]) {
+                missing_presence(mut out, old, new, a, matches, key)
+            } else { compare_guard(mut out, old, new, right, a, targets[i]) }
+        } else if a.kind == .Lookup && a.early && !pairs.remaining.contains(a.alias) {
+            missing_presence(mut out, old, new, a, matches, key)
+        } else if a.kind == .Numeric && a.early && !pairs.remaining.contains(a.alias) {
             out.findings.push(removed_guard(old, new, a))
         }
     }
