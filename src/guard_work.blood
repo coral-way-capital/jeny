@@ -9,6 +9,7 @@ priv struct GuardWork {
 
 // Match the work in the last nested branch of an iteration. Only a
 // continue can move this work past the test without leaving the loop.
+@derive(Copy)
 priv struct LoopBranch {
     invert: u64 = std.u64.MAX,
     start: u64 = std.u64.MAX,
@@ -20,7 +21,7 @@ priv fn loop_branch(t: Vec<Token>, start: u64, end: u64) -> LoopBranch {
     let i = start
     while i < end {
         if t[i].text == "if" && paired(t, i + 1) {
-            if iteration_work(t, i + 1, end) is .Some(branch) { return branch.clone() }
+            if iteration_work(t, i + 1, end) is .Some(branch) { return branch }
         }
         i = after_group(t, i)
     }
