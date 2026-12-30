@@ -55,6 +55,45 @@ class FunctionMetrics(unittest.TestCase):
         row, = json.loads(self.cli(*args, "--json"))["findings"]
         self.assertEqual((row["function"], row["value"]), ("render", 67))
 
+    def test_length_names_suite_registration_and_distinguishes_test_bodies(self):
+        (self.root / "stock.spec.ts").write_text("""describe.only("stock", () => {
+  beforeEach(reset);
+  it("counts boxes", { timeout: 20 }, async () => {
+    const count = await load();
+    expect(count).toBe(3);
+  });
+  test('empty tray', function () {
+    expect(items).toHaveLength(0);
+  }, 20);
+});
+suite('returns', function register() {
+  prepare();
+});
+""")
+        args = ("scan", "stock.spec.ts", "--max-lines=2", "--rule=function-lines")
+        report = json.loads(self.cli(*args, "--line-ranges", "--json"))
+        labels = ['describe.only("stock") [suite registration]', 'it("counts boxes") [test body]',
+                  "test('empty tray') [test body]", "suite('returns') [suite registration] register"]
+        functions = report["files"][0]["functions"]
+        self.assertEqual([f["name"] for f in functions], labels)
+        self.assertEqual([f["lines"] for f in functions], [7, 4, 3, 3])
+        self.assertEqual([(r["function"], r["value"]) for r in report["findings"]],
+                         list(zip(labels, (7, 4, 3, 3))))
+        text = self.cli(*args)
+        for label in labels:
+            self.assertIn(label, text)
+
+    def test_callback_labels_only_apply_to_direct_registration_arguments(self):
+        (self.root / "nested.js").write_text("""describe('inventory', () => {
+  values.map(() => check());
+  it('case', wrap(() => run()));
+});
+client.describe('other', () => load());
+""")
+        data = json.loads(self.cli("metrics", "nested.js", "--json"))
+        self.assertEqual([f["name"] for f in data["files"][0]["functions"]],
+                         ["describe('inventory') [suite registration]"] + ["<anonymous>"] * 3)
+
     def test_line_ranges_cover_exactly_the_counted_lines(self):
         (self.root / "panel.tsx").write_text("""export function Panel() {
   // no code
