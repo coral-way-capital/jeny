@@ -60,10 +60,11 @@ priv fn prior_catches(a: ReviewIndex, used: Set<u64>, by: CatchBy) -> Map<u64, V
 
 // The scan records sites by finding index, even for multiple catches on
 // one line. Reserve unchanged occurrences before matching extractions.
-priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>) {
-    if a.catches.is_empty() || b.catches.is_empty() { return }
+priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>) -> Map<u64, ParseChange> {
     let used: Set<u64> = Set.new()
     let paired: Set<u64> = Set.new()
+    let skips = pair_parse_skips(a, b, mut used, mut paired)
+    if a.catches.is_empty() || b.catches.is_empty() { return skips }
     for by in [CatchBy.Exact, CatchBy.Operation, CatchBy.Forwarded] {
         let available = prior_catches(a, used, by)
         let counts: Map<u64, u64> = Map.new()
@@ -80,4 +81,5 @@ priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<s
             new[i] = old[ids[n]].clone()
         }
     }
+    skips
 }

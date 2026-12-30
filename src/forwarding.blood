@@ -218,7 +218,11 @@ priv fn forwarded_path(operand: str, helper: Revision, call: ForwardedCall, keep
             return project_path(call, i, operand[name.len()..])
         }
     }
-    for path in helper.projections {
+    projected_input(operand, helper.projections, call, keep_local)
+}
+
+priv fn projected_input(operand: str, paths: Vec<ParameterPath>, call: ForwardedCall, keep_local: bool = false) -> Option<str> {
+    for path in paths {
         if operand != path.name && !operand.starts_with("${path.name}.") { continue }
         return project_path(call, path.slot, "${path.suffix}${operand[path.name.len()..]}")
     }

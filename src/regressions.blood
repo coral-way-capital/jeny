@@ -52,21 +52,27 @@ priv fn metric_growth(index: ReviewIndex, a: Finding, b: Finding) -> Insight {
     row
 }
 
-priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: RevisionMatches, scope: ReviewScope) {
+priv fn prior_findings(keys: Vec<str>) -> Map<str, Vec<u64>> {
     let previous: Map<str, Vec<u64>> = Map.new()
+    for i in 0..keys.len() { previous.push_entry(keys[i].clone(), i) }
+    previous
+}
+
+priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: RevisionMatches, scope: ReviewScope) {
     let counts: Map<str, u64> = Map.new()
     let old = finding_keys(a, matches, false)
     let new = finding_keys(b, matches, true)
     let order = comparison_order(b, scope)
-    pair_catches(a.facts.review, b.facts.review, order, old, mut new)
+    let skips = pair_catches(a.facts.review, b.facts.review, order, old, mut new)
     let windows = remaining_windows(a.facts.review, b.facts.review)
-    for i in 0..old.len() {
-        let key = old[i].clone()
-        previous.push_entry(move key, i)
-    }
+    let previous = prior_findings(old)
     for i in order {
-        let key = new[i]
         let f = b.report.findings[i]
+        if skips.get_view(i) is .Some(skip) {
+            compare_parse_scope(mut out, skip, new_finding(b.facts.review, f, scope))
+            continue
+        }
+        let key = new[i]
         let k = counts.get_str(key) ?? 0
         counts.insert_str_view(key, k + 1)
         if previous.get_view(key) is .Some(ids) {

@@ -6,6 +6,7 @@ priv struct ReviewIndex {
     identities: Map<str, str> = Map.new(),
     lines: Map<str, Vec<CodeLine>> = Map.new(),
     catches: Map<u64, CatchIdentity> = Map.new(),
+    parse_skips: Map<str, Vec<ParseSkip>> = Map.new(),
     copies: Vec<CopyContent> = [],
     test_helpers: TestHelpers = TestHelpers {},
     cases: Map<str, Vec<TestCase>> = Map.new(),

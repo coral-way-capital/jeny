@@ -127,6 +127,10 @@ priv fn handler_scope(scopes: Vec<Scope>, mut start: u64, token: u64) -> u64 {
     scopes.len()
 }
 
+priv fn handler_name(scopes: Vec<Scope>, scope: u64) -> str {
+    if scope < scopes.len() { scopes[scope].name.clone() } else { "" }
+}
+
 priv fn failure_reason(kind: str) -> str {
     let advice = match kind {
         "fallback null" | "fallback false" => "Confirm the caller fails closed on this value.",
@@ -295,9 +299,7 @@ priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>
     }
 }
 
-priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<u64>>, t: Vec<Token>, scopes: Vec<Scope>, locals: LocalFunctions) {
-    if signals.is_empty() { return }
-    let calls = local_calls(t, locals)
+priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<u64>>, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls) {
     for scope in signals.keys_view() {
         let .Some(sites) = calls.sites.get_view(scope) else { continue }
         let branch = FlagBranch {}
@@ -325,8 +327,12 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
     let signals: Map<u64, Vec<u64>> = Map.new()
+    let parsers: Vec<ParseSite> = []
     for i in 0..t.len() {
         let kind = failure_kind(t, i, lang, scopes, locals)
+        if parse_candidate(t, i, lang, facts.command, kind) {
+            collect_parser(mut parsers, t, i, kind, report.findings.len(), path)
+        }
         if kind.is_empty() { continue }
         let scope = handler_scope(scopes, mut cursor, i)
         if returned_signal(t, i, kind) { signals.push_entry(scope, report.findings.len()) }
@@ -335,10 +341,13 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
             facts.review.catches.insert(report.findings.len(), site)
         }
         report.findings.push(Finding {
-            function: if scope < scopes.len() { scopes[scope].name.clone() } else { "" },
+            function: handler_name(scopes, scope),
             rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
             reason: failure_reason(kind), value: 1, threshold: 0,
         })
     }
-    cite_signal_branches(mut report.findings, signals, t, scopes, locals)
+    if signals.is_empty() && parsers.is_empty() { return }
+    let calls = local_calls(t, locals)
+    cite_signal_branches(mut report.findings, signals, t, scopes, calls)
+    for site in parsers { record_parse_skip(mut report.findings, mut facts, t, scopes, calls, site) }
 }

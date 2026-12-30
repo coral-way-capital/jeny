@@ -368,6 +368,84 @@ function persist(input) { return save(input); }
             rows = self.review(*args, *flags)["findings"]
             self.assertEqual([r["location"]["line"] for r in rows], [2, 3, 4])
 
+    def test_moved_parse_failure_still_continues_without_widening_the_catch(self):
+        path = self.write("events.ts", """export function read(lines) {
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); }
+    catch { continue; }
+    emit(event);
+  }
+}""")
+        self.commit()
+        moved = """function decode(text) {
+  try { return JSON.parse(text); }
+  catch { return null; }
+}
+export function read(lines) {
+  for (const line of lines) {
+    const event = decode(line);
+    if (event === null) continue;
+    emit(event);
+  }
+}"""
+        args = ("--rule=new-silent-failure", "--fail-on-findings")
+        for check in ("if (event === null) continue;", "if (!event) { continue; }",
+                      "if (null == event) continue;"):
+            path.write_text(moved.replace("if (event === null) continue;", check))
+            self.assertFalse(self.review(*args)["findings"])
+            scan = subprocess.check_output([JENY, "scan", path, "--rule=silent-failure", "--json"], cwd=self.repo)
+            row, = json.loads(scan)["findings"]
+            branch, = row["evidence"]
+            self.assertEqual((branch["role"], branch["location"]["line"]), ("caller branch", 8))
+            self.assertIn("continue", branch["detail"])
+        helper, = self.review()["unmatched"]
+        self.assertEqual({(e["role"], e["location"]["line"]) for e in helper["evidence"]},
+                         {("before", 5), ("caller branch", 8)})
+        for source in (moved.replace("return JSON.parse(text);", "prepare(); return JSON.parse(text);"),
+                       moved.replace("return JSON.parse(text);", "const e = JSON.parse(text); emit(e); return e;")):
+            path.write_text(source)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("scope", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        for source in (moved.replace("continue;", "break;"), moved.replace("=== null", "!== null"),
+                       moved.replace("decode(line)", "decode(other)"), moved.replace("return null", "return false"),
+                       moved.replace("JSON.parse", "other.parse"), moved.replace("if (event", "log(); if (event"),
+                       moved.replace("if (event", "event = null; if (event"), moved + "\ndecode(raw);",
+                       moved.replace("of lines", "of others"), moved.replace("emit(event);",
+                           "try { JSON.parse(line); } catch { continue; } emit(event);")):
+            path.write_text(source)
+            self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
+
+    def test_moved_parse_keeps_or_narrows_the_protected_operations(self):
+        path = self.write("process.ts", """export async function process(lines) {
+  for (const line of lines) {
+    try { const event = JSON.parse(line); emit(event); } catch (err) { continue; }
+  }
+}""")
+        self.commit()
+        moved = """async function handle(input) {
+  try { const e = JSON.parse(input) as Event; emit(e); return e; }
+  catch { return null; }
+}
+export async function process(lines) {
+  for (const line of lines) {
+    if (await handle(line) === null) continue;
+  }
+}"""
+        args = ("--rule=new-silent-failure", "--fail-on-findings")
+        for source in (moved, moved.replace("emit(e); ", "")):
+            path.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        path.write_text(moved.replace("emit(e);", "save(e);"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertIn("scope", row["reason"])
+        path.write_text(moved)
+        self.commit()
+        path.write_text(moved.replace("const e", "prepare(); const e"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertIn("scope", row["reason"])
+
     def test_shared_fallback_helper_does_not_hide_a_second_swallow(self):
         self.write("load.ts", "export function load(raw){try{return JSON.parse(raw)}catch{return []}}")
         self.commit()
