@@ -87,15 +87,18 @@ priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<s
 // A bare continue can explain an earlier skip without adding a scan finding.
 priv struct ParseSite {
     keyword: u64,
-    parser: u64,
-    input: str,
-    inline: bool,
-    after: u64,
+    parser: u64 = 0,
+    origin: u64 = 0,
+    protected_calls: Vec<str> = [],
+    input: str = "",
+    inline: bool = false,
+    after: u64 = 0,
     location: Location,
     finding: u64,
 }
 
 priv struct ParseSkip {
+    caller: str = "",
     location: Location,
     finding: u64,
     prefix: u64,
@@ -121,21 +124,28 @@ priv fn parse_candidate(t: Vec<Token>, i: u64, lang: Language, command: Command,
         before(t, i) == "}" && before(t, t[i - 1].mate) == "try"
 }
 
-priv fn collect_parser(mut sites: Vec<ParseSite>, t: Vec<Token>, i: u64, kind: str, id: u64, path: str) {
+priv fn collect_parser(mut sites: Vec<ParseSite>, t: Vec<Token>, scopes: Vec<Scope>, locals: LocalFunctions, kind: str, move site: ParseSite) {
+    let i = site.keyword
     let open = if word(t, i + 1) == "(" { after_group(t, i + 1) } else { i + 1 }
-    let after = after_group(t, open)
-    if word(t, after) == "finally" { return }
+    site.after = after_group(t, open)
+    if word(t, site.after) == "finally" { return }
     let .Some(body) = catch_body(t, open) else { return }
     let continuing = word(t, open + 1) == "continue"
-    let inline = continuing || (kind == "empty handler" && loop_end(t, after))
-    if !parse_fallback(t, open, body, inline, kind) { return }
-    let .Some(k) = parser_call(t, t[i - 1].mate + 1, i - 1) else { return }
-    let input = argument_path(t, k + 2, t[k + 1].mate)
-    if input.is_empty() { return }
-    sites.push(ParseSite {
-        keyword: i, parser: k, input: move input, location: at_line(path, t[i].line),
-        finding: if continuing { std.u64.MAX } else { id }, inline: inline, after: after,
-    })
+    site.inline = continuing || (kind == "empty handler" && exit_at_tail(t, site.after, t.len(), true))
+    if !parse_fallback(t, open, body, site.inline, kind) { return }
+    if continuing { site.finding = std.u64.MAX }
+    if parse_operation(mut site, t, scopes, locals) { sites.push(move site) }
+}
+
+priv fn parse_operation(mut site: ParseSite, t: Vec<Token>, scopes: Vec<Scope>, locals: LocalFunctions) -> bool {
+    let end = site.keyword - 1
+    let .Some(k) = parser_call(t, t[end].mate + 1, end) else {
+        return site.inline && delegated_parser(mut site, t, scopes, locals)
+    }
+    site.parser = k
+    site.origin = k
+    site.input = argument_path(t, k + 2, t[k + 1].mate)
+    !site.input.is_empty()
 }
 
 priv fn parse_fallback(t: Vec<Token>, open: u64, body: HandlerBody, inline: bool, kind: str) -> bool {
@@ -251,9 +261,12 @@ priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token
     let path = snapshot_path(facts.review, site.location.path)
     let end = after_group(t, site.parser + 1)
     let first = operation_start(t, end)
-    let parser = tokens_text(t, first, site.parser + 1)
+    let origin = operation_start(t, after_group(t, site.origin + 1))
+    let parser = tokens_text(t, origin, site.origin + 1)
     let key = "${path}\u{0}${caller}\u{0}${header}\u{0}${parser}\u{0}${input}"
     let skip = protected_parse(t, site, first, end)
+    skip.caller = caller.clone()
+    for name in site.protected_calls { skip.inside.push(name.clone()) }
     let next = if site.inline { site.after } else { after_group(t, at + 1) }
     skip.outside = parse_calls(t, next, t[loop_body.end].mate, site.parser)
     facts.review.parse_skips.push_entry(move key, move skip)

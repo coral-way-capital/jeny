@@ -380,7 +380,8 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
     for i in 0..t.len() {
         let kind = failure_kind(t, i, lang, scopes, locals)
         if parse_candidate(t, i, lang, facts.command, kind) {
-            collect_parser(mut parsers, t, i, kind, report.findings.len(), path)
+            let parser = ParseSite { keyword: i, finding: report.findings.len(), location: at_line(path, t[i].line) }
+            collect_parser(mut parsers, t, scopes, locals, kind, move parser)
         }
         if kind.is_empty() { continue }
         let scope = handler_scope(scopes, mut cursor, i)

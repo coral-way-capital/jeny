@@ -57,8 +57,8 @@ priv fn compare_parse_scope(mut out: Outcome, skip: ParseChange, finding: Insigh
     cite(mut row, "before", skip.before, "A parse failure already skipped this iteration.")
     if skip.expanded {
         row.reason = parse_expansion(skip)
-        out.findings.push(move row)
-        return
+        out.findings.push(row.clone())
+        if skip.outside.is_empty() { return }
     }
     if skip.lost_null {
         row.rule = "valid-null-skipped"
@@ -67,9 +67,13 @@ priv fn compare_parse_scope(mut out: Outcome, skip: ParseChange, finding: Insigh
     }
     if !skip.outside.is_empty() {
         row.rule = "catch-scope-narrowed"
-        row.reason = "The caller still skips malformed input. Errors from ${skip.outside} now escape the parse catch."
+        row.reason = parse_narrowing(skip)
         out.findings.push(row.clone())
     }
+    cite_parse_move(mut out, row)
+}
+
+priv fn cite_parse_move(mut out: Outcome, row: Insight) {
     for i in 0..out.unmatched.len() {
         let loc = out.unmatched[i].location
         if row.location.path != loc.path || row.symbol != out.unmatched[i].symbol { continue }

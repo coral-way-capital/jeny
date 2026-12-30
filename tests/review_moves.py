@@ -503,6 +503,33 @@ export function read(lines) {
         self.assertEqual(row["rule"], "new-silent-failure")
         self.assertIn("transform", row["reason"])
 
+    def test_parse_helper_called_inside_the_original_catch(self):
+        before = """export function read(lines, transform) {
+  const items = [];
+  for (const line of lines) {
+    let item;
+    try { item = JSON.parse(line); } catch { continue; }
+    items.push(transform(item));
+  }
+  return items;
+}"""
+        path = self.write("read.ts", before)
+        self.commit()
+        caller = before.replace("JSON.parse(line)", "decode(line)")
+        helper = "function decode(input) { return JSON.parse(input); }\n"
+        path.write_text(helper + caller)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        changed = caller.replace("push(transform(item))", "push(item)")
+        for source in (helper + changed.replace("decode(line)", "transform(decode(line))"),
+                       "function decode(input, fn) { return fn(JSON.parse(input)); }\n" +
+                       changed.replace("decode(line)", "decode(line, transform)"),
+                       "function decode(input, fn) { const v = JSON.parse(input); return fn(v); }\n" +
+                       changed.replace("decode(line)", "decode(line, transform)")):
+            path.write_text(source)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual((row["rule"], row["symbol"]), ("new-silent-failure", "read"))
+            self.assertIn("transform", row["reason"])
+
     def test_parse_null_sentinel_drops_a_valid_list_element(self):
         loop = """export function read(lines) {
   const items = [];
@@ -565,6 +592,13 @@ export function read(lines) {
         self.write("after/read.ts", moved.replace("return JSON.parse(input)", "return convert(JSON.parse(input))"))
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
         self.assertIn("convert", row["reason"])
+        self.assertEqual({row["rule"] for row in self.review(*args, code=1)["findings"]},
+                         {"new-silent-failure", "catch-scope-narrowed"})
+        nested = loop.replace("%s", "if (raw) { %s }")
+        self.write("before/read.ts", nested % "try { onEvent(JSON.parse(raw)); } catch {}")
+        self.write("after/read.ts", helper + nested % "const e = decode(raw); if (e === null) continue; onEvent(e);")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "catch-scope-narrowed")
         self.write("after/read.ts", moved)
         self.write("before/read.ts", original.replace("/* skip malformed input */", "throw error;"))
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
