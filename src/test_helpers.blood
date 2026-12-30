@@ -143,6 +143,29 @@ priv fn callback_value(t: Vec<Token>, i: u64) -> HandlerBody {
     HandlerBody { start: start, end: end }
 }
 
+// A const result may be destructured on the next statement. Earlier uses
+// could have exposed or replaced its callback before the extraction.
+priv fn callback_bindings(t: Vec<Token>, spans: Vec<BindingSpan>, value: HandlerBody) -> Vec<ObjectLocal> {
+    if object_pattern(t, value.start, value.end) is .Some(open) {
+        return object_locals(t, open, value.end)
+    }
+    if before(t, value.start) != "=" || !initializer_ends(t, value.start, value.end) { return [] }
+    let .Some(decl) = constant_function(t, value.start - 1) else { return [] }
+    let bindings: Vec<ObjectLocal> = []
+    let i = spans[decl].last
+    while i > decl {
+        let prior = i - t[i].previous.to_u64()
+        if object_pattern(t, i, i + 1) is .Some(open) {
+            for binding in move object_locals(t, open, i + 1) {
+                if prior != decl || spans[decl].assigned { binding.certain = false }
+                bindings.push(move binding)
+            }
+        }
+        i = prior
+    }
+    bindings
+}
+
 priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, value: HandlerBody, target: u64, lang: Language) {
     let start = value.start
     let end = value.end
@@ -188,9 +211,10 @@ priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>, 
         let .Some(entry) = local_scope(result.functions, t, i) else { continue }
         let awaited = before(t, entry.head) != "async" || before(t, i) == "await"
         let value = callback_value(t, i)
-        if object_pattern(t, value.start, value.end) is .Some(open) {
+        let bindings = callback_bindings(t, spans, value)
+        if !bindings.is_empty() {
             let fields = callback_fields(t, scopes[entry.scope], result.functions, awaited)
-            field_calls(mut result.callbacks, t, object_locals(t, open, value.end), fields, lang)
+            field_calls(mut result.callbacks, t, bindings, fields, lang)
         } else {
             let head = if awaited { targets.get(entry.head) ?? std.u64.MAX } else { std.u64.MAX }
             callback_calls(mut result.callbacks, t, spans, value, head, lang)

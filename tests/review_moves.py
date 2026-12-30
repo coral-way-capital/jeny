@@ -153,7 +153,9 @@ class ReviewMoves(unittest.TestCase):
   await verify(second);
   assert(done);
 });"""
-        for caller in (case, case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")):
+        local = case.replace("const { verify } = await prepare();", "const tools = await prepare(); const { verify } = tools;")
+        for caller in (case, local, case.replace("{ verify } =", "{ verify }: Tools ="),
+                       case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")):
             path.write_text(helper + caller)
             result = self.review("--rule", "fewer-assertions", "--fail-on-findings")
             self.assertEqual(result["findings"], [])
@@ -168,6 +170,7 @@ class ReviewMoves(unittest.TestCase):
                        helper.replace("ready: true", "...extra") + case,
                        helper.replace("ready: true", "verify: other") + case,
                        helper + case.replace("await prepare()", "prepare()"),
+                       helper + local.replace("const { verify }", "tools.verify = other; const { verify }"),
                        helper + case.replace("const { verify }", "let { verify }").replace("await verify(first)", "verify = other; await verify(first)")):
             path.write_text(source)
             result = self.review()
@@ -437,6 +440,8 @@ export function read(lines) {
   }
 }"""
         args = ("--rule=new-silent-failure", "--fail-on-findings")
+        path.write_text(moved.replace("function decode(text)", "const decode = text =>"))
+        self.assertFalse(self.review(*args)["findings"])
         for check in ("if (event === null) continue;", "if (!event) { continue; }",
                       "if (null == event) continue;"):
             path.write_text(moved.replace("if (event === null) continue;", check))
@@ -517,10 +522,13 @@ export function read(lines) {
         self.commit()
         caller = before.replace("JSON.parse(line)", "decode(line)")
         helper = "function decode(input) { return JSON.parse(input); }\n"
-        path.write_text(helper + caller)
-        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        arrow = "const decode = input => JSON.parse(input);\n"
+        for parse in (helper, arrow):
+            path.write_text(parse + caller)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
         changed = caller.replace("push(transform(item))", "push(item)")
         for source in (helper + changed.replace("decode(line)", "transform(decode(line))"),
+                       arrow + changed.replace("decode(line)", "transform(decode(line))"),
                        "function decode(input, fn) { return fn(JSON.parse(input)); }\n" +
                        changed.replace("decode(line)", "decode(line, transform)"),
                        "function decode(input, fn) { const v = JSON.parse(input); return fn(v); }\n" +

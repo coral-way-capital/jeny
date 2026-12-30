@@ -244,7 +244,7 @@ priv fn signal_initializer(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     if first < 3 || end >= t.len() || before(t, first) != "=" { return .None }
     if !initializer_ends(t, first, end) { return .None }
     let name = first - 2
-    if t[name].text == "}" { return .None }
+    if object_pattern(t, first, end).is_some() { return .None }
     if name >= 2 && t[name].text == "boolean" && before(t, name) == ":" { return .Some(name - 2) }
     .Some(constant_function(t, first - 1) ?? name)
 }

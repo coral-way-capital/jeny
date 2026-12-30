@@ -39,7 +39,13 @@ priv fn object_parameters(mut paths: Vec<ParameterPath>, t: Vec<Token>, open: u6
 }
 
 priv fn parameter_paths(t: Vec<Token>, s: Scope) -> Vec<ParameterPath> {
-    if s.parameters == 0 || !paired(t, s.params_at) { return [] }
+    if s.parameters == 0 { return [] }
+    if !paired(t, s.params_at) {
+        if identifier_at(t, s.params_at) && word(t, s.params_at + 1) == "=>" {
+            return [ParameterPath { slot: 0, name: t[s.params_at].text.clone() }]
+        }
+        return []
+    }
     let paths: Vec<ParameterPath> = []
     let end = t[s.params_at].mate
     let i = s.params_at + 1

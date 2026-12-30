@@ -127,8 +127,12 @@ priv struct ObjectLocal {
 }
 
 priv fn object_pattern(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
-    if start < 3 || before(t, start) != "=" || t[start - 2].text != "}" { return .None }
-    let open = t[start - 2].mate
+    if start < 3 || before(t, start) != "=" { return .None }
+    let close = start - 2
+    let first = previous_group(t, close)
+    if first >= 2 && before(t, first) == ":" { close = first - 2 }
+    if t[close].text != "}" || t[close].mate >= close { return .None }
+    let open = t[close].mate
     if before(t, open) != "const" && before(t, open) != "let" { return .None }
     if !initializer_ends(t, start, end) { return .None }
     .Some(open)

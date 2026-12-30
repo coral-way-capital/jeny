@@ -222,6 +222,8 @@ export async function route() {
 }
 """
         for code in (source, source.replace("{ failed }", "{ id, failed: bad }").replace("(failed)", "(bad)"),
+                     source.replace("{ failed } =", "{ failed }: Status ="),
+                     source.replace("{ failed } =", "{ failed }: { failed: boolean } ="),
                      source.replace("const { failed } = await run();", "const obj = await run(); const { failed } = obj;")):
             row = self.signal_report(code)
             self.assertEqual(row["confidence"], "low")
@@ -515,9 +517,11 @@ function next(n) { return go(n + 2, true); }""")
             "export const buttons = [\n  { onClick: () => %s },\n  { onClick: () => %s }\n];",
             "export const View = () => <>\n  <a onClick={() => %s}/>\n  <a onClick={() => %s}/>\n</>;",
         ):
-            for body in ("setPage(state.page %s)", "setPage(Math.max(0, page %s))"):
-                for right, rule in (("+ 1", "likely-inverse"), ("+ 2", "inconsistent-duplicate")):
-                    source = template % (body % "- 1", body % right)
+            for body in ("setPage(state.page %s)", "setPage(Math.max(0, page %s))", "Math.max(0, page %s)"):
+                for left, right, rule in (("- 1", "+ 1", "likely-inverse"),
+                                          ("- 1", "+ 3", "inconsistent-duplicate"),
+                                          ("+ 1", "+ 2", "inconsistent-duplicate")):
+                    source = template % (body % left, body % right)
                     self.write("controls.tsx", source)
                     row, = self.report("drift")["findings"]
                     self.assertEqual(row["rule"], rule, source)
