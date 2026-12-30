@@ -189,6 +189,7 @@ export async function route() {
 }
 """
         for code in (source, source.replace("failed:", "bad:").replace("status.failed", "status.bad"),
+                     source.replace("failed: result.failed };", "failed: result.failed } as const;"),
                      source.replace("const result", "const { failed }").replace("failed: result.failed", "failed"),
                      source.replace("failed: result.failed", "value: result.value, failed: result.failed"),
                      source.replace("failed: result.failed", "failed: result.failed, value: result.value"),
@@ -224,6 +225,7 @@ export async function route() {
         for code in (source, source.replace("{ failed }", "{ id, failed: bad }").replace("(failed)", "(bad)"),
                      source.replace("{ failed } =", "{ failed }: Status ="),
                      source.replace("{ failed } =", "{ failed }: { failed: boolean } ="),
+                     source.replace("if (failed)", "if (failed || blocked)"),
                      source.replace("const { failed } = await run();", "const obj = await run(); const { failed } = obj;")):
             row = self.signal_report(code)
             self.assertEqual(row["confidence"], "low")

@@ -154,13 +154,14 @@ class ReviewMoves(unittest.TestCase):
   assert(done);
 });"""
         local = case.replace("const { verify } = await prepare();", "const tools = await prepare(); const { verify } = tools;")
-        for caller in (case, local, case.replace("{ verify } =", "{ verify }: Tools ="),
-                       case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")):
-            path.write_text(helper + caller)
+        renamed = case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")
+        for source in (helper + case, helper + local, helper + renamed, helper + case.replace("{ verify } =", "{ verify }: Tools ="),
+                       helper.replace("ready: true };", "ready: true } as const;") + case):
+            path.write_text(source)
             result = self.review("--rule", "fewer-assertions", "--fail-on-findings")
             self.assertEqual(result["findings"], [])
             self.assertFalse(result.get("uncertain"))
-            path.write_text(helper + caller.replace("  await verify(first);", "").replace("  await check(first);", ""))
+            path.write_text(source.replace("  await verify(first);", "").replace("  await check(first);", ""))
             row, = self.review("--rule", "fewer-assertions", "--fail-on-findings", code=1)["findings"]
             self.assertIn("3 to 2", row["reason"])
         path.write_text(helper + case.replace("await verify(first);", "{ const verify = other; await verify(first); }"))

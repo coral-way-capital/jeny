@@ -187,6 +187,13 @@ priv struct ObjectField {
     end: u64,
 }
 
+priv fn returned_object(t: Vec<Token>, value: HandlerBody) -> bool {
+    if word(t, value.start) != "{" || !paired(t, value.start) { return false }
+    let end = after_group(t, value.start)
+    if word(t, end) == "as" && word(t, end + 1) == "const" { end += 2 }
+    end == value.end
+}
+
 // Shorthand and explicit properties are safe to project only when a
 // spread, computed name or later field cannot replace the selected value.
 priv fn plain_fields(t: Vec<Token>, open: u64) -> Vec<ObjectField> {

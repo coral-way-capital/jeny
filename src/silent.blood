@@ -270,7 +270,7 @@ priv fn returned_property(t: Vec<Token>, s: Scope, value: HandlerBody) -> str {
     if !result_expression(t, start) { return "" }
     for k in s.first..start - 1 { if t[k].text == "return" { return "" } }
     let obj = handler_body(t, start, s.limit)
-    if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return "" }
+    if !returned_object(t, obj) { return "" }
     signal_property(t, obj.start, value)
 }
 

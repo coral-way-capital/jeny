@@ -118,7 +118,7 @@ priv fn callback_fields(t: Vec<Token>, s: Scope, locals: LocalFunctions, awaited
     let fields: Map<str, u64> = Map.new()
     if !awaited { return fields }
     let .Some(obj) = unique_result(t, s, locals) else { return fields }
-    if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return fields }
+    if !returned_object(t, obj) { return fields }
     for field in plain_fields(t, obj.start) {
         if field.end != field.start + 1 { continue }
         let .Some(entry) = local_scope(locals, t, field.start) else { continue }
