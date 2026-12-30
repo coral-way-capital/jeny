@@ -555,6 +555,47 @@ async function wait(remaining, job) {
             path.write_text(changed)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_early_return_after_the_same_finite_number_check(self):
+        prefix = """export function process(remaining: number) {
+  if (!Number.isFinite(remaining)) return 0;
+"""
+        path = self.write("process.ts", prefix + """  if (remaining > 0) {
+    work(remaining);
+    return 1;
+  }
+  return 0;
+}""")
+        self.commit()
+        moved = prefix + """  if (remaining <= 0) return 0;
+  work(remaining);
+  return 1;
+}"""
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--fail-on-findings")
+        combined = moved.replace(")) return 0;\n  if (remaining", ") || remaining")
+        for code in (moved, moved.replace("<= 0) return 0;", "<= 0) { return 0; }"), combined):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for op, value, rule in (("< 0", "0", "boundary-change"), ("<= 1", "1", "threshold-change")):
+            path.write_text(moved.replace("<= 0", op))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], rule)
+            self.assertIn(f"remaining = {value}", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        for code in (moved.replace("<= 0) return 0", "<= 0) return 2"), combined.replace("Finite(remaining)", "Finite(other)"),
+                     moved.replace("work(remaining)", "work(other)"), moved.replace("return 1", "return 2")):
+            path.write_text(code)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_finite_guard_preserves_a_shared_trailing_result(self):
+        header = "export function process(n) { if (!Number.isFinite(n)) return 0; let count = 0; "
+        path = self.write("process.ts", header + "if (n > 0) { count += work(n); } return count; }")
+        self.commit()
+        moved = header + "if (n <= 0) return count; count += work(n); return count; }"
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("work(n); return count", "work(n); return 0"))
+        self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+
     def test_early_continue_and_empty_update_retain_their_boundaries(self):
         original = """export function parse(lines) {
   for (const parts of lines) {

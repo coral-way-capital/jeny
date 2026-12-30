@@ -77,12 +77,16 @@ priv fn operation_separator(t: Vec<Token>, i: u64) -> bool {
     t[i].text == "," && (word(t, i + 1) == ")" || word(t, i + 1) == "}")
 }
 
-priv fn exact_operation(t: Vec<Token>, start: u64, stop: u64, kind: str) -> u64 {
-    let exact = std.hash.wyhash(kind, 0)
+priv fn operation_tokens(t: Vec<Token>, start: u64, stop: u64, seed: u64) -> u64 {
+    let exact = seed
     for k in start..stop {
         if !operation_separator(t, k) { exact = std.hash.wyhash(t[k].text, exact) }
     }
     exact
+}
+
+priv fn exact_operation(t: Vec<Token>, start: u64, stop: u64, kind: str) -> u64 {
+    operation_tokens(t, start, stop, std.hash.wyhash(kind, 0))
 }
 
 priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
@@ -104,24 +108,38 @@ priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
     signature
 }
 
-// Compare the entire guarded body with the work after an early exit.
-// Include an explicit fallback such as null in a guarded lookup.
+priv fn terminal_return(t: Vec<Token>, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if t[i].text == "return" && (i == start || unconditional(t, i, .JavaScript)) { return true }
+        i = after_group(t, i)
+    }
+    false
+}
+
+// Compare both the skipped result and the complete path through the work.
+// A fallthrough branch still executes the shared trailing return.
 priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64) -> Option<u64> {
     if start >= end { return .None }
-    let kind = ""
-    if returns_value(t, fallback) && guard_statement_end(t, fallback) == fallback + 2 {
-        let value = t[fallback + 1].text
-        if value == "null" || value == "false" { kind = value.clone() }
+    if !returns_value(t, fallback) { return .Some(exact_operation(t, start, end, "")) }
+    let stop = guard_statement_end(t, fallback)
+    if !exit_only(t, fallback, stop) { return .Some(exact_operation(t, start, end, "")) }
+    let digest = exact_operation(t, start, end, tokens_text(t, fallback + 1, stop))
+    if fallback >= end && !terminal_return(t, start, end) {
+        digest = operation_tokens(t, fallback, stop, digest)
     }
-    .Some(exact_operation(t, start, end, kind))
+    .Some(digest)
 }
 
 priv fn exit_only(t: Vec<Token>, first: u64, end: u64) -> bool {
     if end == first + 1 {
         return word(t, first) == "return" || word(t, first) == "continue"
     }
-    if end != first + 2 || !returns_value(t, first) { return false }
-    word(t, first + 1) == "null" || word(t, first + 1) == "false"
+    if !returns_value(t, first) { return false }
+    if end == first + 2 { return atomic_value(t, first + 1) || identifier_at(t, first + 1) }
+    if end != first + 3 { return false }
+    if paired(t, first + 1) { return t[first + 1].mate == first + 2 }
+    word(t, first + 1) == "-" && threshold_number(t, first + 2, true).is_some()
 }
 
 priv fn guard_statement_end(t: Vec<Token>, start: u64) -> u64 {
@@ -148,16 +166,14 @@ priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64)
     let next = if braced { end + 1 } else { after_statement(t, end) }
     if next > limit || word(t, next) == "else" { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
-    if !exit_only(t, first, stop) {
-        flow.work = work_tokens(t, first, stop, next)
-        return
-    }
+    flow.work = work_tokens(t, first, stop, next)
+    if !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.
     let last = next_block(t, next, std.num.min(limit, next + 1024))
     if t[first].text == "continue" {
         if !loop_end(t, last) { return }
     } else if last != limit { return }
-    flow.work = work_tokens(t, next, last, first)
+    flow.after_exit = work_tokens(t, next, last, first)
     flow.inverse = true
 }
 

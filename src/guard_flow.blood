@@ -6,6 +6,9 @@ priv struct GuardFlow {
     action: str = "",
     inverse: bool = false,
     work: Option<u64> = .None,
+    after_exit: Option<u64> = .None,
+    finite_exit: Option<u64> = .None,
+    combined: bool = false,
     list: Option<ListGuard> = .None,
     return_tail: Option<u64> = .None,
 }
@@ -72,12 +75,54 @@ priv fn enclosing_parentheses(t: Vec<Token>, mut first: u64, mut end: u64) {
     }
 }
 
-priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> GuardFlow {
-    let first = start
-    let end = limit
+// Match !Number.isFinite(x) immediately before a comparison or in a
+// preceding guard. Both forms must reject the same input with the same exit.
+priv fn finite_check(t: Vec<Token>, close: u64, operand: str) -> Option<u64> {
+    if word(t, close) != ")" { return .None }
+    let open = t[close].mate
+    if open < 4 || open >= close || before(t, open) != "isFinite" { return .None }
+    if t[open - 2].text != "." || t[open - 3].text != "Number" || t[open - 4].text != "!" { return .None }
+    if argument_path(t, open + 1, close) != operand { return .None }
+    .Some(open - 4)
+}
+
+priv fn finite_exit(t: Vec<Token>, start: u64) -> Option<u64> {
+    let first = if word(t, start) == "{" { start + 1 } else { start }
+    if word(t, first) != "return" { return .None }
+    let stop = guard_statement_end(t, first)
+    if !exit_only(t, first, stop) { return .None }
+    if first != start && after_statement(t, stop) != t[start].mate { return .None }
+    .Some(exact_operation(t, first, stop, ""))
+}
+
+priv fn prior_finite_exit(t: Vec<Token>, guard: u64, operand: str) -> Option<u64> {
+    let start = guard
+    if before(t, start) == "}" { start = t[start - 1].mate }
+    else {
+        while start > 0 && guard - start < 4 && before(t, start) != ")" { start -= 1 }
+    }
+    if start < 2 || before(t, start) != ")" { return .None }
+    let .Some(test_at) = finite_check(t, start - 2, operand) else { return .None }
+    if test_at != t[start - 1].mate + 1 || before(t, test_at - 1) != "if" { return .None }
+    finite_exit(t, start)
+}
+
+priv fn guard_flow(t: Vec<Token>, c: Condition, body_end: u64) -> GuardFlow {
+    let first = c.start
+    let end = c.end
     enclosing_parentheses(t, mut first, mut end)
+    let joined = false
+    if first >= 2 && before(t, first) == "||" {
+        if finite_check(t, first - 2, c.operand) is .Some(prefix) {
+            first = prefix
+            joined = true
+            enclosing_parentheses(t, mut first, mut end)
+        }
+    }
     if before(t, first) == "if" {
         let flow = early_action(t, end)
+        flow.combined = joined
+        flow.finite_exit = if joined { finite_exit(t, end) } else { prior_finite_exit(t, first - 1, c.operand) }
         if end < body_end { guarded_work(mut flow, t, end, body_end) }
         return flow
     }
@@ -85,9 +130,19 @@ priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> Guar
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
 
+priv fn follows_exit(a: GuardFlow, b: GuardFlow) -> bool {
+    a.after_exit.is_some() && a.after_exit == b.work && a.work != b.work
+}
+
+priv fn same_finite_exit(a: GuardFlow, b: GuardFlow) -> bool {
+    if !a.combined && !b.combined { return true }
+    a.finite_exit.is_some() && a.finite_exit == b.finite_exit
+}
+
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
+    if !same_finite_exit(a.flow, b.flow) { return false }
+    if follows_exit(a.flow, b.flow) || follows_exit(b.flow, a.flow) { return true }
     if a.flow.inverse == b.flow.inverse { return false }
-    if a.flow.work.is_some() && a.flow.work == b.flow.work { return true }
     if a.flow.list != b.flow.list { return false }
     if a.flow.return_tail.is_some() && b.flow.return_tail.is_some() {
         return a.flow.return_tail == b.flow.return_tail

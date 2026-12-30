@@ -300,8 +300,9 @@ priv fn comparison_subject(mut left: Condition, mut right: Condition) -> str {
         return "the caller's condition after negating the validator"
     }
     if !inverted_flow(left, right) { return "the comparison" }
-    if left.flow.inverse { left.operator = complementary_operator(left.operator) }
-    if right.flow.inverse { right.operator = complementary_operator(right.operator) }
+    if follows_exit(left.flow, right.flow) || !right.flow.inverse {
+        left.operator = complementary_operator(left.operator)
+    } else { right.operator = complementary_operator(right.operator) }
     "the condition for the guarded result"
 }
 
