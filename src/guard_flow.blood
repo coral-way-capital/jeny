@@ -123,7 +123,7 @@ priv fn guard_flow(t: Vec<Token>, c: Condition, body_end: u64) -> GuardFlow {
         let flow = early_action(t, end)
         flow.combined = joined
         flow.finite_exit = if joined { finite_exit(t, end) } else { prior_finite_exit(t, first - 1, c.operand) }
-        if end < body_end { guarded_work(mut flow, t, end, body_end) }
+        if end < body_end { guarded_work(mut flow, t, end, body_end, c.operand) }
         return flow
     }
     if word(t, end) != "&&" { return GuardFlow {} }
@@ -420,7 +420,7 @@ priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u
         list.digest = digest
         flow.action = name.clone()
         flow.return_tail = list_tail(t, guard, after_group(t, start), limit, name)
-        if tests.len() == 1 { flow.work = work_tokens(t, start + 1, t[start].mate, after_group(t, start)) }
+        if tests.len() == 1 { flow.work = work_tokens(t, start + 1, t[start].mate, after_group(t, start), tests[0].operand) }
     }
     for i in 0..tests.len() {
         if tests.len() == 2 { list.peer = tests[1 - i].operand.clone() }

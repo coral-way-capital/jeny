@@ -117,14 +117,60 @@ priv fn terminal_return(t: Vec<Token>, start: u64, end: u64) -> bool {
     false
 }
 
+// Normalize only bindings introduced inside this work. Two references to
+// different outer variables must still differ.
+priv fn work_binding(mut slots: Map<u64, u64>, t: Vec<Token>, i: u64) -> u64 {
+    let gap = t[i].previous.to_u64()
+    if gap == 0 { return 0 }
+    let slot = if gap > i { slots.len() + 1 } else { slots.get(i - gap) ?? 0 }
+    if slot > 0 { slots.insert(i, slot) }
+    slot
+}
+
+// The guard's operand is paired separately by the caller's argument path.
+// A length guard can operate on the collection itself in the body.
+priv fn work_argument(t: Vec<Token>, i: u64, end: u64, path: str) -> u64 {
+    if !identifier_at(t, i) || !path.starts_with(t[i].text) { return i }
+    if before(t, i) == "." || before(t, i) == "?." { return i }
+    let name = t[i].text.clone()
+    let next = i + 1
+    while name.len() < path.len() && next + 1 < end && t[next].text == "." {
+        name.push(".${t[next + 1].text}")
+        next += 2
+    }
+    if name == path { next } else { i }
+}
+
+priv fn work_digest(t: Vec<Token>, start: u64, end: u64, operand: str, kind: str) -> u64 {
+    let slots: Map<u64, u64> = Map.new()
+    let path = operand.strip_suffix(".length") ?? operand.clone()
+    let digest = std.hash.wyhash(kind, 0)
+    let i = start
+    while i < end {
+        if operation_separator(t, i) { i += 1; continue }
+        if binding_start(t, i) && word(t, i + 1) == ":" {
+            digest = std.hash.wyhash(t[i].text, digest)
+            i += 1
+            continue
+        }
+        let slot = work_binding(mut slots, t, i)
+        let next = if slot == 0 { work_argument(t, i, end, path) } else { i }
+        if slot > 0 { digest = std.hash.wyhash("\u{0}${slot}", digest) }
+        else if next > i { digest = std.hash.wyhash("\u{0}input", digest) }
+        else { digest = std.hash.wyhash(t[i].text, digest) }
+        i = std.num.max(i + 1, next)
+    }
+    digest
+}
+
 // Compare both the skipped result and the complete path through the work.
 // A fallthrough branch still executes the shared trailing return.
-priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64) -> Option<u64> {
+priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand: str) -> Option<u64> {
     if start >= end { return .None }
-    if !returns_value(t, fallback) { return .Some(exact_operation(t, start, end, "")) }
+    if !returns_value(t, fallback) { return .Some(work_digest(t, start, end, operand, "")) }
     let stop = guard_statement_end(t, fallback)
-    if !exit_only(t, fallback, stop) { return .Some(exact_operation(t, start, end, "")) }
-    let digest = exact_operation(t, start, end, tokens_text(t, fallback + 1, stop))
+    if !exit_only(t, fallback, stop) { return .Some(work_digest(t, start, end, operand, "")) }
+    let digest = work_digest(t, start, end, operand, tokens_text(t, fallback + 1, stop))
     if fallback >= end && !terminal_return(t, start, end) {
         digest = operation_tokens(t, fallback, stop, digest)
     }
@@ -155,25 +201,49 @@ priv fn loop_end(t: Vec<Token>, end: u64) -> bool {
     let open = t[end].mate
     if before(t, open) == "do" { return true }
     if before(t, open) != ")" { return false }
-    let keyword = before(t, t[open - 1].mate)
+    let header = t[open - 1].mate
+    let keyword = before(t, header)
+    if keyword == "await" { return before(t, header - 1) == "for" }
     keyword == "for" || keyword == "while"
 }
 
-priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64) {
+priv fn after_clauses(t: Vec<Token>, first: u64) -> u64 {
+    let i = first
+    if word(t, i) == "catch" {
+        i += 1
+        if word(t, i) == "(" { i = after_group(t, i) }
+        if word(t, i) == "{" { i = after_group(t, i) }
+    }
+    if word(t, i) == "finally" || word(t, i) == "else" {
+        if word(t, i + 1) == "{" { i = after_group(t, i + 1) }
+    }
+    i
+}
+
+// A nested branch can finish an iteration or a function. Stop at any
+// following statement the new exit would skip, or at a different loop.
+priv fn exit_at_tail(t: Vec<Token>, start: u64, limit: u64, continuing: bool) -> bool {
+    let i = start
+    while i < limit && word(t, i) == "}" {
+        if loop_end(t, i) { return continuing }
+        i = after_clauses(t, i + 1)
+    }
+    i == limit && !continuing
+}
+
+priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64, operand: str) {
     let braced = t[start].text == "{"
     let first = if braced { start + 1 } else { start }
     let end = guard_statement_end(t, start)
     let next = if braced { end + 1 } else { after_statement(t, end) }
     if next > limit || word(t, next) == "else" { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
-    flow.work = work_tokens(t, first, stop, next)
+    flow.work = work_tokens(t, first, stop, next, operand)
     if !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.
     let last = next_block(t, next, std.num.min(limit, next + 1024))
-    if t[first].text == "continue" {
-        if !loop_end(t, last) { return }
-    } else if last != limit { return }
-    flow.after_exit = work_tokens(t, next, last, first)
+    if !exit_at_tail(t, last, limit, t[first].text == "continue") { return }
+    flow.after_exit = work_tokens(t, next, last, first, operand)
     flow.inverse = true
 }
 

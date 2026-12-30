@@ -639,6 +639,86 @@ export function refresh(missing) {
             path.write_text(changed)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_early_exits_in_nested_loops_and_helper_bodies(self):
+        before = """export async function process(rows, state, index) {
+  for await (const cells of rows) {
+    if (ready(cells)) {
+      if (cells.length >= 2) {
+        const key = cells[0];
+        save(key, cells[1]);
+      }
+    }
+  }
+  try {
+    if (state.missing.length > 0) { selection.remove(state.missing); }
+  } catch (error) { report(error); }
+  if (index >= 0) {
+    const item = find(index);
+    if (item) return item;
+  }
+  return null;
+}"""
+        path = self.write("process.ts", before)
+        self.commit()
+        moved = """export async function process(rows, state, index) {
+  for await (const cells of rows) {
+    if (ready(cells)) {
+      if (cells.length < 2) continue;
+      const id = cells[0];
+      save(id, cells[1]);
+    }
+  }
+  refresh(state);
+  return lookup(index);
+}
+function refresh(state) {
+  try {
+    if (state.missing.length === 0) return;
+    selection.remove(state.missing);
+  } catch (error) { report(error); }
+}
+function lookup(position) {
+  if (position < 0) return null;
+  const item = find(position);
+  if (item) return item;
+  return null;
+}"""
+        args = ("--rule=guard-removed", "--rule=boundary-change", "--rule=threshold-change",
+                "--fail-on-findings")
+        path.write_text(moved)
+        self.assertFalse(self.review(*args)["findings"])
+        for source, replacement, value in (("< 2", "<= 2", 2), ("< 0", "<= 0", 0),
+                                           ("=== 0", "< 0", 0), ("< 2", "< 3", 2)):
+            path.write_text(moved.replace(source, replacement))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn(f"= {value},", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        for source, replacement in (("continue;", "return;"), ("continue;", "break;"),
+                                    ("save(id", "save(other"), ("find(position)", "find(other)"),
+                                    ("remove(", "add("), ("report(error); }", "report(error); } audit();")):
+            path.write_text(moved.replace(source, replacement))
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_empty_collection_skips_the_same_extracted_mutation(self):
+        path = self.write("sync.ts", """export function sync(result) {
+  if (result.missing.length > 0) {
+    update(prev => prev.filter(item => !result.missing.includes(item)));
+  }
+}""")
+        self.commit()
+        moved = """export function sync(result) { refresh(result.missing); }
+function refresh(ids) {
+  if (ids.length === 0) return;
+  update(prev => prev.filter(item => !ids.includes(item)));
+}"""
+        args = ("--rule=guard-removed", "--rule=boundary-change", "--fail-on-findings")
+        path.write_text(moved)
+        self.assertFalse(self.review(*args)["findings"])
+        for edit in (moved.replace("=== 0", "< 0"), moved.replace("!ids", "ids"),
+                     moved.replace("ids.includes", "other.includes")):
+            path.write_text(edit)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
     def test_extracted_list_renderer_preserves_the_guarded_output(self):
         path = self.write("display.ts", """export function display(rows, columns) {
   const lines = ["Page"];
