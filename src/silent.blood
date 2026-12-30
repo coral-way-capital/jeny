@@ -170,12 +170,22 @@ priv fn boolean_test(t: Vec<Token>, op: u64) -> bool {
     }
 }
 
+// Only the entire condition counts. A call argument or the last term of
+// a larger expression need not determine the selected branch.
+priv fn ternary_start(token: str) -> bool {
+    match token {
+        "" | "return" | "=>" | "=" | "(" | "[" | "{" | "," | ";" | ":" | "?" => true,
+        _ => false,
+    }
+}
+
 priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     let start = first
     let stop = end
-    while start > 0 {
+    loop {
         if boolean_test(t, stop) { stop += 2; continue }
         if before(t, start) == "!" { start -= 1; continue }
+        if word(t, stop) == "?" && ternary_start(before(t, start)) { return .Some(t[first].line) }
         if before(t, start) != "(" || t[start - 1].mate != stop { break }
         start -= 1
         stop += 1
@@ -209,7 +219,8 @@ priv fn caller_branch(t: Vec<Token>, i: u64, callee: Scope, checks: Map<u64, u64
     if !awaited && before(t, callee.head) == "async" { return .None }
     let first = if awaited { i - 1 } else { i }
     let end = after_group(t, i + 1)
-    if before(t, first) != "=" { return signal_branch(t, first, end) }
+    if signal_branch(t, first, end) is .Some(line) { return .Some(line) }
+    if before(t, first) != "=" { return .None }
     let .Some(name) = signal_initializer(t, first, end) else { return .None }
     let .Ok(line) = try checks.get(name) else { return .None }
     .Some(line)

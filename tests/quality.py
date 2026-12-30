@@ -102,6 +102,32 @@ export function route() {
         self.assertIn("evidence", mixed)
         self.assertNotIn("confidence", mixed)
 
+    def signal_report(self, caller):
+        self.write("worker.ts", """function attempt() {
+  let failed = false;
+  try { load(); } catch { failed = true; }
+  return failed;
+}
+""" + caller)
+        row, = self.report("scan", "--rule", "silent-failure")["findings"]
+        return row
+
+    def test_ternary_consumes_a_returned_failure_flag(self):
+        for body in ("return attempt() ? retry() : done();", "const job = !attempt() ? done : retry;",
+                     "const bad = attempt();\nreturn (bad === true) ? retry() : done();"):
+            row = self.signal_report("export function run() {\n" + body + "\n}")
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual((branch["role"], branch["location"]["line"]), ("caller branch", 7 + body.count("\n")))
+        for body in ("attempt();", "return convert(attempt()) ? a : b;", "return ready && attempt() ? a : b;",
+                     "return ready ? attempt() : false;"):
+            row = self.signal_report("export function run() { " + body + " }")
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
+        mixed = self.signal_report("export function run() { attempt(); return attempt() ? 1 : 0; }")
+        self.assertNotIn("confidence", mixed)
+        self.assertIn("Other calls", mixed["evidence"][0]["detail"])
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)
