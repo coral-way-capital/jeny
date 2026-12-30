@@ -154,7 +154,12 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
     let .Some(c) = simple_condition(t, i) else { return }
-    rev.conditions.push(c.clone())
+    let row = c.clone()
+    if is_web(rev.family) {
+        row.link = logical_link(t, row)
+        row.predicate = returned_test(t, rev.result_shape.start, limit, row)
+    }
+    rev.conditions.push(move row)
 }
 
 // A nested body belongs to its own record. Comparing the outer body as

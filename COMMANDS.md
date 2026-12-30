@@ -688,6 +688,9 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
+  For a negated validator such as `if (!valid(items))`, review follows
+  comparisons returned directly or in a boolean expression. It applies
+  the caller's negation and cites that call when a boundary changes.
   When a renderer is extracted, one or two positive length checks can
   become an early `return []` when a length is zero. For these list
   branches Jeny also recognizes bare `rows.length` and `!rows.length`.

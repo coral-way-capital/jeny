@@ -689,6 +689,69 @@ function render(rows, fields) {
         self.write("a.ts", "export function run(items){return validate(other.length, prepare(items))}")
         self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
 
+    def test_negated_extracted_validator_uses_the_callers_polarity(self):
+        old = """export function submit(items, key) {
+  if (items.length < 1 || key.length > 200 || !key.trim()) return false;
+  return save(items, key);
+}"""
+        first = self.write("submit.ts", old)
+        second = self.write("preview.ts", old.replace("submit", "preview").replace("save", "show"))
+        self.commit()
+        wrapper = """import { valid } from "./bounds";
+export function submit(items, key) {
+  if (!valid(items, key)) return false;
+  return save(items, key);
+}"""
+        first.write_text(wrapper)
+        second.write_text(wrapper.replace("submit", "preview").replace("save", "show")
+                          .replace("!valid(items, key)", "!(valid(items, key))"))
+        validator = """export function valid(list, name) {
+  return (Array.isArray(list) && list.length >= 1 &&
+          name.trim() && name.length <= 200);
+}"""
+        helper = self.write("bounds.ts", validator)
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for edit, value, rule in (("list.length > 1", "1", "boundary-change"),
+                                  ("list.length >= 2", "1", "threshold-change"),
+                                  ("list.length < 1", "1", "boundary-change")):
+            helper.write_text(validator.replace("list.length >= 1", edit))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual([r["rule"] for r in rows], [rule, rule])
+            self.assertEqual({r["evidence"][-1]["location"]["path"] for r in rows}, {"submit.ts", "preview.ts"})
+            for row in rows:
+                self.assertEqual(row["location"]["path"], "bounds.ts")
+                self.assertEqual(row["after"], edit)
+                self.assertIn("negat", row["reason"])
+                self.assertIn(value, row["examples"])
+        helper.write_text(validator.replace("<= 200", "< 200"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("200" in row["examples"] for row in rows))
+        helper.write_text(validator.replace("&&", "||"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertTrue(any("combine" in row["reason"] for row in rows))
+        helper.write_text(validator)
+        first.write_text(wrapper.replace("!valid", "valid"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
+    def test_validator_negation_does_not_invert_unrelated_checks(self):
+        path = self.write("guard.ts", "export function reject(n) { return n < 1; }")
+        self.commit()
+        wrapper = "export function reject(n) { return !valid(n); }\n"
+        path.write_text(wrapper + "const valid = (n) => n >= 1;")
+        self.assertFalse(self.review()["findings"])
+        for body in ("if (n >= 1) log(); return true;", "return check(n >= 1);",
+                     "return n >= 1 && ready ? false : true;"):
+            path.write_text(wrapper + "function valid(n) { " + body + " }")
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+        asynchronous = wrapper.replace("export function", "export async function")
+        helper = "async function valid(n) { return n >= 1; }"
+        path.write_text(asynchronous + helper)
+        self.assertTrue(self.review("--rule=boundary-change")["findings"])
+        path.write_text(asynchronous.replace("!valid", "!await valid") + helper)
+        self.assertFalse(self.review("--rule=boundary-change")["findings"])
+
     def test_repeated_calls_forward_only_arguments_that_agree(self):
         self.write("a.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")
         self.commit()

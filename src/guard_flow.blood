@@ -91,7 +91,12 @@ priv fn changed_empty_output(a: Condition, b: Condition) -> bool {
 
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
     if a.value != b.value || changed_empty_output(a, b) { return false }
+    if b.negated_at != 0 { return !changed_combination(a, b) && a.operator == complementary_operator(b.operator) }
     if !inverted_flow(a, b) { return a.operator == b.operator }
+    same_inverted_boundary(a, b)
+}
+
+priv fn same_inverted_boundary(a: Condition, b: Condition) -> bool {
     // A list length cannot be negative, so zero also covers length <= 0.
     if a.flow.list.is_some() && a.value == 0 && a.operator == ">" {
         return b.operator == "===" || b.operator == "==" || b.operator == "<="

@@ -15,6 +15,9 @@ priv struct Condition {
     flow: GuardFlow = GuardFlow {},
     reversed: bool = false,
     implicit: bool = false,
+    predicate: bool = false,
+    link: LogicalLink = .Single,
+    negated_at: u64 = 0,
     alias: str = "",
     helper: str = "",
 }
@@ -170,23 +173,31 @@ priv fn witnesses(a: Condition, b: Condition) -> Vec<str> {
     result
 }
 
-priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Condition) -> Insight {
+priv fn comparison_subject(mut left: Condition, mut right: Condition) -> str {
+    if right.negated_at != 0 {
+        right.operator = complementary_operator(right.operator)
+        return "the caller's condition after negating the validator"
+    }
+    if !inverted_flow(left, right) { return "the comparison" }
+    if left.flow.inverse { left.operator = complementary_operator(left.operator) }
+    if right.flow.inverse { right.operator = complementary_operator(right.operator) }
+    "the condition for the guarded result"
+}
+
+priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Condition, caller: str = "") -> Insight {
     let before = condition_text(a)
     let after = condition_text(b)
     let detail = "The operator changed. Check the operand type and equality behavior."
     let examples: Vec<str> = []
     let left = a.clone()
     let right = b.clone()
-    let subject = "the comparison"
-    if inverted_flow(a, b) {
-        if a.flow.inverse { left.operator = complementary_operator(a.operator) }
-        if b.flow.inverse { right.operator = complementary_operator(b.operator) }
-        subject = "the condition for the guarded result"
-    }
+    let subject = comparison_subject(mut left, mut right)
     if distinguishing_value(left, right) is .Some(n) {
         detail = "At ${a.operand} = ${n}, ${subject} changes from ${holds(left, n)} to ${holds(right, n)}."
         if n < 0 { detail.push(" Verify that this input can be negative.") }
         examples = witnesses(left, right)
+    } else if changed_combination(a, b) {
+        detail = "Negating the validator changes how these checks combine. Try an input that fails only one check."
     }
     if changed_empty_output(a, b) {
         detail = "At ${a.operand} = 0, the original branch contributed no elements. The renderer now returns a nonempty list."
@@ -199,6 +210,9 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     }
     cite(mut row, "before", at_line(old.location.path, a.line), before)
     cite(mut row, "after", at_line(new.location.path, b.line), after)
+    if b.negated_at != 0 {
+        cite(mut row, "caller", at_line(caller, b.negated_at), "Negates the result of ${new.name}.")
+    }
     row
 }
 
@@ -247,7 +261,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
             let b = targets[i]
             if same_boundary(a, b) { continue }
             if right.revisions.get_view(b.helper) is .Some(group) {
-                out.findings.push(changed_condition(old, group[0], a, b))
+                out.findings.push(changed_condition(old, group[0], a, b, new.location.path))
             } else {
                 out.findings.push(changed_condition(old, new, a, b))
             }
