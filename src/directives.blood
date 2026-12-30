@@ -1,19 +1,24 @@
 namespace jeny
 
-// Only actual line comments enter this path. Store the directive name,
-// excluding prose after it, to avoid false changes when explanations move.
+// Only actual line comments enter this path. Keep the explanation
+// separate so review can compare directives without comparing prose.
 priv struct Directive {
     line: u64,
     name: str,
-    documented: bool = false,
+    reason: str = "",
 }
 
 priv fn record_exception(mut r: Reader, text: str) {
     let words = std.text.split_whitespace(text)
     if words.len() > 1 && valid_rule(words[1]) {
-        let explanation = words.len() > 2 && (words[2] != "--" || words.len() > 3)
+        let reason = ""
+        for i in 2..words.len() {
+            if i == 2 && words[i] == "--" { continue }
+            if !reason.is_empty() { reason.push(" ") }
+            reason.push(words[i])
+        }
         r.result.directives.push(Directive {
-            line: r.line, name: "jeny-ignore-next-line ${words[1]}", documented: explanation,
+            line: r.line, name: "jeny-ignore-next-line ${words[1]}", reason: move reason,
         })
     }
 }
@@ -37,7 +42,7 @@ priv fn line_comment(mut r: Reader, s: str) {
 }
 
 priv fn suppression_reason(d: Directive) -> str {
-    if d.documented { return "New documented, rule-scoped exception. Check that the reason applies to the next line." }
+    if !d.reason.is_empty() { return "New documented, rule-scoped exception. Check that the reason applies to the next line." }
     if d.name.starts_with("jeny-ignore-next-line ") {
         return "New rule-scoped exception without a reason. Explain the exception after the rule name."
     }

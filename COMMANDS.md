@@ -232,6 +232,12 @@ In text and JSON, `scan src`, `check src` and `metrics src` include the
 `src/` prefix on files, warnings and both sides of copies. Open those paths
 from the working directory without adding `root` again. When exceptions
 apply, the scan summary shows the suppressed count next to visible findings.
+In scan JSON, `suppressed_findings` lists those rows with the same rule and
+location fields as `findings`. Each row adds `suppression.source` (`allowlist`,
+`inherited-allowlist` or `jeny-ignore-next-line`), `suppression.reason` (empty
+when omitted) and `suppression.location` for the matching side of a copy.
+The list follows path and rule filters. Suppressed rows stay outside the
+active count, score penalties and exit status.
 Directory scans such as `jeny scan src` and `jeny next src` combine local
 exceptions with the allowlists in the checkout's root `jeny.json` and
 `.jeny.json`. A root entry for `src/lib/**` matches `lib/**` inside that

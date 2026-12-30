@@ -134,7 +134,16 @@ priv struct Change {
 }
 
 @derive(std.Json)
+priv struct Suppression {
+    source: str,
+    reason: str,
+    location: Location,
+}
+
+@derive(std.Json)
 priv struct Finding {
+    @std.Json(omit_empty: true)
+    suppression: Option<Suppression> = .None,
     rule: str,
     location: Location,
     @std.Json(omit_empty: true)
@@ -199,6 +208,7 @@ priv struct Report {
     summary: Summary = Summary {},
     files: Vec<FileReport> = [],
     findings: Vec<Finding> = [],
+    suppressed_findings: Vec<Finding> = [],
     warnings: Vec<Notice> = [],
 }
 

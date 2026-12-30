@@ -78,7 +78,9 @@ priv fn narrow_findings(mut report: Report, mut facts: Facts, view: ReportView) 
     for i in 0..rows.len() {
         let k = if i < start { copies.len() } else { i - start }
         if !include_finding(view, mut rows[i], mut copies, k) { continue }
-        if has_exceptions(facts) && hidden_source(facts, rows[i]) {
+        if has_exceptions(facts) && source_exception(facts, rows[i]) is .Some(exception) {
+            rows[i].suppression = .Some(move exception)
+            report.suppressed_findings.push(rows[i].clone())
             report.summary.suppressed += 1
             continue
         }
