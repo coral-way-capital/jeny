@@ -864,6 +864,71 @@ async function section(rows, fields) {
             path.write_text(edit)
             self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
 
+    def test_awaited_renderer_fetches_its_own_rows_and_spreads_the_result(self):
+        path = self.write("output.ts", """export async function report(key) {
+  const lines = ["Summary"];
+  const rows = await readRows(key);
+  lines.push("Details");
+  if (rows.length > 0) {
+    const heading = title(rows);
+    lines.push(heading, ...rows.map(format));
+  }
+  return lines;
+}""")
+        self.commit()
+        moved = """export async function report(key) {
+  const lines = ["Summary"];
+  lines.push("Details", ...(await render(key)));
+  return lines;
+}
+async function render(key): Promise<string[]> {
+  const rows = await readRows(key);
+  if (rows.length === 0) return [];
+  const heading = title(rows);
+  return [heading, ...rows.map(format)];
+}"""
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--fail-on-findings")
+        separate = moved.replace('"Details", ...', '"Details"); lines.push(...')
+        for code in (moved, separate, moved.replace("return [];", "{ return []; }")):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+            path.write_text(code.replace("return [];", 'return ["None"];'))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("nonempty", row["reason"])
+            self.assertEqual(row["symbol"], "render")
+        for code in (moved.replace("...(await", "(await"), moved.replace("await render", "render"),
+                     moved.replace("readRows(", "readOther("), moved.replace("=== 0", "<= 1"),
+                     moved.replace("title(rows)", "other(rows)"), moved.replace("map(format)", "map(hide)")):
+            path.write_text(code)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_awaited_rows_move_from_a_single_push_to_a_returned_local(self):
+        path = self.write("report.ts", """export async function report(key) {
+  const rows = await readRows(key);
+  const lines = [];
+  if (rows.length > 0) lines.push(...rows.map(format));
+  return lines;
+}""")
+        self.commit()
+        moved = """export async function report(key) {
+  const lines = [];
+  lines.push(...(await render(key)));
+  return lines;
+}
+async function render(key) {
+  const rows = await readRows(key);
+  if (rows.length === 0) return [];
+  const output = rows.map(format);
+  return output;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("return []", "return ['missing']"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertIn("nonempty", row["reason"])
+        path.write_text(moved.replace("return output", "output.pop(); return output"))
+        self.assertTrue(self.review("--rule=boundary-change")["findings"])
+
     def test_awaited_renderer_with_a_fixed_suffix_keeps_exactly_the_completion_line(self):
         path = self.write("show.ts", """export async function show(rows) {
   const lines = [];
