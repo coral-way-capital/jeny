@@ -85,7 +85,7 @@ priv struct Decision {
     points: u64,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct LineRange {
     line: u64,
     end_line: u64,
