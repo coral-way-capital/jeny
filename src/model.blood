@@ -180,10 +180,10 @@ priv struct Summary {
 
 @derive(std.Json)
 priv struct Report {
-    @std.Json(omit_empty: true)
     score: Option<f64> = .None,
-    @std.Json(omit_empty: true)
     health: Option<Health> = .None,
+    @std.Json(omit_empty: true)
+    score_unavailable_reason: str = "",
     @std.Json(omit_empty: true)
     scope: Option<ScanScope> = .None,
     @std.Json(omit_empty: true)

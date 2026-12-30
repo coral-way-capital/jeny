@@ -69,7 +69,11 @@ priv fn scored(cmd: Command) -> bool {
 }
 
 priv fn score_scan(mut a: Analysis, cmd: Command) {
-    if !scored(cmd) || !a.report.warnings.is_empty() { return }
+    if !scored(cmd) { return }
+    if !a.report.warnings.is_empty() {
+        a.report.score_unavailable_reason = "Scan incomplete. ${a.report.warnings[0].message}"
+        return
+    }
     let h = health(a, module_graph(a))
     a.report.score = .Some(h.score)
     a.report.health = .Some(move h)

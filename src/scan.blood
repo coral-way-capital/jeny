@@ -55,8 +55,11 @@ priv fn generated_header(source: str) -> bool {
 // Iterative walk, sorted once for reproducible clone attribution and JSON.
 priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let files: Vec<str> = []
-    let .Ok(st) = try std.sys.Fs.lstat(opts.root) else {
-        warn(mut report, opts.root, "Cannot access scan path.")
+    let status = try std.sys.Fs.lstat(opts.root)
+    let .Ok(st) = status else {
+        let message = "Cannot access scan path."
+        if status is .Err(e) && e.kind is .NotFound | .NotDir { message.push(" File or directory is missing.") }
+        warn(mut report, opts.root, message)
         return files
     }
     if st.kind is .File {
@@ -217,11 +220,24 @@ test "literal NUL in a web string does not make the file binary" {
     assert binary_source("x.rs", "\u{0}bin")
 }
 
+priv fn source_read_error(full: str, kind: std.sys.IoKind, limit: u64) -> str needs { std.sys.Fs } {
+    if kind is .NotFound | .NotDir { return "Source file disappeared during the scan." }
+    if kind is .Denied | .NotPermitted { return "Permission denied while reading the source file." }
+    // The bounded reader also returns Invalid for a non-regular file.
+    // Inspect the entry without following a replacement symlink.
+    if kind is .Invalid && (try std.sys.Fs.lstat(full)) is .Ok(st) {
+        if st.kind is .File && st.len > limit { return "Source file exceeds the 4 MiB limit." }
+    }
+    "Cannot read a regular source file."
+}
+
 priv fn read_source(mut report: Report, mut corpus: Corpus, path: str) needs { std.sys.Fs } {
     let .Some(lang) = language(path) else { return }
     let full = std.path.join(report.root, path)
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full, 4194304) else {
-        warn(mut report, path, "Cannot read regular file or file exceeds 4 MiB.")
+    let limit: u64 = 4194304
+    let read = try std.sys.Fs.read_regular_bounded_nofollow(full, limit)
+    let .Ok(bytes) = read else {
+        if read is .Err(e) { warn(mut report, path, source_read_error(full, e.kind, limit)) }
         return
     }
     let .Ok(s) = try bytes.to_str() else {
@@ -233,6 +249,27 @@ priv fn read_source(mut report: Report, mut corpus: Corpus, path: str) needs { s
         return
     }
     analyze(mut report, mut corpus, path, lang, s)
+}
+
+test "a source removed after discovery leaves an incomplete scan with null health" {
+    provide { std.sys.MemFs } {
+        let opts = Options {}
+        let report = empty_report(opts)
+        let corpus = start_corpus(report, opts)
+        assert (try std.sys.write_text("transient.ts", "export const n = 1;")).is_ok()
+        let paths = walk(".", [], Set.new(), mut report)
+        assert paths.len() == 1
+        assert (try std.sys.Fs.remove("transient.ts")).is_ok()
+        read_source(mut report, mut corpus, paths[0])
+        assert report.warnings.len() == 1
+        assert report.warnings[0].message.contains("disappeared")
+        assert !report.warnings[0].message.contains("4 MiB")
+        let a = Analysis { report: move report, facts: move corpus.facts }
+        score_scan(mut a, .Scan)
+        let json = std.json.encode(a.report)
+        assert json.contains("\"score\":null") && json.contains("\"health\":null")
+        assert a.report.score_unavailable_reason.contains("disappeared")
+    }
 }
 
 priv fn empty_report(opts: Options) -> Report {
