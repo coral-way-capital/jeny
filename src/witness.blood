@@ -48,12 +48,37 @@ priv fn step_operand(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
     }
 }
 
+// The formulas already agree outside the sign and offset. Require a named
+// destination and a property update, member read or setter callback.
+priv fn handler_step(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
+    if i < 3 { return false }
+    let first: u64 = if formula_word(f, 0, symbols) == "return" { 1 } else { 0 }
+    let target = formula_word(f, first, symbols)
+    if !id_start(at(target, 0)) { return false }
+    let open = first + 1
+    while open < i && formula_word(f, open, symbols) == "." { open += 2 }
+    if formula_word(f, open, symbols) != "(" { return false }
+    match formula_word(f, i - 2, symbols) {
+        "." | ":" => true,
+        "=>" => ui_setter(target),
+        "," => quoted_text(formula_word(f, i - 3, symbols)).is_some(),
+        _ => false,
+    }
+}
+
+priv fn adjacent_handlers(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> bool {
+    if a.label != "<anonymous>" || b.label != "<anonymous>" || a.path != b.path { return false }
+    if b.start < a.start + a.tokens.len() { return false }
+    if b.tokens[0].line > a.tokens[a.tokens.len() - 1].line + 1 { return false }
+    handler_step(a, i, symbols)
+}
+
 priv fn opposite_steps(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> bool {
     let left = formula_word(a, i, symbols)
     let right = formula_word(b, i, symbols)
     let pair = match "${left} ${right}" {
-        "- +" | "-= +=" => paired_names(a.label, b.label),
-        "+ -" | "+= -=" => paired_names(b.label, a.label),
+        "- +" | "-= +=" => paired_names(a.label, b.label) || adjacent_handlers(a, b, i, symbols),
+        "+ -" | "+= -=" => paired_names(b.label, a.label) || adjacent_handlers(a, b, i, symbols),
         _ => false,
     }
     if !pair || !step_operand(a, i, symbols) { return false }

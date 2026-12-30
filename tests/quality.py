@@ -330,6 +330,43 @@ export const delimiter = 'a\x00b';""")
 function next(n) { return go(n + 2, true); }""")
         self.assertEqual(self.report("drift")["findings"][0]["rule"], "inconsistent-duplicate")
 
+    def test_adjacent_anonymous_handlers_use_the_same_destination_and_property(self):
+        def compare(step="+ 1", gap="", body="select({ page: current %s })"):
+            self.write("paging.tsx", f"""export function Controls() {{
+  return <>
+    <button onClick={{() => {body % '- 1'}}}>Back</button>
+{gap}    <button onClick={{() => {body % step}}}>Forward</button>
+  </>;
+}}""")
+            row, = self.report("drift")["findings"]
+            return row
+
+        for body in ("select({ page: current %s })", "go(state.page %s)", "setPage((n) => n %s)"):
+            row = compare(body=body)
+            self.assertEqual(row["rule"], "likely-inverse")
+            self.assertEqual([e["location"]["line"] for e in row["evidence"]], [3, 4])
+        row = compare("+ 2")
+        self.assertEqual((row["rule"], row["before"], row["after"]), ("inconsistent-duplicate", "- 1", "+ 2"))
+        self.assertEqual(compare(gap="    <span>More</span>\n")["rule"], "inconsistent-duplicate")
+        self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
+
+    def test_drift_groups_the_same_tokens_in_parent_and_callback(self):
+        source = """export function first() { return run(() => reply({ code: 410, ok: false })); }
+export function second() { return run(() => reply({ code: 409, ok: false })); }"""
+        self.write("responses.ts", source)
+        result = self.report("drift")
+        row, = result["findings"]
+        self.assertEqual(result["summary"]["findings"], 1)
+        self.assertEqual((row["before"], row["after"]), ("410", "409"))
+        evidence = " ".join(e["detail"] for e in row["evidence"])
+        for name in ("first", "second", "<anonymous>"):
+            self.assertIn(name, evidence)
+        self.assertIn("<anonymous>", self.run_cmd(APP, "drift", "--explain").decode())
+        # A line pair alone cannot identify two different changed literals.
+        extra = source.replace("first", "left").replace("second", "right").replace("reply", "send")
+        self.write("responses.ts", "\n".join(a + " " + b for a, b in zip(source.splitlines(), extra.splitlines())))
+        self.assertEqual(len(self.report("drift")["findings"]), 2)
+
     def test_lost_input_and_redistribution(self):
         self.write("v1/calc.ts","export function f(x){ if(x) use(x); if(x) use(x); }")
         self.write("v2/calc.ts","export function f(x){ if(x) use(x); g(x); } function g(x){ if(x) use(x); }")
