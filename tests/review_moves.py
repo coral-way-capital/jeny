@@ -1365,6 +1365,44 @@ function update(rows) {
             after.write_text(moved.replace("const items = rows;", alias).replace("=== 0", "<= 1"))
             self.assertFalse(self.review(before, after, "--rule=threshold-change")["findings"])
 
+    def test_polling_guard_follows_assertions_and_two_unmodified_aliases(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) save(result.pending);
+  return result;
+}""")
+        template = """export function poll(result) {
+  %s
+  return result;
+}
+function update(rows: string[]) {
+  %s
+  if (%s.length === 0) return;
+  save(%s);
+}"""
+        after = self.write("after.ts", "")
+        args = (before, after, "--fail-on-findings")
+        for local in ("const items = rows as string[];",
+                      "const first = rows; const items = first;",
+                      "const first = rows as string[]; const items = first as string[];"):
+            for moved in (template % ("update(result.pending);", local, "items", "items"),
+                          template % (local.replace("rows", "result.pending") + " update(items);",
+                                      "", "rows", "rows")):
+                with self.subTest(source=moved):
+                    after.write_text(moved)
+                    self.assertFalse(self.review(*args)["findings"])
+                    after.write_text(moved.replace("=== 0", "<= 1"))
+                    row, = self.review(*args, code=1)["findings"]
+                    self.assertEqual(row["rule"], "threshold-change")
+                    self.assertIn("result.pending.length = 1", row["reason"])
+        local = "const first = rows; const items = first;"
+        after.write_text(template % ("update(result.pending);", local, "items", "first"))
+        self.assertFalse(self.review(*args)["findings"])
+        for mutation in ("rows.pop();", "first.length = 0;", "items.push('a');", "change(first);"):
+            local = "const first = rows; const items = first; " + mutation
+            moved = template % ("update(result.pending);", local, "items", "items")
+            after.write_text(moved.replace("=== 0", "<= 1"))
+            self.assertFalse(self.review(*args, "--rule=threshold-change")["findings"])
+
     def test_update_guard_follows_a_list_alias_at_the_call_site(self):
         before = self.write("before.ts", """export function poll(result) {
   if (result.pending.length > 0) { save(result.pending); }
