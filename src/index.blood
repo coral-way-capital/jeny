@@ -9,10 +9,26 @@ priv struct Window {
     factor: u64,
 }
 
+// Preserve file offsets for evidence while bounding each seed and both
+// directions of extension to the same section of its file.
+@derive(Copy)
+priv struct Seed {
+    file: u64,
+    pos: u64,
+    first: u64,
+    end: u64,
+}
+
 priv struct Index {
-    buckets: Map<u64, Vec<Anchor>> = Map.new(),
+    buckets: Map<u64, Vec<Seed>> = Map.new(),
     fingerprint: u64 = 0,
     renamed: bool = false,
+}
+
+priv struct CopyIndex {
+    win: Window,
+    exact: Index = Index {},
+    flexible: Index = Index { renamed: true },
 }
 
 @derive(Copy)
@@ -31,18 +47,20 @@ priv fn window(cfg: Limits) -> Window {
 }
 
 @overflow(wrap)
-priv fn roll(mut index: Index, u: Unit, win: Window, i: u64) {
-    if i == 0 { index.fingerprint = 0 }
+priv fn roll(mut index: Index, u: Unit, win: Window, cursor: Seed) {
+    let i = cursor.pos
+    if i == cursor.first { index.fingerprint = 0 }
     index.fingerprint = index.fingerprint * 1000003 + code(u.items[i], index.renamed).to_u64()
-    if i >= win.width {
+    if i - cursor.first >= win.width {
         index.fingerprint -= win.factor * code(u.items[i - win.width], index.renamed).to_u64()
     }
 }
 
-priv fn probe(mut index: Index, units: Vec<Unit>, win: Window, cursor: Anchor, used: u64, mut best: Best) {
-    roll(mut index, units[cursor.file], win, cursor.pos)
-    if cursor.pos + 1 < win.width { return }
-    let here = Anchor { file: cursor.file, pos: cursor.pos + 1 - win.width }
+priv fn probe(mut index: Index, units: Vec<Unit>, win: Window, cursor: Seed, used: u64, mut best: Best) {
+    roll(mut index, units[cursor.file], win, cursor)
+    if cursor.pos - cursor.first + 1 < win.width { return }
+    let here = cursor
+    here.pos -= win.width - 1
     let key = index.fingerprint
     if index.buckets.get_view(key) is .Some(prior) {
         if here.pos >= used {
@@ -55,7 +73,7 @@ priv fn probe(mut index: Index, units: Vec<Unit>, win: Window, cursor: Anchor, u
         }
         if prior.len() >= 16 { return }
     }
-    if here.pos % win.stride == 0 { index.buckets.push_entry(key, here) }
+    if (here.pos - here.first) % win.stride == 0 { index.buckets.push_entry(key, here) }
 }
 
 // Preserve exact matches even when a name is local in one file and global
@@ -69,25 +87,34 @@ priv fn remember_copy(mut pairs: Vec<Region>, command: Command, pair: Region) {
     if command is .Review || reuse_command(command) { pairs.push(pair) }
 }
 
+priv fn section_copies(mut index: CopyIndex, pool: Corpus, section: Seed, mut findings: Vec<Finding>, mut pairs: Vec<Region>) -> u64 {
+    if section.end - section.first < index.win.limits.min_tokens { return 0 }
+    let cursor = section
+    let used = section.first
+    let changed: u64 = 0
+    for i in section.first..section.end {
+        cursor.pos = i
+        let best = Best {}
+        probe(mut index.exact, pool.units, index.win, cursor, used, mut best)
+        if pool.renamed { probe(mut index.flexible, pool.units, index.win, cursor, used, mut best) }
+        let .Some(raw) = best.pair else { continue }
+        let pair = trim_declaration(pool, raw, index.win.limits)
+        if add_duplicate(mut findings, pool, pair, index.win.limits.min_tokens) { changed += 1 }
+        remember_copy(mut pairs, pool.facts.command, pair)
+        used = pair.later.pos + pair.length
+    }
+    changed
+}
+
 priv fn collect_copies(pool: Corpus, cfg: Limits, mut findings: Vec<Finding>, mut pairs: Vec<Region>) -> u64 {
-    let win = window(cfg)
-    let exact = Index {}
-    let flexible = Index { renamed: true }
+    let index = CopyIndex { win: window(cfg) }
     let changed: u64 = 0
     for file in 0..pool.units.len() {
-        let u = pool.units[file]
-        if u.items.len() < cfg.min_tokens { continue }
-        let used: u64 = 0
-        for i in 0..u.items.len() {
-            let cursor = Anchor { file: file, pos: i }
-            let best = Best {}
-            probe(mut exact, pool.units, win, cursor, used, mut best)
-            if pool.renamed { probe(mut flexible, pool.units, win, cursor, used, mut best) }
-            let .Some(raw) = best.pair else { continue }
-            let pair = trim_declaration(pool, raw, cfg)
-            if add_duplicate(mut findings, pool, pair, cfg.min_tokens) { changed += 1 }
-            remember_copy(mut pairs, pool.facts.command, pair)
-            used = pair.later.pos + pair.length
+        let first: u64 = 0
+        for end in pool.units[file].boundaries {
+            let section = Seed { file: file, pos: first, first: first, end: end }
+            changed += section_copies(mut index, pool, section, mut findings, mut pairs)
+            first = end
         }
     }
     changed

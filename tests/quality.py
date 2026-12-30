@@ -35,6 +35,54 @@ class QualityTests(unittest.TestCase):
         self.run_cmd("git", "add", "-A")
         self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
 
+    def test_duplicate_fragments_stop_before_the_next_test_title(self):
+        body = """describe('%s', () => {
+  it('first %s', () => {
+    %s();
+    expect(one).toBe(1);
+    expect(two).toBe(2);
+    expect(three).toBe(3);
+    expect(four).toBe(4);
+  });
+  it.skip('common title', () => {
+    %s();
+  });
+});
+"""
+        self.write("a.test.ts", body % ("fruit", "apple", "startA", "endA"))
+        self.write("b.test.js", body % ("colors", "red", "startB", "endB"))
+        # The shared tail has 46 tokens including the end of the first case.
+        # The following title must not bring the tail over the default minimum.
+        for flags in ([], ["--exact-only"]):
+            self.assertFalse(self.report("scan", "--rule=duplicate", *flags)["findings"])
+            row, = self.report("scan", "--min-tokens=46", "--rule=duplicate", *flags)["findings"]
+            self.assertEqual(row["value"], 46)
+            for key in ("original", "location"):
+                self.assertEqual((row[key]["line"], row[key]["end_line"]), (3, 8))
+            self.assertFalse(self.report("scan", "--min-tokens=46", "--min-lines=7",
+                                         "--rule=duplicate", *flags)["findings"])
+
+    def test_each_qualifying_sibling_copy_keeps_its_own_range_and_renames(self):
+        cases = """test('packs orders', () => {
+  const %s = pack();
+  ship(%s);
+});
+test('opens boxes', () => {
+  const %s = open();
+  store(%s);
+});
+"""
+        self.write("cases.ts", cases % (("parcel",) * 4) + cases % (("box",) * 4))
+        args = ("scan", "--min-tokens=23", "--min-lines=4", "--rule=renamed-duplicate")
+        rows = self.report(*args)["findings"]
+        self.assertEqual(len(rows), 2)
+        for i, row in enumerate(rows):
+            self.assertEqual(row["value"], 23)
+            self.assertEqual(row["renames"], [{"original": "parcel", "replacement": "box"}])
+            for key, start in (("original", 1 + i * 4), ("location", 9 + i * 4)):
+                self.assertEqual((row[key]["line"], row[key]["end_line"]), (start, start + 3))
+        self.assertFalse(self.report(*args, "--min-tokens=24")["findings"])
+
     def test_fallback_count_is_stable_when_extracted_in_the_same_file(self):
         def failures(text):
             self.write("parse.ts", text)

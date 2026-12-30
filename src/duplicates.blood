@@ -17,6 +17,7 @@ priv struct Unit {
     path: str,
     family: Language,
     items: Vec<Piece>,
+    boundaries: Vec<u64>,
     preamble: u64 = 0,
 }
 
@@ -41,7 +42,10 @@ priv fn add_unit(mut pool: Corpus, path: str, lang: Language, x: Lexed, cfg: Lim
     }
     let family = if is_web(lang) { Language.JavaScript } else { lang }
     let preamble = if pool.facts.command is .Review && is_web(lang) { import_prefix(x.tokens) } else { 0u64 }
-    pool.units.push(Unit { path: path.clone(), family: family, items: move parts, preamble: preamble })
+    pool.units.push(Unit {
+        path: path.clone(), family: family, items: move parts, preamble: preamble,
+        boundaries: copy_boundaries(x.tokens, lang),
+    })
 }
 
 @derive(Copy)
@@ -79,6 +83,7 @@ priv struct Alignment {
     y: u64,
     left: u64,
     cap: u64,
+    available: u64,
     renamed: bool,
 }
 
@@ -89,10 +94,9 @@ priv struct Span { start: u64, n: u64 }
 // use can follow an earlier occurrence outside this block. When a greedy
 // extension to the left introduced a conflict, trim only that extra prefix.
 priv fn common_right(a: Unit, b: Unit, r: Alignment) -> Span {
-    let available = std.num.min(a.items.len() - r.x, b.items.len() - r.y)
     let start: u64 = 0
     let k: u64 = 0
-    while k < available && k - start < r.cap {
+    while k < r.available && k - start < r.cap {
         let p = a.items[r.x + k]
         let q = b.items[r.y + k]
         if code(p, r.renamed) != code(q, r.renamed) { break }
@@ -127,7 +131,7 @@ priv fn required_span(u: Unit, start: u64, bound: u64, cfg: Limits) -> u64 {
 }
 
 priv fn possible(a: Unit, b: Unit, r: Alignment, cfg: Limits) -> bool {
-    let bound = std.num.min(r.cap, std.num.min(a.items.len() - r.x, b.items.len() - r.y))
+    let bound = std.num.min(r.cap, r.available)
     if !fits(a, r.x, bound, cfg) || !fits(b, r.y, bound, cfg) { return false }
     if bound < 128 { return true }
     let n = std.num.max(required_span(a, r.x, bound, cfg), required_span(b, r.y, bound, cfg))
@@ -140,16 +144,19 @@ priv fn possible(a: Unit, b: Unit, r: Alignment, cfg: Limits) -> bool {
 
 // Candidates come from a rolling fingerprint, never the final equality test.
 // Extend in both directions and prevent self-overlap within the same file.
-priv fn extend(units: Vec<Unit>, a: Anchor, b: Anchor, used: u64, cfg: Limits, renamed: bool) -> Option<Region> {
+priv fn extend(units: Vec<Unit>, a: Seed, b: Seed, used: u64, cfg: Limits, renamed: bool) -> Option<Region> {
     let first = units[a.file]
     let second = units[b.file]
     if first.family != second.family { return .None }
     let cap = if a.file == b.file { b.pos - a.pos } else { std.u64.MAX }
     if cap < cfg.min_tokens { return .None }
     let stride = std.num.max(1u64, cfg.min_tokens / 2)
-    let limit = std.num.min(stride - 1, std.num.min(a.pos, b.pos - used))
+    let limit = std.num.min(stride - 1, std.num.min(a.pos - a.first, b.pos - used))
     let left = common_left(first, a.pos, second, b.pos, limit, renamed)
-    let r = Alignment { x: a.pos - left, y: b.pos - left, cap: cap, left: left, renamed: renamed }
+    let r = Alignment {
+        x: a.pos - left, y: b.pos - left, cap: cap, left: left, renamed: renamed,
+        available: left + std.num.min(a.end - a.pos, b.end - b.pos),
+    }
     if !possible(first, second, r, cfg) { return .None }
     let span = common_right(first, second, r)
     let x = r.x + span.start
@@ -273,6 +280,22 @@ test "same-file copies never report a region overlapping itself" {
     assert rows[0].value == 10
     assert rows[0].location.line == 3
     assert compare_samples("a();\na();\na();", "", .JavaScript, 9).is_empty()
+}
+
+test "native test boundaries keep attributes and titles out of the previous case" {
+    let cases = "test \"first\" {\n assert read()\n}\ntest \"second\" {\n assert save()\n}"
+    assert copy_samples(cases, .Blood, cases, .Blood, 12).is_empty()
+    let rust = "#[test]\nfn first() { run(); }\n#[test]\nfn next() { finish(); }"
+    assert copy_samples(rust, .Rust, rust, .Rust, 16).is_empty()
+    let rows = copy_samples(rust, .Rust, rust, .Rust, 14)
+    assert rows.len() == 2 && rows[0].value == 14
+    assert rows[0].location.end_line == 2 && rows[1].location.line == 3
+}
+
+test "ordinary member calls are not test boundaries" {
+    let calls = "pattern.test('first');\npattern.test('second');"
+    let rows = compare_samples(calls, calls, .JavaScript, 14)
+    assert rows.len() == 1 && rows[0].value == 14
 }
 
 test "comments and empty lines cannot fulfill the minimum code-line count" {
