@@ -37,18 +37,83 @@ priv fn star_name(t: Vec<Token>, i: u64) -> str {
     if star_export(t, i) { "* as ${t[i + 2].text}" } else { "*" }
 }
 
+// A return annotation runs from the parameter list to the body or arrow.
+// Object values and conditional expressions also use colons.
+priv fn return_types(t: Vec<Token>, lang: Language, scopes: Vec<Scope>) -> Map<u64, u64> {
+    let ends: Map<u64, u64> = Map.new()
+    if !(lang is .TypeScript) { return ends }
+    for s in scopes {
+        let start = after_group(t, s.params_at)
+        if word(t, start) == ":" { ends.insert(start, s.first - 1) }
+    }
+    ends
+}
+
+priv fn annotation_end(t: Vec<Token>, start: u64) -> u64 {
+    let i = start + 1
+    while i < t.len() {
+        match t[i].text {
+            "=" | ";" | "," | ")" | "}" => break,
+            "<" => {
+                let next = after_generics(t, i)
+                if next > i { i = next; continue }
+            },
+            _ => {},
+        }
+        if new_expression(t, start + 1, i) { break }
+        i = after_group(t, i)
+    }
+    i
+}
+
+priv fn class_field(t: Vec<Token>, name: u64) -> bool {
+    if before(t, name) != "{" && before(t, name) != ";" { return false }
+    let i = name
+    while i > 0 && name - i < 256 {
+        i = previous_group(t, i - 1)
+        if word(t, i) != "{" { continue }
+        return before(t, i) == "class" || (i >= 2 && t[i - 2].text == "class")
+    }
+    false
+}
+
+priv fn colon_type_end(t: Vec<Token>, i: u64, returns: Map<u64, u64>) -> u64 {
+    if (try returns.get(i)) is .Ok(end) { return end }
+    let name = if i >= 2 && before(t, i) == "?" { i - 2 } else { i - 1 }
+    if !identifier_at(t, name) { return i }
+    if t[name].previous == std.u32.MAX || typed_binding(t, name) || class_field(t, name) {
+        return annotation_end(t, i)
+    }
+    i
+}
+
+// Visit the imports inside erased syntax without adding runtime edges.
+priv fn import_type_end(t: Vec<Token>, i: u64, returns: Map<u64, u64>) -> u64 {
+    match t[i].text {
+        ":" if i > 0 => colon_type_end(t, i, returns),
+        "type" if identifier_at(t, i + 1) => {
+            let eq = after_generics(t, i + 2)
+            if word(t, eq) == "=" { return annotation_end(t, eq) }
+            i
+        },
+        "interface" | "<" => skip_type(t, i),
+        _ => i,
+    }
+}
+
 // Recognize explicit "type Result = import(...).T", "type API = typeof
 // import(...)" and "import type API = require(...)" declarations.
 priv fn type_load(t: Vec<Token>, i: u64) -> bool {
     let start = i
     if before(t, start) == "typeof" { start -= 1 }
+    if t[i].text == "import" && (before(t, start) == "as" || before(t, start) == "satisfies") { return true }
     if start < 3 || before(t, start) != "=" { return false }
     if t[start - 3].text != "type" || !identifier_at(t, start - 2) { return false }
     t[i].text == "import" || before(t, start - 3) == "import"
 }
 
-priv fn load_info(t: Vec<Token>, i: u64) -> ImportInfo {
-    let erased = type_load(t, i)
+priv fn load_info(t: Vec<Token>, i: u64, in_type: bool) -> ImportInfo {
+    let erased = (in_type && t[i].text == "import") || type_load(t, i)
     let end = after_group(t, i + 1)
     let dynamic = t[i].text == "import" && !erased
     if !dynamic && word(t, end) == "." && identifier_at(t, end + 1) {
@@ -91,8 +156,8 @@ priv fn import_header(t: Vec<Token>, i: u64, end: u64, mut info: ImportInfo) -> 
     start
 }
 
-priv fn web_import_info(t: Vec<Token>, i: u64) -> ImportInfo {
-    if word(t, i + 1) == "(" { return load_info(t, i) }
+priv fn web_import_info(t: Vec<Token>, i: u64, in_type: bool) -> ImportInfo {
+    if word(t, i + 1) == "(" { return load_info(t, i, in_type) }
     let end = import_end(t, i)
     let info = ImportInfo {}
     let start = import_header(t, i, end, mut info)

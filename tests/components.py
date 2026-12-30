@@ -297,6 +297,36 @@ class Components(unittest.TestCase):
         self.assertTrue(edges[1]["dynamic"] and edges[2]["dynamic"])
         self.assertTrue(all(link["kind"] == "value" for link in edges))
 
+    def test_inline_import_types_do_not_close_a_runtime_cycle(self):
+        self.write("b.ts", "import './a'; export interface Value { id: number }")
+        types = """export interface Record {
+  value: import('./b').Value;
+  choices?: ReadonlyArray<import('./b').Value>;
+  source: typeof import('./b');
+}
+type Pair = { left: import('./b').Value };
+let item: import('./b').Value;
+function copy(x: import('./b').Value): import('./b').Value { return x; }
+class Box { value: import('./b').Value; }
+const cast = source as import('./b').Value;
+const checked = source satisfies import('./b').Value;
+"""
+        self.write("a.ts", types)
+        cycle, = self.report("coupling")["findings"]
+        self.assertFalse(cycle["runtime_cycle"])
+        links = [e for e in cycle["edges"] if e["from"] == "a.ts"]
+        self.assertEqual([e["names"] for e in links], [["Value"], ["Value"], ["*"]] + [["Value"]] * 7)
+        self.assertTrue(all(e["kind"] == "type-only" and not e["dynamic"] for e in links))
+        for expr in ("import('./b')", "({ value: import('./b') })", "ready ? cached() : import('./b')",
+                     "typeof import('./b')", "import('./b').then(use)", "x as unknown || import('./b')"):
+            self.write("a.ts", types + "export const load = () => " + expr + ";")
+            cycle, = self.report("coupling")["findings"]
+            self.assertTrue(cycle["runtime_cycle"], expr)
+            edge = [e for e in cycle["edges"] if e["from"] == "a.ts"][-1]
+            self.assertEqual((edge["kind"], edge["dynamic"]), ("value", True))
+        self.write("a.ts", "type Amount = number\nuse(import('./b'))")
+        self.assertTrue(self.report("coupling")["findings"][0]["runtime_cycle"])
+
     def test_explicit_type_queries_and_value_require_properties(self):
         self.write("a.ts", "import type Mod = require('./b');\n"
                            "type Item = import('./b').Item;\n"
