@@ -248,9 +248,10 @@ priv fn literal_first(t: Vec<Token>, i: u64, literal: u64) -> Option<Condition> 
 }
 
 priv fn simple_condition(t: Vec<Token>, i: u64, numbers: Map<u64, u64> = Map.new()) -> Option<Condition> {
-    if i == 0 { return .None }
-    let left = numbers.get(i - 1) ?? i - 1
-    if t[left].kind is .Literal && identifier_at(t, i + 1) { return literal_first(t, i, left) }
+    if i > 0 && identifier_at(t, i + 1) {
+        let left = numbers.get(i - 1) ?? i - 1
+        if t[left].kind is .Literal { return literal_first(t, i, left) }
+    }
     let .Some(name) = comparison_name(t, i) else { return .None }
     let k = if word(t, i + 1) == "-" { i + 2 } else { i + 1 }
     let literal = numbers.get(i + 1) ?? k

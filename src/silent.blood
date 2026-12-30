@@ -224,15 +224,16 @@ priv fn local_calls(t: Vec<Token>, locals: LocalFunctions) -> LocalCalls {
     calls
 }
 
-priv fn signal_initializer(t: Vec<Token>, first: u64) -> u64 {
+priv fn signal_initializer(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
+    if first < 3 || end >= t.len() || before(t, first) != "=" { return .None }
+    if !initializer_ends(t, first, end) { return .None }
     let name = first - 2
-    if name >= 2 && t[name].text == "boolean" && before(t, name) == ":" { return name - 2 }
-    constant_function(t, first - 1) ?? name
+    if name >= 2 && t[name].text == "boolean" && before(t, name) == ":" { return .Some(name - 2) }
+    .Some(constant_function(t, first - 1) ?? name)
 }
 
 priv fn value_use(t: Vec<Token>, first: u64, end: u64, calls: LocalCalls) -> Option<HandlerBody> {
-    if first >= 3 && before(t, first) == "=" && initializer_ends(t, first, end) {
-        let name = signal_initializer(t, first)
+    if signal_initializer(t, first, end) is .Some(name) {
         let .Ok(read) = try calls.reads.get(name) else { return .None }
         return .Some(HandlerBody { start: read, end: read + 1 })
     }

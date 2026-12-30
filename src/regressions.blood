@@ -52,6 +52,23 @@ priv fn metric_growth(index: ReviewIndex, a: Finding, b: Finding) -> Insight {
     row
 }
 
+priv fn compare_parse_scope(mut out: Outcome, skip: ParseChange, finding: Insight) {
+    let row = finding.clone()
+    cite(mut row, "before", skip.before, "A parse failure already skipped this iteration.")
+    if skip.expanded {
+        row.reason = "The caller still skips malformed input. The catch scope now includes other work that could fail silently."
+        out.findings.push(move row)
+        return
+    }
+    for i in 0..out.unmatched.len() {
+        let loc = out.unmatched[i].location
+        if row.location.path != loc.path || row.symbol != out.unmatched[i].symbol { continue }
+        if row.location.line < loc.line || row.location.line > loc.end_line { continue }
+        for item in row.evidence { out.unmatched[i].evidence.push(item.clone()) }
+        return
+    }
+}
+
 priv fn prior_findings(keys: Vec<str>) -> Map<str, Vec<u64>> {
     let previous: Map<str, Vec<u64>> = Map.new()
     for i in 0..keys.len() { previous.push_entry(keys[i].clone(), i) }
