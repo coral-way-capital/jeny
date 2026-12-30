@@ -483,6 +483,83 @@ async function read(job) { return await fetch(job).catch(() => true); }"""
             path.write_text(changed)
             self.assertTrue(self.review("--rule=boundary-change")["findings"])
 
+    def test_early_return_preserves_when_the_same_work_runs(self):
+        path = self.write("wait.ts", """export async function drain(remaining, job) {
+  if (remaining > 0) {
+    await Promise.race([job, delay(remaining)]);
+  }
+  finish();
+}""")
+        self.commit()
+        moved = """export async function drain(remaining, job) {
+  await wait(remaining, job);
+  finish();
+}
+async function wait(remaining, job) {
+  if (remaining <= 0) return;
+  await Promise.race([job, delay(remaining)]);
+}"""
+        args = ("--since", "main", "--rule=boundary-change", "--rule=threshold-change",
+                "--fail-on-findings")
+        for code in (moved, moved.replace("return;", "{ return; }"),
+                     moved.replace("return;", "return"), moved.replace("remaining <= 0", "0 >= remaining")):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for op in ("< 0", "> 0", "<= 1"):
+            path.write_text(moved.replace("<= 0", op))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "threshold-change" if op == "<= 1" else "boundary-change")
+            self.assertIn("1" if op == "<= 1" else "0", row["examples"])
+            self.assertIn("guarded", row["reason"])
+        for changed in (moved.replace("delay(", "timeout("), moved.replace("job, delay", "other, delay"),
+                        moved.replace("return;", "throw error;"), moved.replace("return;", "return retry();"),
+                        moved.replace("return;", "{ log(); return; }"), moved.replace("return;", "return; else")):
+            path.write_text(changed)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_early_continue_and_empty_update_retain_their_boundaries(self):
+        original = """export function parse(lines) {
+  for (const parts of lines) {
+    if (parts.length >= 2) { const key = parts[0]; store(key, parts[1]); }
+  }
+}
+export function lookup(index) {
+  if (index >= 0) return search(index);
+  return null;
+}
+export function refresh(missing) {
+  if (missing.length > 0) { changes.push(...missing); }
+}"""
+        path = self.write("parse.ts", original)
+        self.commit()
+        moved = """export function parse(lines) {
+  for (const parts of lines) {
+    if (parts.length < 2) continue;
+    const key = parts[0];
+    store(key, parts[1]);
+  }
+}
+export function lookup(index) {
+  if (index < 0) return null;
+  return search(index);
+}
+export function refresh(missing) {
+  if (missing.length === 0) return;
+  changes.push(...missing);
+}"""
+        args = ("--since", "main", "--rule=boundary-change", "--fail-on-findings")
+        for code in (moved, moved.replace("continue;", "{ continue; }")):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for source, replacement, value in (("< 2", "<= 2", 2), ("< 0", "<= 0", 0), ("=== 0", "< 0", 0)):
+            path.write_text(moved.replace(source, replacement))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn(f"= {value},", row["reason"])
+        for changed in (moved.replace("store(key", "log(); store(key"), moved.replace("null", "false"),
+                        moved.replace("continue;", "break;"), moved.replace("...missing", "missing")):
+            path.write_text(changed)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
     def test_extracted_list_renderer_preserves_the_guarded_output(self):
         path = self.write("display.ts", """export function display(rows, columns) {
   const lines = ["Page"];

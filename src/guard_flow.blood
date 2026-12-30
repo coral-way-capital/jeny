@@ -5,6 +5,7 @@ namespace jeny
 priv struct GuardFlow {
     action: str = "",
     inverse: bool = false,
+    work: Option<u64> = .None,
     list: Option<ListGuard> = .None,
     return_tail: Option<u64> = .None,
 }
@@ -64,20 +65,26 @@ priv fn early_action(t: Vec<Token>, start: u64) -> GuardFlow {
     GuardFlow { action: branch_action(t, next + 1, value), inverse: true }
 }
 
-priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64) -> GuardFlow {
+priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> GuardFlow {
     let first = start
     let end = limit
     while first > 0 && word(t, end) == ")" && t[end].mate == first - 1 {
         first -= 1
         end += 1
     }
-    if before(t, first) == "if" { return early_action(t, end) }
+    if before(t, first) == "if" {
+        let flow = early_action(t, end)
+        if end < body_end { guarded_work(mut flow, t, end, body_end) }
+        return flow
+    }
     if word(t, end) != "&&" { return GuardFlow {} }
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
 
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
-    if a.flow.inverse == b.flow.inverse || a.flow.list != b.flow.list { return false }
+    if a.flow.inverse == b.flow.inverse { return false }
+    if a.flow.work.is_some() && a.flow.work == b.flow.work { return true }
+    if a.flow.list != b.flow.list { return false }
     if a.flow.return_tail.is_some() && a.flow.return_tail == b.flow.return_tail { return true }
     !a.flow.action.is_empty() && a.flow.action == b.flow.action
 }
@@ -96,12 +103,16 @@ priv fn same_boundary(a: Condition, b: Condition) -> bool {
     same_inverted_boundary(a, b)
 }
 
+priv fn zero_length_test(positive: Condition, empty: Condition) -> bool {
+    positive.operator == ">" && (empty.operator == "===" || empty.operator == "==") &&
+        positive.operand.ends_with(".length") && empty.operand.ends_with(".length")
+}
+
 priv fn same_inverted_boundary(a: Condition, b: Condition) -> bool {
+    if a.operator == complementary_operator(b.operator) { return true }
     // A list length cannot be negative, so zero also covers length <= 0.
-    if a.flow.list.is_some() && a.value == 0 && a.operator == ">" {
-        return b.operator == "===" || b.operator == "==" || b.operator == "<="
-    }
-    a.operator == complementary_operator(b.operator)
+    if a.value != 0 || (a.flow.list.is_none() && a.flow.work.is_none()) { return false }
+    zero_length_test(a, b) || zero_length_test(b, a)
 }
 
 // The companion check and the ordered output must both survive extraction.
@@ -296,6 +307,7 @@ priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u
         list.digest = digest
         flow.action = name.clone()
         flow.return_tail = list_tail(t, guard, after_group(t, start), limit, name)
+        if tests.len() == 1 { flow.work = work_tokens(t, start + 1, t[start].mate, after_group(t, start)) }
     }
     for i in 0..tests.len() {
         if tests.len() == 2 { list.peer = tests[1 - i].operand.clone() }

@@ -688,6 +688,9 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
+  In JavaScript and TypeScript, a positive `if` can become an early
+  `return` or `continue` followed by the same statements. Review compares
+  when that work runs, including at zero for an empty list.
   For a negated validator such as `if (!valid(items))`, review follows
   comparisons returned directly or in a boolean expression. It applies
   the caller's negation and cites that call when a boundary changes.

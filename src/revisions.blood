@@ -155,6 +155,7 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
     let .Some(c) = simple_condition(t, i) else { return }
     let row = c.clone()
+    row.flow = guard_flow(t, row.start, row.end, if is_web(rev.family) { limit } else { 0 })
     if is_web(rev.family) {
         row.link = logical_link(t, row)
         row.predicate = returned_test(t, rev.result_shape.start, limit, row)

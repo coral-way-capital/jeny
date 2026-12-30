@@ -77,6 +77,14 @@ priv fn operation_separator(t: Vec<Token>, i: u64) -> bool {
     t[i].text == "," && (word(t, i + 1) == ")" || word(t, i + 1) == "}")
 }
 
+priv fn exact_operation(t: Vec<Token>, start: u64, stop: u64, kind: str) -> u64 {
+    let exact = std.hash.wyhash(kind, 0)
+    for k in start..stop {
+        if !operation_separator(t, k) { exact = std.hash.wyhash(t[k].text, exact) }
+    }
+    exact
+}
+
 priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
     let signature: u64 = 0
     let j = start
