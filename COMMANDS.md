@@ -321,9 +321,11 @@ the following measurements.
 
 When a catch sets a boolean flag and the function immediately returns it,
 Jeny can cite a same-file `if` or ternary that checks the call directly or
-tests the first use of a local initialized from it. A wrapper can also
-return the flag in a plain object, such as `{failed}`, for a caller to
-check with `if (result.failed)`. The warning stays visible. JSON marks the
+tests the first use of a local initialized from it. Jeny follows up to
+two wrappers that return the flag in a plain object. A caller can check
+`result.failed` or destructure the property into a local constant. For
+a flag set to `true` on failure, `if (result.failed || blocked)` also
+selects the branch on failure. The warning stays visible. JSON marks the
 finding with `"confidence":"low"` when every known use checks the flag.
 A discarded result, a write before the check or an unresolved consumer
 keeps ordinary confidence. Look for `caller branch` in `evidence`.

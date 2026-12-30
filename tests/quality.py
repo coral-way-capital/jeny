@@ -174,6 +174,81 @@ export function route() {
             escaped = self.signal_report(wrapper + caller + f"other({name});")
             self.assertNotIn("confidence", escaped)
 
+    def test_failure_flag_survives_a_second_property_transfer(self):
+        source = """function read() {
+  const failed = attempt();
+  return { failed, value: 1 };
+}
+async function relay() {
+  const result = read();
+  return { failed: result.failed };
+}
+export async function route() {
+  const status = await relay();
+  if (status.failed) retry();
+}
+"""
+        for code in (source, source.replace("failed:", "bad:").replace("status.failed", "status.bad"),
+                     source.replace("const result", "const { failed }").replace("failed: result.failed", "failed"),
+                     source.replace("status.failed", "status.failed || blocked")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 16)
+            for name in ("attempt", "read", "relay"):
+                self.assertIn(name, evidence["detail"])
+        for work in ("result.failed = false;", "const alias = result; alias.failed = false;",
+                     "consume(result);", "if (cached) return cached;"):
+            row = self.signal_report(source.replace("return { failed:", work + " return { failed:"))
+            self.assertNotIn("confidence", row)
+            self.assertNotIn("evidence", row)
+        for use in ("relay();", "subscribe(relay);", "read();"):
+            row = self.signal_report(source + use)
+            self.assertNotIn("confidence", row)
+            self.assertIn("Other calls", row["evidence"][0]["detail"])
+
+    def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
+        source = """async function run() { return { failed: attempt(), id: 1 }; }
+export async function route() {
+  const { failed } = await run();
+  if (failed) retry();
+}
+"""
+        for code in (source, source.replace("{ failed }", "{ id, failed: bad }").replace("(failed)", "(bad)"),
+                     source.replace("const { failed } = await run();", "const obj = await run(); const { failed } = obj;")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 9)
+        for code in (source.replace("const { failed }", "let { failed }").replace("if (", "failed = false; if ("),
+                     source.replace("{ failed }", "{ other: failed }"),
+                     source.replace("{ failed }", "{ failed = true }"),
+                     source.replace("if (", "use(failed); if ("), source.replace("retry();", "retry(); use(failed);"),
+                     source.replace("if (failed) retry();", "{ const failed = true; if (failed) retry(); }"),
+                     source.replace("await run()", "run()")):
+            self.assertNotIn("confidence", self.signal_report(code))
+
+    def test_forwarded_flag_must_determine_the_short_circuit_branch(self):
+        source = """function run() { return { failed: attempt() }; }
+export function route(blocked) {
+  const result = run();
+  if (%s) retry();
+}
+"""
+        for test in ("result.failed || blocked", "(result.failed) || blocked", "result.failed || ready && blocked"):
+            row = self.signal_report(source % test)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 9)
+        for test in ("blocked || result.failed", "result.failed && blocked", "!result.failed || blocked",
+                     "result.failed || blocked ? a : b", "(result.failed || blocked) && ready",
+                     "read(result.failed || blocked)"):
+            row = self.signal_report(source % test)
+            self.assertNotIn("confidence", row, test)
+            self.assertNotIn("evidence", row, test)
+        self.write("worker.ts", "function attempt() { let ok = true; try { load(); } "
+                   "catch { ok = false; } return ok; }\n" + source % "result.failed || blocked")
+        row, = self.report("scan", "--rule", "silent-failure")["findings"]
+        self.assertNotIn("confidence", row)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)

@@ -174,8 +174,22 @@ priv fn boolean_test(t: Vec<Token>, op: u64) -> bool {
     }
 }
 
-// Only the entire condition counts. A call argument or the last term of
-// a larger expression need not determine the selected branch.
+// A true left operand of || selects the branch without evaluating the
+// rest. Require the whole disjunction to be the condition of the if.
+priv fn leading_flag(t: Vec<Token>, value: HandlerBody) -> Option<u64> {
+    let start = value.start
+    let stop = value.end
+    enclosing_parentheses(t, mut start, mut stop)
+    if word(t, stop) != "||" || before(t, start) != "(" { return .None }
+    let first = start - 1
+    let end = after_group(t, first)
+    let term = end - 1
+    if !logical_term(t, mut start, mut term, value.start) || term != stop { return .None }
+    enclosing_parentheses(t, mut first, mut end)
+    if before(t, first) != "if" { return .None }
+    .Some(t[first - 1].line)
+}
+
 priv fn direct_value_start(token: str) -> bool {
     match token {
         "" | "return" | "=>" | "=" | "(" | "[" | "{" | "," | ";" | ":" | "?" => true,
@@ -228,6 +242,7 @@ priv fn signal_initializer(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     if first < 3 || end >= t.len() || before(t, first) != "=" { return .None }
     if !initializer_ends(t, first, end) { return .None }
     let name = first - 2
+    if t[name].text == "}" { return .None }
     if name >= 2 && t[name].text == "boolean" && before(t, name) == ":" { return .Some(name - 2) }
     .Some(constant_function(t, first - 1) ?? name)
 }
@@ -273,54 +288,94 @@ priv fn returned_property(t: Vec<Token>, s: Scope, value: HandlerBody) -> str {
     signal_property(t, obj.start, value)
 }
 
+@derive(Copy)
+priv struct FailureSignal {
+    finding: u64,
+    positive: bool,
+}
+
 priv struct FlagBranch {
+    positive: bool,
     line: u64 = 0,
     via: str = "",
     unchecked: bool = false,
 }
 
-priv fn property_branch(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Option<u64> {
+priv fn property_values(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Vec<HandlerBody> {
     let first = use_at.start
     let end = use_at.end
-    // await load().flag reads the property on the promise.
     enclosing_parentheses(t, mut first, mut end)
-    if word(t, first) == "await" { return .None }
-    if word(t, end) != "." && word(t, end) != "?." { return .None }
-    if word(t, end + 1) != field { return .None }
-    let .Some(value) = value_use(t, first, end + 2, calls) else { return .None }
+    if object_pattern(t, first, end) is .Some(open) {
+        let values: Vec<HandlerBody> = []
+        for binding in object_locals(t, open, end) {
+            if !binding.certain || binding.field != field { continue }
+            for i in binding.uses { values.push(HandlerBody { start: i, end: i + 1 }) }
+        }
+        return values
+    }
+    // await load().flag reads the property on the promise.
+    if word(t, first) == "await" { return [] }
+    if word(t, end) != "." && word(t, end) != "?." { return [] }
+    if word(t, end + 1) != field { return [] }
+    let .Some(value) = value_use(t, first, end + 2, calls) else { return [] }
+    [value]
+}
+
+priv fn checked_flag(t: Vec<Token>, value: HandlerBody, positive: bool) -> Option<u64> {
+    if positive && leading_flag(t, value) is .Some(line) { return .Some(line) }
     signal_branch(t, value.start, value.end)
 }
 
-priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody) {
+priv fn flag_path(via: str, owner: str, field: str) -> str {
+    let prefix = if via.is_empty() { " through" } else { "${via} and" }
+    "${prefix} ${owner}().${field}"
+}
+
+// Only follow a second transfer when this exact value is returned in a
+// plain object. Bound the walk even if wrappers call one another.
+priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, via: str = "") {
     let cursor: u64 = 0
     let owner = handler_scope(scopes, mut cursor, value.start)
     let .Some(sites) = calls.sites.get_view(owner) else { branch.unchecked = true; return }
     let field = returned_property(t, scopes[owner], value)
     if field.is_empty() { branch.unchecked = true; return }
     if calls.escaped.contains(owner) { branch.unchecked = true }
+    let path = flag_path(via, scopes[owner].name, field)
     for i in sites {
         let .Some(obj) = result_use(t, i, scopes[owner], calls) else { branch.unchecked = true; continue }
-        if property_branch(t, obj, field, calls) is .Some(line) {
-            branch.line = line
-            branch.via = " through ${scopes[owner].name}().${field}"
-        } else { branch.unchecked = true }
+        let values = property_values(t, obj, field, calls)
+        if values.is_empty() { branch.unchecked = true }
+        for use_at in values {
+            if checked_flag(t, use_at, branch.positive) is .Some(line) {
+                branch.line = line
+                branch.via = path.clone()
+            } else if via.is_empty() {
+                check_property(mut branch, t, scopes, calls, use_at, path)
+            } else { branch.unchecked = true }
+        }
     }
 }
 
-priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<u64>>, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls) {
+priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, scope: u64, positive: bool) -> FlagBranch {
+    let branch = FlagBranch { positive: positive, unchecked: calls.escaped.contains(scope) }
+    let .Some(sites) = calls.sites.get_view(scope) else { return branch }
+    for i in sites {
+        let .Some(value) = result_use(t, i, scopes[scope], calls) else { branch.unchecked = true; continue }
+        if signal_branch(t, value.start, value.end) is .Some(line) {
+            branch.line = line
+            branch.via = ""
+        } else { check_property(mut branch, t, scopes, calls, value) }
+    }
+    branch
+}
+
+priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<FailureSignal>>, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls) {
     for scope in signals.keys_view() {
-        let .Some(sites) = calls.sites.get_view(scope) else { continue }
-        let branch = FlagBranch { unchecked: calls.escaped.contains(scope) }
-        for i in sites {
-            let .Some(value) = result_use(t, i, scopes[scope], calls) else { branch.unchecked = true; continue }
-            if signal_branch(t, value.start, value.end) is .Some(line) {
-                branch.line = line
-                branch.via = ""
-            } else { check_property(mut branch, t, scopes, calls, value) }
+        let .Some(items) = signals.get_view(scope) else { continue }
+        for item in items {
+            let branch = signal_branches(t, scopes, calls, scope, item.positive)
+            if branch.line > 0 { cite_branch(mut rows[item.finding], branch) }
         }
-        if branch.line == 0 { continue }
-        let .Some(ids) = signals.get_view(scope) else { continue }
-        for id in ids { cite_branch(mut rows[id], branch) }
     }
 }
 
@@ -334,7 +389,7 @@ priv fn cite_branch(mut row: Finding, branch: FlagBranch) {
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
-    let signals: Map<u64, Vec<u64>> = Map.new()
+    let signals: Map<u64, Vec<FailureSignal>> = Map.new()
     let parsers: Vec<ParseSite> = []
     for i in 0..t.len() {
         let kind = failure_kind(t, i, lang, scopes, locals)
@@ -343,7 +398,9 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
         }
         if kind.is_empty() { continue }
         let scope = handler_scope(scopes, mut cursor, i)
-        if returned_signal(t, i, kind) { signals.push_entry(scope, report.findings.len()) }
+        if returned_signal(t, i, kind) {
+            signals.push_entry(scope, FailureSignal { finding: report.findings.len(), positive: kind == "fallback true" })
+        }
         if facts.command is .Review && is_web(lang) {
             let site = catch_identity(t, i, kind, scopes, locals)
             facts.review.catches.insert(report.findings.len(), site)
