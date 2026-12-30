@@ -77,11 +77,24 @@ priv fn header_start(t: Vec<Token>, head: u64) -> u64 {
     i
 }
 
-priv fn callback_digest(t: Vec<Token>, start: u64, s: Scope) -> Option<u64> {
-    if s.name != "<anonymous>" {
-        if start < 3 || before(t, start) != ":" || t[start - 2].text != s.name { return .None }
-        if t[start - 3].text != "{" && t[start - 3].text != "," { return .None }
+priv fn callback_property(t: Vec<Token>, start: u64, s: Scope) -> bool {
+    if before(t, start) == ":" {
+        if start < 3 || t[start - 2].text != s.name { return false }
+        return t[start - 3].text == "{" || t[start - 3].text == ","
     }
+    // Method shorthand in an object literal also defines a property.
+    // Keep declarations and class methods outside these groups.
+    if t[s.head].text != s.name { return false }
+    if before(t, start) == "," { return true }
+    if before(t, start) != "{" { return false }
+    match before(t, start - 1) {
+        "(" | "," | "[" | "=" | "return" | ":" | "?" => true,
+        _ => false,
+    }
+}
+
+priv fn callback_digest(t: Vec<Token>, start: u64, s: Scope) -> Option<u64> {
+    if s.name != "<anonymous>" && !callback_property(t, start, s) { return .None }
     let digest: u64 = 0
     for i in start..s.last + 1 { digest = std.hash.wyhash(t[i].text, digest) }
     .Some(digest)

@@ -193,6 +193,20 @@ class GitReview(unittest.TestCase):
             self.assertCountEqual([row["symbol"] for row in rows], names)
             self.assertTrue(all("Ambiguous name" in row["reason"] for row in rows))
 
+    def test_repeated_object_methods_are_callbacks_but_declarations_remain_ambiguous(self):
+        callback = "submit({ done() { save(1); }, async fail(e) { await recover(e); } });\n"
+        original = "export function run() {\n" + callback * 2 + "return 0;\n}"
+        path = self.write("callbacks.ts", original)
+        other = self.write("ordinary.js", "function same() {}\n" * 2 + "export const tag = 0;\n")
+        self.commit()
+        gate = "--fail-on-unmatched"
+        path.write_text(original.replace("return 0", "return 1"))
+        self.assertEqual(self.review(gate)["summary"]["unmatched"], 0)
+        path.write_text(original.replace("save(1)", "save(2)", 1))
+        other.write_text(other.read_text().replace("tag = 0", "tag = 1"))
+        rows = self.review(gate, code=1)["unmatched"]
+        self.assertCountEqual([row["symbol"] for row in rows], ["run.done", "same"])
+
     def test_initial_commit_and_clean_tree(self):
         self.assertFalse(self.changes(self.review("--fail-on-findings")))
         self.review("--last", code=2)
