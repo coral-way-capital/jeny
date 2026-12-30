@@ -53,7 +53,7 @@ priv fn generated_header(source: str) -> bool {
 }
 
 // Iterative walk, sorted once for reproducible clone attribution and JSON.
-priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str> needs { std.sys.Fs } {
+priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let files: Vec<str> = []
     let .Ok(st) = try std.sys.Fs.lstat(opts.root) else {
         warn(mut report, opts.root, "Cannot access scan path.")
@@ -72,14 +72,26 @@ priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str
         warn(mut report, opts.root, "Expected a directory or a regular file. Symlinks are skipped.")
         return files
     }
-    facts.config = read_project(opts.root, mut report)
-    if !(opts.command is .Review) { facts.inherited = inherited_allowlist(opts.root, mut report) }
-    if !report.warnings.is_empty() { return files }
-    for pattern in opts.excludes { facts.config.ignore.push(pattern.clone()) }
-    walk(opts.root, facts.config.ignore, mut report)
+    directory_files(opts, mut report, mut facts)
 }
 
-priv fn walk(root: str, patterns: Vec<str>, mut report: Report) -> Vec<str> needs { std.sys.Fs } {
+priv fn directory_files(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    facts.config = read_project(opts.root, mut report)
+    if !(opts.command is .Review) { facts.inherited = inherited_allowlist(opts.root, mut report) }
+    if !report.warnings.is_empty() { return [] }
+    for pattern in opts.excludes { facts.config.ignore.push(pattern.clone()) }
+    let ignored: Set<str> = Set.new()
+    if opts.git.respect_ignores {
+        match try git_ignored_paths(opts.root) {
+            .Err(issue) => { warn(mut report, opts.root, issue.message); return [] },
+            .Ok(paths) => ignored = move paths,
+        }
+        if ignored.contains(".") { return [] }
+    }
+    walk(opts.root, facts.config.ignore, ignored, mut report)
+}
+
+priv fn walk(root: str, patterns: Vec<str>, ignored: Set<str>, mut report: Report) -> Vec<str> needs { std.sys.Fs } {
     let files: Vec<str> = []
     let pending: Vec<str> = [""]
     while !pending.is_empty() {
@@ -91,7 +103,7 @@ priv fn walk(root: str, patterns: Vec<str>, mut report: Report) -> Vec<str> need
         }
         for e in entries {
             let path = std.path.join(rel, e.name)
-            if default_skip(e.name) || excluded(e.name, path, patterns) { continue }
+            if default_skip(e.name) || ignored.contains_str(path) || excluded(e.name, path, patterns) { continue }
             if e.kind is .Dir { pending.push(move path) }
             else if e.kind is .File && should_scan(e.name) {
                 files.push(move path)
@@ -236,7 +248,7 @@ priv fn start_corpus(report: Report, opts: Options) -> Corpus {
     Corpus { renamed: report.checks.renamed, facts: move facts }
 }
 
-priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
+priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let report = empty_report(opts)
     let corpus = start_corpus(report, opts)
     let paths = discover(opts, mut report, mut corpus.facts)

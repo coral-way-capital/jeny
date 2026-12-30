@@ -419,6 +419,8 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   bypasses directory configuration. Git comparisons use the repository root, combine
   exclusions across both snapshots and respect Git ignores when discovering
   untracked files. Ordinary directory scans use Jeny’s own patterns.
+  Add `--respect-gitignore` to a directory scan or `next` to skip untracked
+  files ignored by Git, including local rules in `.git/info/exclude`.
 - The walker skips symlinks, dependency and output folders including
   `node_modules`, `vendor`, `target`, `dist`, `coverage`, `build`,
   `storybook-static` and `.git`, declaration files, `.min.js`, `.min.mjs`

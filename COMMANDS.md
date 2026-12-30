@@ -241,6 +241,13 @@ Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.
 `--exclude` removes the file from the analysis.
 
+Directory scans use Jeny's exclusions by default. For example,
+`jeny scan . --respect-gitignore` and `jeny next src --respect-gitignore`
+also skip untracked paths ignored by Git, including `.git/info/exclude`,
+applicable `.gitignore` files and global excludes. Tracked files remain
+eligible. This option requires Git and a working tree. A direct file
+argument still bypasses directory exclusions.
+
 `--changed-since REV` selects added or modified sources for `scan`,
 `check`, `metrics` and `improve`. It uses the same local merge base as
 `review --since`. A path argument restricts the changed set. Paths are

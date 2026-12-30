@@ -35,6 +35,7 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --respect-gitignore             Skip Git-ignored untracked paths in directory scans
   --changed-since REV             Limit scan, check, improve or metrics to changed paths
   --rule NAME                     Show a rule (repeatable)
   --path PREFIX|GLOB              Limit displayed paths without hiding context (repeatable)
@@ -219,6 +220,7 @@ priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) ->
 
 priv fn mode_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
     match arg {
+        "--respect-gitignore" if !(opts.command is .Review | .Verify) => opts.git.respect_ignores = true,
         "--exact-ref" => opts.git.exact = true,
         "--staged" => return git_choice(mut opts.git, .Staged),
         "--last" => return git_choice(mut opts.git, .Last),

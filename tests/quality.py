@@ -123,6 +123,35 @@ read().catch(() => {});
         self.assertEqual(self.report("fix",*flags,"--preview")["results"],[])
         self.assertEqual(self.report("scan","cache/f.ts",code=2)["summary"]["files"],1)
 
+    def test_git_excludes_are_opt_in_and_keep_tracked_paths(self):
+        self.run_cmd("git", "init", "-q")
+        self.write("src/scratch/keep.ts", "export const tracked = 1")
+        self.commit()
+        self.write(".git/info/exclude", "/src/scratch/\n/src/cache/\n*.local.ts\n!keep.local.ts\n")
+        self.write("src/.gitignore", "temp.js\n")
+        self.write("src/keep.local.ts", "export const live = 1")
+        self.write("src/ordinary.ts", "export const ordinary = 1")
+        self.write(".jenyignore", "ordinary.ts\n")
+        for path in ("src/scratch/skip.ts", "src/cache/a.ts", "src/test file.local.ts", "src/temp.js"):
+            self.write(path, "export function read() { try { load() } catch { return null } }")
+        self.assertEqual(self.report("scan")["summary"]["files"], 6)
+        self.assertEqual(self.report("next")["available"], 4)
+        flag = "--respect-gitignore"
+        expected = ["src/keep.local.ts", "src/scratch/keep.ts"]
+        for cmd in ("scan", "metrics", "check", "improve", "next"):
+            data = self.report(cmd, flag, "--functions")
+            self.assertEqual([f["path"] for f in data["files"]], expected, cmd)
+            self.assertEqual(data["findings"], [])
+        data = self.report("scan", "src", flag, "--exclude", "ordinary.ts")
+        self.assertEqual([f["path"] for f in data["files"]], expected)
+        self.assertEqual(self.report("scan", "src/temp.js", flag)["summary"]["files"], 1)
+        self.assertEqual(self.report("scan", "src/cache", flag, code=2)["summary"]["files"], 0)
+        self.env["PATH"] = ""
+        self.assertEqual(self.report("scan")["summary"]["files"], 6)
+        missing = self.report("scan", flag, code=2)
+        self.assertIn("Git is required", missing["warnings"][0]["message"])
+        self.assertEqual(missing["summary"]["files"], 0)
+
     def test_config_rejected_before_scanning_or_sending_source(self):
         self.write("x.ts","export const value = 'hidden_from_agent'")
         for doc in ['{"ignor":["x"]}','{"ignore":["/machine"]}','{"ignore":["../x"]}',
