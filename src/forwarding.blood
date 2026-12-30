@@ -2,6 +2,7 @@ namespace jeny
 
 priv struct ForwardedCall {
     spread_into: str = "",
+    return_tail: Option<u64> = .None,
     awaited: bool = false,
     fields: Vec<ParameterPath> = [],
     names: Vec<str> = [],
@@ -154,6 +155,7 @@ priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
         } else { break }
     }
     call.spread_into = spread_destination(t, start, end)
+    call.return_tail = spread_tail(t, start, end)
 }
 
 // On repeated calls only positions with the same value path are
@@ -245,8 +247,11 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
     if peer != list.peer { return }
-    if !helper.asynchronous || call.awaited { target.flow.action = call.spread_into.clone() }
-    target.flow.returns_list = result.direct && result.call == callee
+    if !helper.asynchronous || call.awaited {
+        target.flow.action = call.spread_into.clone()
+        target.flow.return_tail = call.return_tail
+    }
+    if result.direct && result.call == callee { target.flow.return_tail = .Some(0) }
 }
 
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {

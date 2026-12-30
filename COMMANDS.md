@@ -688,9 +688,12 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
-  When a renderer is extracted, a pair of positive length checks can
-  become an early `return []` if either length is zero. Review checks the
-  inputs and the sequence of elements pushed or returned. Spreading an
+  When a renderer is extracted, one or two positive length checks can
+  become an early `return []` when a length is zero. For these list
+  branches Jeny also recognizes bare `rows.length` and `!rows.length`.
+  Review checks the inputs and the sequence of elements pushed or returned.
+  A nonempty list in the empty case can produce a `boundary-change`
+  even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
   The same holds for `lines.push(...(await render(rows, fields)))`.
   Passing the list as a single argument adds one element.

@@ -6,7 +6,7 @@ priv struct GuardFlow {
     action: str = "",
     inverse: bool = false,
     list: Option<ListGuard> = .None,
-    returns_list: bool = false,
+    return_tail: Option<u64> = .None,
 }
 
 priv fn complementary_operator(op: str) -> str {
@@ -78,12 +78,19 @@ priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64) -> GuardFlow {
 
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
     if a.flow.inverse == b.flow.inverse || a.flow.list != b.flow.list { return false }
-    if a.flow.returns_list && b.flow.returns_list { return true }
+    if a.flow.return_tail.is_some() && a.flow.return_tail == b.flow.return_tail { return true }
     !a.flow.action.is_empty() && a.flow.action == b.flow.action
 }
 
+priv fn changed_empty_output(a: Condition, b: Condition) -> bool {
+    let .Some(old) = a.flow.list else { return false }
+    let .Some(new) = b.flow.list else { return false }
+    if old.nonempty || !new.nonempty || old.peer != new.peer { return false }
+    holds(a, 0) == a.flow.inverse && holds(b, 0)
+}
+
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
-    if a.value != b.value { return false }
+    if a.value != b.value || changed_empty_output(a, b) { return false }
     if !inverted_flow(a, b) { return a.operator == b.operator }
     // A list length cannot be negative, so zero also covers length <= 0.
     if a.flow.list.is_some() && a.value == 0 && a.operator == ">" {
@@ -95,8 +102,9 @@ priv fn same_boundary(a: Condition, b: Condition) -> bool {
 // The companion check and the ordered output must both survive extraction.
 @derive(Eq)
 priv struct ListGuard {
-    peer: str,
+    peer: str = "",
     digest: u64,
+    nonempty: bool = false,
 }
 
 priv fn list_push(t: Vec<Token>, i: u64) -> bool {
@@ -115,6 +123,16 @@ priv fn spread_destination(t: Vec<Token>, i: u64, limit: u64) -> str {
     if word(t, end) != "]" || before(t, t[end].mate) != "=" { return "" }
     let .Some(name) = constant_function(t, t[end].mate - 1) else { return "" }
     t[name].text.clone()
+}
+
+// A returned array can append a fixed suffix after the extracted list.
+priv fn spread_tail(t: Vec<Token>, i: u64, end: u64) -> Option<u64> {
+    if i < 3 || before(t, i) != "..." || t[i - 2].text != "[" { return .None }
+    if !returns_value(t, i - 3) { return .None }
+    let close = t[i - 2].mate
+    if end == close { return .Some(0) }
+    if word(t, end) != "," || end >= close { return .None }
+    .Some(element_tokens(t, end + 1, close, 0))
 }
 
 priv fn after_statement(t: Vec<Token>, end: u64) -> u64 {
@@ -166,14 +184,21 @@ priv fn push_receiver(t: Vec<Token>, start: u64) -> Option<str> {
     .None
 }
 
-// A caller may delegate its entire result when the guarded block was the
-// only contribution to a freshly initialized list.
-priv fn whole_list(t: Vec<Token>, guard: u64, next: u64, limit: u64, receiver: str) -> bool {
+priv fn empty_receiver(t: Vec<Token>, guard: u64, receiver: str) -> bool {
     let end = if before(t, guard) == ";" { guard - 1 } else { guard }
     if end < 3 || t[end - 3].text != "=" || t[end - 2].text != "[" || t[end - 1].text != "]" { return false }
     let .Some(name) = constant_function(t, end - 3) else { return false }
-    if t[name].text != receiver || !returns_value(t, next) { return false }
-    word(t, next + 1) == receiver && after_statement(t, next + 2) == limit
+    t[name].text == receiver
+}
+
+// Track any remaining contributions between the guard and the return of
+// a freshly initialized list. A direct delegation has an empty suffix.
+priv fn list_tail(t: Vec<Token>, guard: u64, next: u64, limit: u64, receiver: str) -> Option<u64> {
+    if !empty_receiver(t, guard, receiver) { return .None }
+    let last = if before(t, limit) == ";" { limit - 1 } else { limit }
+    if !returns_value(t, last - 2) || t[last - 1].text != receiver { return .None }
+    if next == last - 2 { return .Some(0) }
+    pushed_elements(t, next, last - 2, receiver, 0)
 }
 
 priv fn list_initializer(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
@@ -205,45 +230,72 @@ priv fn returned_elements(t: Vec<Token>, start: u64, limit: u64) -> Option<u64> 
     pushed_elements(t, next, end - 2, name, list_elements(t, open, 0))
 }
 
-priv fn after_empty_return(t: Vec<Token>, start: u64) -> Option<u64> {
+priv fn list_return(t: Vec<Token>, start: u64, limit: u64) -> Option<ListGuard> {
     let first = if word(t, start) == "{" { start + 1 } else { start }
-    if !returns_value(t, first) || word(t, first + 1) != "[" || word(t, first + 2) != "]" { return .None }
-    let next = after_statement(t, first + 3)
-    if first == start { return .Some(next) }
-    if word(t, next) == "}" { .Some(next + 1) } else { .None }
-}
-
-priv fn list_pair(t: Vec<Token>, a: Condition, b: Condition) -> bool {
-    if a.start < 2 || a.end + 1 != b.start || word(t, b.end) != ")" { return false }
-    if before(t, a.start - 1) != "if" || t[b.end].mate != a.start - 1 { return false }
-    a.operand.ends_with(".length") && b.operand.ends_with(".length")
-}
-
-priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, limit: u64) {
-    if rows.len() < 2 { return }
-    let i = rows.len() - 2
-    if !list_pair(t, rows[i], rows[i + 1]) { return }
-    let start = rows[i + 1].end + 1
-    let inverse = t[rows[i].end].text == "||"
-    let name = ""
-    let digest: u64 = 0
-    let whole = false
-    if inverse {
-        let .Some(next) = after_empty_return(t, start) else { return }
-        let .Some(value) = returned_elements(t, next, limit) else { return }
-        digest = value
-    } else {
-        if t[rows[i].end].text != "&&" { return }
-        let .Some(receiver) = push_receiver(t, start) else { return }
-        name = receiver.clone()
-        whole = whole_list(t, rows[i].start - 2, after_group(t, start), limit, name)
-        let .Some(value) = pushed_elements(t, start + 1, t[start].mate, name, 0) else { return }
-        digest = value
+    if !returns_value(t, first) || word(t, first + 1) != "[" { return .None }
+    let open = first + 1
+    if word(t, open + 1) == "..." { return .None }
+    let next = after_statement(t, after_group(t, open))
+    if first != start {
+        if word(t, next) != "}" { return .None }
+        next += 1
     }
-    for offset in 0..2 {
-        let list = ListGuard { peer: rows[i + 1 - offset].operand.clone(), digest: digest }
-        rows[i + offset].flow = GuardFlow {
-            action: name.clone(), inverse: inverse, list: .Some(move list), returns_list: whole,
-        }
+    let .Some(digest) = returned_elements(t, next, limit) else { return .None }
+    .Some(ListGuard { digest: digest, nonempty: t[open].mate > open + 1 })
+}
+
+// Bare lengths are only interpreted as zero tests for recognized list
+// contributions. Preserve their original spelling for the evidence.
+priv fn length_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    if start >= end { return .None }
+    if t[start].kind is .Literal && comparison(word(t, start + 1)) {
+        return simple_condition(t, start + 1)
+    }
+    let negated = t[start].text == "!"
+    let first = if negated { start + 1 } else { start }
+    let next = input_path_end(t, first, end)
+    if next < first + 3 || before(t, next) != "length" { return .None }
+    if !negated && comparison(word(t, next)) { return simple_condition(t, next) }
+    .Some(Condition {
+        start: start, end: next, operand: tokens_text(t, first, next), line: t[first].line,
+        operator: if negated { "===" } else { ">" }, value: 0, implicit: true,
+    })
+}
+
+priv fn length_tests(t: Vec<Token>, open: u64) -> Vec<Condition> {
+    if word(t, open) != "(" || !paired(t, open) { return [] }
+    let end = t[open].mate
+    let .Some(a) = length_test(t, open + 1, end) else { return [] }
+    if !a.operand.ends_with(".length") { return [] }
+    if a.end == end { return [a.clone()] }
+    if word(t, a.end) != "&&" && word(t, a.end) != "||" { return [] }
+    let .Some(b) = length_test(t, a.end + 1, end) else { return [] }
+    if b.end != end || !b.operand.ends_with(".length") { return [] }
+    [a.clone(), b.clone()]
+}
+
+priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
+    let tests = length_tests(t, guard + 1)
+    if tests.is_empty() { return }
+    let start = t[guard + 1].mate + 1
+    let join = word(t, tests[0].end)
+    let flow = GuardFlow {}
+    let list = ListGuard { digest: 0 }
+    if join != "&&" && list_return(t, start, limit) is .Some(output) {
+        list = output.clone()
+        flow.inverse = true
+    } else {
+        if join == "||" { return }
+        let .Some(name) = push_receiver(t, start) else { return }
+        let .Some(digest) = pushed_elements(t, start + 1, t[start].mate, name, 0) else { return }
+        list.digest = digest
+        flow.action = name.clone()
+        flow.return_tail = list_tail(t, guard, after_group(t, start), limit, name)
+    }
+    for i in 0..tests.len() {
+        if tests.len() == 2 { list.peer = tests[1 - i].operand.clone() }
+        flow.list = .Some(list.clone())
+        tests[i].flow = flow.clone()
+        rows.push(tests[i].clone())
     }
 }

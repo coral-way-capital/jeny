@@ -147,10 +147,14 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
 
 priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool) {
     if !global { body_token(mut rev, t, i) }
+    if !global && is_web(rev.family) && t[i].text == "if" {
+        list_guard(mut rev.conditions, t, i, limit)
+    }
     if !comparison(t[i].text) { return }
+    // A recognized list guard already recorded its comparisons together.
+    if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
     let .Some(c) = simple_condition(t, i) else { return }
     rev.conditions.push(c.clone())
-    if !global && is_web(rev.family) { list_guard(mut rev.conditions, t, limit) }
 }
 
 // A nested body belongs to its own record. Comparing the outer body as

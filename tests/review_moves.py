@@ -525,6 +525,69 @@ function samples(rows, columns): string[] {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["symbol"]), ("threshold-change", "samples"))
 
+    def test_extracted_renderer_discloses_a_changed_empty_contribution(self):
+        original = """export function display(rows, fields) {
+  const lines = [];
+  if (rows.length && fields.length) {
+    lines.push(format(rows, fields));
+  }
+  lines.push("End");
+  return lines;
+}"""
+        path = self.write("display.ts", original)
+        self.commit()
+        moved = """export function display(rows, fields) {
+  const lines = [];
+  lines.push(...section(rows, fields));
+  lines.push("End");
+  return lines;
+}
+function section(rows, fields) {
+  if (!rows.length || !fields.length) return [];
+  return [format(rows, fields)];
+}"""
+        for code in (moved, moved.replace("!rows.length", "rows.length === 0"),
+                     moved.replace('const lines = [];\n  lines.push(...section(rows, fields));\n'
+                                   '  lines.push("End");\n  return lines;',
+                                   'return [...section(rows, fields), "End"];')):
+            path.write_text(code)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+            path.write_text(code.replace('return [];', 'return ["extra"];'))
+            rows = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual([r["rule"] for r in rows], ["boundary-change"] * 2)
+            self.assertIn("rows.length = 0", rows[0]["reason"])
+            self.assertIn("nonempty", rows[0]["reason"])
+            self.assertEqual(rows[0]["symbol"], "section")
+            self.assertIn("0", rows[0]["examples"])
+        path.write_text(moved.replace("return [];", "return unknown();"))
+        unmatched, = self.review("--fail-on-unmatched", code=1)["unmatched"]
+        self.assertEqual(unmatched["symbol"], "section")
+        path.write_text(moved)
+        self.commit()
+        path.write_text(moved.replace('return [];', 'return ["extra"];'))
+        report = self.review("--fail-on-findings", code=1)
+        self.assertEqual(report["summary"]["unmatched"], 0)
+        self.assertEqual([r["rule"] for r in report["findings"]], ["boundary-change"] * 2)
+
+    def test_single_length_renderer_checks_the_empty_result(self):
+        path = self.write("show.ts", """export function show(rows) {
+  const lines = [];
+  if (rows.length > 0) { lines.push(format(rows)); }
+  return lines;
+}""")
+        self.commit()
+        moved = """export function show(rows) { return section(rows); }
+function section(rows) {
+  if (!rows.length) return [];
+  return [format(rows)];
+}"""
+        for code in (moved, moved.replace("!rows.length", "rows.length === 0")):
+            path.write_text(code)
+            self.assertEqual(self.review()["findings"], [])
+            path.write_text(code.replace("return []", 'return ["extra"]'))
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "boundary-change")
+
     def test_awaited_renderer_must_spread_an_empty_result_and_keep_the_output(self):
         path = self.write("display.ts", """export async function display(rows, fields) {
   const lines = ["Page"];
