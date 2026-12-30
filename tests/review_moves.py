@@ -1490,6 +1490,31 @@ function section(rows) {
             row, = self.review("--fail-on-findings", code=1)["findings"]
             self.assertEqual(row["rule"], "boundary-change")
 
+    def test_guard_moves_inside_an_existing_awaited_grid_renderer(self):
+        original = """export async function report(rows, cols) {
+  const out = [];
+  if (rows.length > 0 && cols.length > 0) out.push(...(await renderGrid(rows, cols)));
+  return out;
+}
+async function renderGrid(rows, cols) {
+  return [format(rows, cols)];
+}"""
+        before = self.write("before.ts", original)
+        moved = original.replace("if (rows.length > 0 && cols.length > 0) ", "").replace(
+            "return [format", "if (rows.length === 0 || cols.length === 0) return [];\n  return [format")
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        changed = moved.replace('return [];', 'return ["empty"];')
+        after.write_text(changed.replace("out.push", "if (rows.length > 0 && cols.length > 0) out.push"))
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(changed)
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual({r["before"] for r in rows}, {"rows.length > 0", "cols.length > 0"})
+        for row in rows:
+            self.assertEqual((row["rule"], row["symbol"]), ("boundary-change", "renderGrid"))
+            self.assertIn("nonempty", row["reason"])
+
     def test_awaited_renderer_must_spread_an_empty_result_and_keep_the_output(self):
         path = self.write("display.ts", """export async function display(rows, fields) {
   const lines = ["Page"];

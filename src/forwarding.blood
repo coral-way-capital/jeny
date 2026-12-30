@@ -367,11 +367,47 @@ priv fn guard_argument(mut c: Condition, helper: Revision, call: ForwardedCall, 
     forwarded_path(c.alias, helper, call, c.helper == id || c.source.is_some())
 }
 
+priv fn matching_spread(c: Condition, prior: ForwardedCall, call: ForwardedCall) -> bool {
+    prior.spread_into == c.flow.action && call.spread_into == prior.spread_into &&
+        prior.awaited == call.awaited && prior.names == call.names && !call.names.contains("")
+}
+
+priv fn project_renderer_guards(mut targets: Vec<Condition>, helper: Revision, call: ForwardedCall, id: str, new: Revision, inputs: ForwardedCall) {
+    for check in helper.conditions {
+        if !check.flow.inverse || check.flow.list.is_none() { continue }
+        let .Some(path) = forwarded_path(check.operand, helper, call) else { continue }
+        let row = check.clone()
+        forward_list(mut row, helper, call, path, new.result_shape, helper.name)
+        row.flow.renderer = helper.name.clone()
+        row.helper = id.clone()
+        row.alias = forwarded_operand(path, new, inputs)
+        targets.push(move row)
+    }
+}
+
+// Existing callees are outside the extraction index. Only include
+// the list guards of a uniquely resolved, unchanged spread invocation.
+priv fn renderer_guards(mut targets: Vec<Condition>, old: Revision, new: Revision, right: ReviewIndex, inputs: ForwardedCall) {
+    let seen: Set<str> = Set.new()
+    for c in old.conditions {
+        let name = c.flow.renderer
+        if name.is_empty() || !seen.insert_str_view(name) { continue }
+        let .Some(prior) = old.arguments.get_view(name) else { continue }
+        let .Some(call) = new.arguments.get_view(name) else { continue }
+        if !matching_spread(c, prior, call) { continue }
+        let .Some(id) = right.identities.get_view(metric_name_id(new.location.path, 0, name)) else { continue }
+        let .Some(group) = right.revisions.get_view(id) else { continue }
+        if group.len() != 1 || (group[0].asynchronous && !call.awaited) { continue }
+        project_renderer_guards(mut targets, group[0], call, id.to_owned(), new, inputs)
+    }
+}
+
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) -> Vec<Condition> {
     let helpers = matches.helpers.get_str(key) ?? []
     let inputs = prior_inputs(old, new)
     let targets = delegated_conditions(new, right, matches.helper_names)
     map_conditions(mut targets, new, inputs)
+    renderer_guards(mut targets, old, new, right, inputs)
     let extra = matches.loop_guards.get_str(key) ?? []
     for row in move extra {
         map_source(mut row, new, inputs)

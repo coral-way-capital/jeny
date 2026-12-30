@@ -5,6 +5,7 @@ namespace jeny
 priv struct GuardFlow {
     result: GuardReturn = .Other,
     action: str = "",
+    renderer: str = "",
     inverse: bool = false,
     work: Option<GuardWork> = .None,
     after_exit: Option<GuardWork> = .None,
@@ -170,6 +171,11 @@ priv fn inverted_flow(a: Condition, b: Condition) -> bool {
 
 priv fn same_list_output(a: GuardFlow, b: GuardFlow) -> bool {
     if a.fetched.is_some() && b.fetched.is_some() && a.fetched != b.fetched { return false }
+    if !a.renderer.is_empty() && a.renderer == b.renderer && a.inverse != b.inverse {
+        let .Some(left) = a.list else { return false }
+        let .Some(right) = b.list else { return false }
+        return left.peer == right.peer && left.nonempty == right.nonempty
+    }
     a.list == b.list
 }
 
@@ -536,6 +542,18 @@ priv fn length_tests(t: Vec<Token>, open: u64) -> Vec<Condition> {
     [a.clone(), b.clone()]
 }
 
+// Record a single spread call separately. Its guard may move into
+// the existing renderer without adding a new call to the caller.
+priv fn spread_renderer(t: Vec<Token>, first: u64, end: u64) -> str {
+    if !list_push(t, first) || word(t, first + 4) != "..." { return "" }
+    let close = t[first + 3].mate
+    if close + 1 != end && after_statement(t, close + 1) != end { return "" }
+    let body = handler_body(t, first + 5, close)
+    let call = if word(t, body.start) == "await" { body.start + 1 } else { body.start }
+    if !identifier_at(t, call) || word(t, call + 1) != "(" || after_group(t, call + 1) != body.end { return "" }
+    t[call].text.clone()
+}
+
 priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u64, tests: Vec<Condition>, mut inputs: ListInputs) -> Option<u64> {
     let start = t[guard + 1].mate + 1
     let braced = word(t, start) == "{"
@@ -546,6 +564,7 @@ priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u6
     if word(t, next) == "else" { return .None }
     let .Some(name) = push_receiver(t, first, end) else { return .None }
     flow.action = name.clone()
+    flow.renderer = spread_renderer(t, first, end)
     flow.return_tail = list_tail(t, guard, next, limit, name)
     if tests.len() == 1 { flow.work = work_tokens(t, first, end, next, tests[0].operand) }
     pushed_elements(t, first, if braced { end } else { next }, name, 0, mut inputs)
