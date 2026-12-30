@@ -855,6 +855,27 @@ export function submit(items, key) {
         first.write_text(wrapper.replace("!valid", "valid"))
         self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
 
+    def test_negated_validator_distinguishes_zero_length_from_a_signed_value(self):
+        path = self.write("submit.ts", """export function submit(items, delta) {
+  if (items.length === 0 || delta === 0) return false;
+  return save(items, delta);
+}""")
+        self.commit()
+        moved = """export function submit(items, delta) {
+  if (!valid(items, delta)) return false;
+  return save(items, delta);
+}
+function valid(items, delta) { return items.length > 0 && delta > 0; }"""
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        path.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["before"], "delta === 0")
+        self.assertIn("-1", row["examples"])
+        path.write_text(moved.replace("delta > 0", "delta !== 0"))
+        self.assertFalse(self.review(*args)["findings"])
+        path.write_text(moved.replace("length > 0", "length >= 0"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
     def test_validator_negation_does_not_invert_unrelated_checks(self):
         path = self.write("guard.ts", "export function reject(n) { return n < 1; }")
         self.commit()

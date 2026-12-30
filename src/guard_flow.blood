@@ -109,7 +109,7 @@ priv fn changed_list_tail(a: GuardFlow, b: GuardFlow) -> bool {
 
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
     if a.value != b.value || changed_empty_output(a, b) || changed_list_tail(a.flow, b.flow) { return false }
-    if b.negated_at != 0 { return !changed_combination(a, b) && a.operator == complementary_operator(b.operator) }
+    if b.negated_at != 0 { return !changed_combination(a, b) && same_inverted_boundary(a, b) }
     if !inverted_flow(a, b) { return a.operator == b.operator }
     same_inverted_boundary(a, b)
 }
@@ -122,7 +122,8 @@ priv fn zero_length_test(positive: Condition, empty: Condition) -> bool {
 priv fn same_inverted_boundary(a: Condition, b: Condition) -> bool {
     if a.operator == complementary_operator(b.operator) { return true }
     // A list length cannot be negative, so zero also covers length <= 0.
-    if a.value != 0 || (a.flow.list.is_none() && a.flow.work.is_none()) { return false }
+    if a.value != 0 { return false }
+    if b.negated_at == 0 && a.flow.list.is_none() && a.flow.work.is_none() { return false }
     zero_length_test(a, b) || zero_length_test(b, a)
 }
 
