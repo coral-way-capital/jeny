@@ -2,6 +2,7 @@ namespace jeny
 
 priv struct ForwardedCall {
     spread_into: str = "",
+    awaited: bool = false,
     fields: Vec<ParameterPath> = [],
     names: Vec<str> = [],
     line: u64 = 0,
@@ -138,6 +139,23 @@ priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
     end - start
 }
 
+// Follow only parentheses enclosing the entire call and a direct await.
+// A method or conversion of the result may change its contribution.
+priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
+    let start = i
+    let end = after_group(t, i + 1)
+    while start > 0 {
+        if before(t, start) == "await" {
+            call.awaited = true
+            start -= 1
+        } else if before(t, start) == "(" && t[start - 1].mate == end {
+            start -= 1
+            end += 1
+        } else { break }
+    }
+    call.spread_into = spread_destination(t, start, end)
+}
+
 // On repeated calls only positions with the same value path are
 // unambiguous. There is no single call site for clone matching.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
@@ -154,7 +172,7 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
             if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
         }
     } else {
-        call.spread_into = spread_destination(t, i)
+        call_context(mut call, t, i)
         call.line = t[i].line
         call.position = i
         call.tokens = invocation_size(t, i)
@@ -227,7 +245,7 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
     if peer != list.peer { return }
-    target.flow.action = call.spread_into.clone()
+    if !helper.asynchronous || call.awaited { target.flow.action = call.spread_into.clone() }
     target.flow.returns_list = result.direct && result.call == callee
 }
 

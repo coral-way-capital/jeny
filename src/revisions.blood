@@ -18,6 +18,7 @@ priv struct Revision {
     signature: str = "",
     surface: str = "",
     visible: bool = false,
+    asynchronous: bool = false,
     family: Language = .JavaScript,
     callback_digest: Option<u64> = .None,
     body: u64 = 0,
@@ -92,6 +93,7 @@ priv fn function_revision(path: str, name: str, t: Vec<Token>, s: Scope) -> Revi
     let loc = Location { path: path.clone(), line: t[s.head].line, end_line: t[s.last].last }
     let rev = Revision { name: name.clone(), location: move loc, visible: visible, input_count: s.parameters }
     rev.callback_digest = callback_digest(t, start, s)
+    rev.asynchronous = before(t, s.head) == "async"
     if visible && s.first > start && s.first - start <= 512 {
         let p = if before(t, start) == ")" { t[start - 1].mate - 1 } else { start - 1 }
         rev.signature = tokens_text(t, p, s.first - 1)

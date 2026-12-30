@@ -525,6 +525,40 @@ function samples(rows, columns): string[] {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["symbol"]), ("threshold-change", "samples"))
 
+    def test_awaited_renderer_must_spread_an_empty_result_and_keep_the_output(self):
+        path = self.write("display.ts", """export async function display(rows, fields) {
+  const lines = ["Page"];
+  if (rows.length > 0 && fields.length > 0) {
+    lines.push(format(rows, fields));
+  }
+  lines.push("End");
+  return lines;
+}""")
+        self.commit()
+        moved = """export async function display(rows, fields) {
+  const lines = ["Page"];
+  lines.push(...(await section(rows, fields)));
+  lines.push("End");
+  return lines;
+}
+async function section(rows, fields) {
+  if (fields.length === 0 || rows.length === 0) return [];
+  return [format(rows, fields)];
+}"""
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        for spread in ("...(await section(rows, fields))", "...await section(rows, fields)",
+                       "...(await (section(rows, fields))),"):
+            path.write_text(moved.replace("...(await section(rows, fields))", spread))
+            self.assertEqual(self.review(*args)["findings"], [])
+        path.write_text(moved.replace('const lines = ["Page"];\n  lines.push(...(await section(rows, fields)));',
+                                      'const lines = ["Page", ...(await section(rows, fields))];'))
+        self.assertEqual(self.review(*args)["findings"], [])
+        for edit in (moved.replace("return []", 'return ["extra"]'),
+                     moved.replace("...(await", "(await"), moved.replace("await ", ""),
+                     moved.replace("format(", "other("), moved.replace("...(await", "...decorate(await")):
+            path.write_text(edit)
+            self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
     def test_extracted_renderer_keeps_lines_from_the_same_loop(self):
         path = self.write("table.ts", """export function table(rows, fields) {
   const lines: string[] = [];

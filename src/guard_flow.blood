@@ -107,9 +107,9 @@ priv fn list_push(t: Vec<Token>, i: u64) -> bool {
 
 // Spreading a helper into push(...) or an array literal lets an empty
 // result contribute no elements. An ordinary argument adds the array itself.
-priv fn spread_destination(t: Vec<Token>, i: u64) -> str {
+priv fn spread_destination(t: Vec<Token>, i: u64, limit: u64) -> str {
     if before(t, i) != "..." { return "" }
-    let end = after_group(t, i + 1)
+    let end = limit
     if word(t, end) == "," { end += 1 }
     if i >= 5 && list_push(t, i - 5) && t[i - 2].mate == end { return t[i - 5].text.clone() }
     if word(t, end) != "]" || before(t, t[end].mate) != "=" { return "" }

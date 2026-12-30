@@ -692,6 +692,7 @@ helper alone need not fail CI.
   become an early `return []` if either length is zero. Review checks the
   inputs and the sequence of elements pushed or returned. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
+  The same holds for `lines.push(...(await render(rows, fields)))`.
   Passing the list as a single argument adds one element.
   Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
