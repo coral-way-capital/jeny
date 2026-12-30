@@ -655,6 +655,11 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
+  When a renderer is extracted, a pair of positive length checks can
+  become an early `return []` if either length is zero. Review checks the
+  inputs and the sequence of elements pushed or returned. Spreading an
+  empty list into `lines.push(...render(rows, fields))` adds no lines.
+  Passing the list as a single argument adds one element.
   Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
 - An explicitly public or exported function can produce a signature change,

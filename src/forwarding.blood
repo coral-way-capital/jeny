@@ -1,6 +1,7 @@
 namespace jeny
 
 priv struct ForwardedCall {
+    spread_into: str = "",
     fields: Vec<ParameterPath> = [],
     names: Vec<str> = [],
     line: u64 = 0,
@@ -153,6 +154,7 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
             if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
         }
     } else {
+        call.spread_into = spread_destination(t, i)
         call.line = t[i].line
         call.position = i
         call.tokens = invocation_size(t, i)
@@ -218,6 +220,17 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     rows
 }
 
+// The output tokens retain their names. Check both arguments before
+// attaching that output to a call, including when one input was replaced.
+priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, mapped: str, result: ReturnShape, callee: str) {
+    if !target.flow.inverse || mapped != target.operand { return }
+    let .Some(list) = target.flow.list else { return }
+    let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
+    if peer != list.peer { return }
+    target.flow.action = call.spread_into.clone()
+    target.flow.returns_list = result.direct && result.call == callee
+}
+
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
     let inputs = prior_inputs(old, new)
     let targets = new.conditions.clone()
@@ -235,6 +248,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
             if new.arguments.get_view(callee) is .Some(call) {
                 let .Some(mapped) = forwarded_path(target.alias, helper, call, target.helper == id) else { continue }
                 name = mapped.clone()
+                forward_list(mut target, helper, call, name, new.result_shape, callee)
             }
             target.alias = forwarded_operand(name, new, inputs)
             targets.push(move target)

@@ -483,6 +483,98 @@ async function read(job) { return await fetch(job).catch(() => true); }"""
             path.write_text(changed)
             self.assertTrue(self.review("--rule=boundary-change")["findings"])
 
+    def test_extracted_list_renderer_preserves_the_guarded_output(self):
+        path = self.write("display.ts", """export function display(rows, columns) {
+  const lines = ["Page"];
+  if (rows.length > 0 && columns.length > 0) {
+    lines.push("Rows");
+    lines.push(...rows.map(row => format(row, columns)));
+  }
+  return lines;
+}""")
+        self.commit()
+        moved = """export function display(rows, columns) {
+  const lines = ["Page"];
+  lines.push(...samples(rows, columns));
+  return lines;
+}
+function samples(rows, columns): string[] {
+  if (columns.length === 0 || rows.length === 0) return [];
+  return ["Rows", ...rows.map(row => format(row, columns))];
+}"""
+        args = ("--since", "main", "--rule=boundary-change", "--rule=threshold-change",
+                "--fail-on-findings")
+        for code in (moved, moved.replace("return [];", "{ return []; }"),
+                     moved.replace('return ["Rows", ...rows.map(row => format(row, columns))];',
+                                   'const result: string[] = ["Rows"];\n'
+                                   '  result.push(...rows.map(row => format(row, columns)));\n'
+                                   '  return result;')):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for edit in (moved.replace("return []", 'return ["No rows"]'),
+                     moved.replace("return []", "return\n[]"), moved.replace("lines.push", "other.lines.push"),
+                     moved.replace('"Rows"', '"Changed"'), moved.replace("format(", "hide("),
+                     moved.replace("samples(rows, columns));", "samples(rows, headers));"),
+                     moved.replace("samples(rows, columns));", "samples(columns, rows));"),
+                     moved.replace("...samples(", "samples("), moved.replace("||", "&&"),
+                     moved.replace("rows.length === 0", "rows.length !== 0")):
+            path.write_text(edit)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("boundary-change", {row["rule"] for row in rows})
+        path.write_text(moved.replace("rows.length === 0", "rows.length <= 1"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["symbol"]), ("threshold-change", "samples"))
+
+    def test_extracted_renderer_keeps_lines_from_the_same_loop(self):
+        path = self.write("table.ts", """export function table(rows, fields) {
+  const lines: string[] = [];
+  if (rows.length > 0 && fields.length > 0) {
+    lines.push("Table");
+    for (const row of rows) { lines.push(format(row, fields)); }
+  }
+  return lines;
+}""")
+        self.commit()
+        moved = """export function table(rows, fields) {
+  const lines: string[] = [];
+  lines.push(...render(rows, fields));
+  return lines;
+}
+function render(rows, fields) {
+  if (rows.length === 0 || fields.length === 0) { return []; }
+  const out = ["Table"];
+  for (const row of rows) { out.push(format(row, fields)); }
+  return out;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--rule=boundary-change")["findings"])
+        for edit in (moved.replace("of rows", "of hidden"), moved.replace("format(", "other(")):
+            path.write_text(edit)
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+
+    def test_extracted_renderer_can_return_a_mapped_list(self):
+        path = self.write("rows.ts", """export function display(rows, fields) {
+  const lines: string[] = [];
+  if (rows.length > 0 && fields.length > 0) {
+    lines.push(...rows.map(row => format(row, fields)));
+  }
+  return lines;
+}""")
+        self.commit()
+        moved = """export function display(rows, fields) { return render(rows, fields); }
+function render(rows, fields) {
+  if (rows.length === 0 || fields.length === 0) return [];
+  return rows.map(row => format(row, fields));
+}"""
+        for code in (moved, moved.replace("return render(rows, fields);",
+                                          "const lines = [...render(rows, fields)]; return lines;")):
+            path.write_text(code)
+            self.assertFalse(self.review("--rule=boundary-change")["findings"])
+        for code in (moved.replace("return render", "return !render"),
+                     moved.replace("return rows.map", "return rows.filter")):
+            path.write_text(code)
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+
     def test_extracted_guard_on_a_forwarded_property(self):
         self.write("a.ts", "export function run(items){if(items.length === 0) return false; return go(items)}")
         self.commit()
