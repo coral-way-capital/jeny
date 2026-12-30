@@ -1,4 +1,4 @@
-# Using Jeny 0.12.0
+# Using Jeny 0.13.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
