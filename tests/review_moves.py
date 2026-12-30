@@ -1296,12 +1296,16 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         self.commit()
         args = ("--fail-on-findings",)
         moved = original.replace("8192", "LIMIT")
-        for declaration in ("const LIMIT = 8_192;", "export const LIMIT: number = 8192;",
+        for declaration in ("const LIMIT = 8_192;", "export const LIMIT: number = 8192;", "const LIMIT = (8192);",
                             "const LIMIT = 8192 as const"):
             path.write_text(declaration + "\n" + moved)
             self.assertFalse(self.review(*args)["findings"])
         path.write_text("const LIMIT = 8192;\n" + moved.replace("chunk.length > LIMIT", "LIMIT < chunk.length"))
         self.assertFalse(self.review(*args)["findings"])
+        for uses in ("report({ LIMIT });", "export function log({ LIMIT }) { report(LIMIT); }",
+                     "export function unpack(options) { const [LIMIT] = options; return LIMIT; }"):
+            path.write_text("const LIMIT = 8192;\n" + uses + "\n" + moved)
+            self.assertFalse(self.review(*args)["findings"])
         path.write_text("const LIMIT = 8193;\n" + moved)
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual(row["rule"], "threshold-change")
@@ -1309,6 +1313,10 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         for source in ("let LIMIT = 8192; " + moved, "const LIMIT = 8192 + 1; " + moved,
                        "const LIMIT = 8192; " + moved.replace("if (", "const LIMIT = read(); if ("),
                        "const LIMIT = 8192; " + moved.replace("if (", "const { LIMIT } = opts; if ("),
+                       "const LIMIT = 8192; " + moved.replace("if (", "const [LIMIT] = opts; if ("),
+                       "export const LIMIT = 8192; LIMIT = read(); " + moved,
+                       "const LIMIT = 8192; " + moved.replace("if (", "try { get(); } catch (LIMIT) { if (") + "}",
+                       "const LIMIT = 8192; " + moved.replace("chunk)", "chunk, { LIMIT })", 1),
                        "const LIMIT = 8192; " + moved.replace("chunk)", "chunk, LIMIT)", 1)):
             path.write_text(source)
             row, = self.review("--rule=guard-removed", *args, code=1)["findings"]

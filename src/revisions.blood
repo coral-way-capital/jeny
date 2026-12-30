@@ -195,7 +195,7 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
     collect_cases(mut index, path, lang, t, scopes, spans)
-    let numbers = module_numbers(t, lang, spans)
+    let numbers = module_numbers(t, lang, spans, scopes)
     index.lines.insert(path.clone(), code_lines(t))
     let frames: Vec<Container> = []
     let cursor: u64 = 0
