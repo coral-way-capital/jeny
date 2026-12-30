@@ -494,8 +494,22 @@ priv fn consumer_open(t: Vec<Token>, calls: LocalCalls, obj: HandlerBody) -> Opt
     .Some(t[close].mate)
 }
 
+// A caller can unpack the checked flag before or after an early return.
+// Only skip a direct copy whose binding reaches this exact check.
+priv fn after_flag_binding(t: Vec<Token>, i: u64, use_at: u64) -> u64 {
+    if word(t, i) != "const" || word(t, i + 1) != "{" || !paired(t, i + 1) { return i }
+    let source = after_group(t, i + 1) + 1
+    if source >= use_at || !identifier_at(t, source) { return i }
+    let .Some(open) = object_pattern(t, source, source + 1) else { return i }
+    for binding in object_locals(t, open, source + 1) {
+        if binding.certain && binding.uses.contains(use_at) { return after_statement(t, source + 1) }
+    }
+    i
+}
+
 priv fn earlier_outcome(t: Vec<Token>, mut i: u64, limit: u64) -> str {
     let result = ""
+    i = after_flag_binding(t, i, limit)
     while i < limit && word(t, i) == "if" && paired(t, i + 1) {
         let next = after_group(t, i + 1)
         if next > limit { break }
@@ -503,7 +517,7 @@ priv fn earlier_outcome(t: Vec<Token>, mut i: u64, limit: u64) -> str {
         if arm.start + 1 != arm.end || !atomic_value(t, arm.start) { return "" }
         if !result.is_empty() && t[arm.start].text != result { return "" }
         result = t[arm.start].text.clone()
-        i = next
+        i = after_flag_binding(t, next, limit)
     }
     result
 }
@@ -565,10 +579,14 @@ priv fn safe_flag_exits(t: Vec<Token>, first: u64, value: HandlerBody, positive:
 
 // A local result only exists after its initializer has run.
 priv fn local_flag_exits(t: Vec<Token>, obj: HandlerBody, value: HandlerBody, positive: bool) -> bool {
-    if obj.end != obj.start + 1 { return true }
-    let gap = t[obj.start].previous.to_u64()
-    if gap == 0 || gap >= obj.start { return true }
-    let .Some(first) = initializer_value(t, obj.start - gap - 1, obj.start) else { return true }
+    if obj.end != obj.start + 1 && object_pattern(t, obj.start, obj.end).is_some() {
+        return safe_flag_exits(t, after_statement(t, obj.end), value, positive)
+    }
+    let local = if obj.end == obj.start + 1 { obj } else { value }
+    if local.end != local.start + 1 { return true }
+    let gap = t[local.start].previous.to_u64()
+    if gap == 0 || gap >= local.start { return true }
+    let .Some(first) = initializer_value(t, local.start - gap - 1, local.start) else { return true }
     let next = after_statement(t, expression_end(t, first))
     next <= value.start && safe_flag_exits(t, next, value, positive)
 }
@@ -625,6 +643,12 @@ priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>
     }
 }
 
+priv fn direct_flag_branch(t: Vec<Token>, value: HandlerBody, calls: LocalCalls, positive: bool) -> Option<u64> {
+    let .Some(line) = signal_branch(t, value.start, value.end) else { return .None }
+    if !sole_use(calls, value) || !local_flag_exits(t, value, value, positive) { return .None }
+    .Some(line)
+}
+
 priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, scope: u64, positive: bool) -> FlagBranch {
     let branch = FlagBranch { positive: positive, unchecked: calls.escaped.contains(scope) }
     let .Some(sites) = calls.sites.get_view(scope) else { return branch }
@@ -632,7 +656,7 @@ priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, sc
         let via = ""
         let .Some(value) = signal_use(t, scopes, calls, scope, i, mut via) else { branch.unchecked = true; continue }
         if !via.is_empty() && !sole_use(calls, value) { branch.unchecked = true; continue }
-        if signal_branch(t, value.start, value.end) is .Some(line) {
+        if direct_flag_branch(t, value, calls, positive) is .Some(line) {
             branch.line = line
             branch.via = move via
         } else { check_property(mut branch, t, scopes, calls, value, FlagPath { via: move via, positive: positive }) }

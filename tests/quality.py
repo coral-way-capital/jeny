@@ -412,6 +412,35 @@ export function route(blocked) {
         self.assertEqual(self.signal_report(direct)["confidence"], "low")
         self.assertNotIn("confidence", self.signal_report(direct.replace('"review"', '"verified"', 1)))
 
+    def test_early_exit_checked_for_local_and_unpacked_failure_flags(self):
+        wrapper = "function read() { return { failed: attempt() }; }\n"
+        for initializer in ("const failed = attempt();", "const { failed } = read();",
+                            "const failed = read().failed;"):
+            prefix = "" if "attempt()" in initializer else wrapper
+            source = prefix + """export function route(blocked) {
+  %s
+  if (blocked) return "review";
+  if (failed) return "review";
+  return "verified";
+}""" % initializer
+            with self.subTest(initializer=initializer):
+                self.assertEqual(self.signal_report(source)["confidence"], "low")
+                for changed in (source.replace('"review"', '"verified"', 1),
+                                source.replace('if (blocked)', 'if (blocked) throw error; if (blocked)'),
+                                source.replace('if (failed)', 'if (!failed)'),
+                                source.replace('return "verified";', 'audit(failed); return "verified";')):
+                    self.assertNotIn("confidence", self.signal_report(changed))
+        for unpack in ('const { failed } = status; if (blocked) return "review";',
+                       'if (blocked) return "review"; const { failed } = status;'):
+            copy = wrapper + f"""export function route(blocked) {{
+  const status = read();
+  {unpack}
+  if (failed) return "review";
+  return "verified";
+}}"""
+            self.assertEqual(self.signal_report(copy)["confidence"], "low")
+            self.assertNotIn("confidence", self.signal_report(copy.replace('"review"', '"verified"', 1)))
+
     def test_failure_flag_through_one_conditional_forwarding_path(self):
         source = """function read() { return { failed: attempt() }; }
 function dispatch(blocked) { %s }
