@@ -104,6 +104,63 @@ priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
     signature
 }
 
+// Compare the entire guarded body with the work after an early exit.
+// Include an explicit fallback such as null in a guarded lookup.
+priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let kind = ""
+    if returns_value(t, fallback) && guard_statement_end(t, fallback) == fallback + 2 {
+        let value = t[fallback + 1].text
+        if value == "null" || value == "false" { kind = value.clone() }
+    }
+    .Some(exact_operation(t, start, end, kind))
+}
+
+priv fn exit_only(t: Vec<Token>, first: u64, end: u64) -> bool {
+    if end == first + 1 {
+        return word(t, first) == "return" || word(t, first) == "continue"
+    }
+    if end != first + 2 || !returns_value(t, first) { return false }
+    word(t, first + 1) == "null" || word(t, first + 1) == "false"
+}
+
+priv fn guard_statement_end(t: Vec<Token>, start: u64) -> u64 {
+    if word(t, start) == "{" && paired(t, start) { return t[start].mate }
+    if word(t, start) == "return" || word(t, start) == "continue" {
+        if start + 1 < t.len() && t[start + 1].line > t[start].last { return start + 1 }
+    }
+    expression_end(t, start)
+}
+
+priv fn loop_end(t: Vec<Token>, end: u64) -> bool {
+    if word(t, end) != "}" || t[end].mate >= end { return false }
+    let open = t[end].mate
+    if before(t, open) == "do" { return true }
+    if before(t, open) != ")" { return false }
+    let keyword = before(t, t[open - 1].mate)
+    keyword == "for" || keyword == "while"
+}
+
+priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64) {
+    let braced = t[start].text == "{"
+    let first = if braced { start + 1 } else { start }
+    let end = guard_statement_end(t, start)
+    let next = if braced { end + 1 } else { after_statement(t, end) }
+    if next > limit || word(t, next) == "else" { return }
+    let stop = if before(t, end) == ";" { end - 1 } else { end }
+    if !exit_only(t, first, stop) {
+        flow.work = work_tokens(t, first, stop, next)
+        return
+    }
+    // Bound the lookahead for long chains of successive early exits.
+    let last = next_block(t, next, std.num.min(limit, next + 1024))
+    if t[first].text == "continue" {
+        if !loop_end(t, last) { return }
+    } else if last != limit { return }
+    flow.work = work_tokens(t, next, last, first)
+    flow.inverse = true
+}
+
 priv fn promise_head(t: Vec<Token>, last: u64) -> u64 {
     if t[last].text != ")" || t[last].mate >= last { return last }
     let open = t[last].mate

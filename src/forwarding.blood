@@ -141,6 +141,14 @@ priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
     end - start
 }
 
+priv fn negated_call(t: Vec<Token>, first: u64, end: u64) -> bool {
+    if before(t, first) != "!" || before(t, first - 1) == "!" { return false }
+    match word(t, end) {
+        ")" | "&&" | "||" | "?" | ";" | "}" | "," | "" => true,
+        _ => false,
+    }
+}
+
 // Follow only parentheses enclosing the entire call and a direct await.
 // A method or conversion of the result may change its contribution.
 priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
@@ -244,6 +252,11 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
         rows.push(move row)
     }
     rows
+}
+
+priv fn forward_predicate(mut target: Condition, helper: Revision, call: ForwardedCall) {
+    if helper.asynchronous && !call.awaited { return }
+    if call.negated && target.predicate { target.negated_at = call.line }
 }
 
 // The output tokens retain their names. Check both arguments before

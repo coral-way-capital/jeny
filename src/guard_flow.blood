@@ -122,9 +122,8 @@ priv fn zero_length_test(positive: Condition, empty: Condition) -> bool {
 priv fn same_inverted_boundary(a: Condition, b: Condition) -> bool {
     if a.operator == complementary_operator(b.operator) { return true }
     // A list length cannot be negative, so zero also covers length <= 0.
-    if a.value != 0 { return false }
-    if b.negated_at == 0 && a.flow.list.is_none() && a.flow.work.is_none() { return false }
-    zero_length_test(a, b) || zero_length_test(b, a)
+    let checked = b.negated_at != 0 || a.flow.list.is_some() || a.flow.work.is_some()
+    a.value == 0 && checked && (zero_length_test(a, b) || zero_length_test(b, a))
 }
 
 // The companion check and the ordered output must both survive extraction.
