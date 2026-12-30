@@ -379,10 +379,12 @@ component into several smaller cyclic groups. The reported count and its
 health penalty can then rise even as the number of imports falls.
 `coupling` labels each group as a value cycle, a mixed group with no
 value cycle, or a type-only group. Use `review` to compare the two graphs.
-When two or more remaining groups each belong entirely to the same
-earlier component, `effectiveness.cycle_splits` gives the representative
-path, size and value-cycle status before and after. A split alone does
-not add a review finding. Newly introduced dependencies still get checked.
+When members of an earlier component survive in two or more cyclic groups,
+`effectiveness.cycle_splits` gives the representative path, size and
+value-cycle status before and after. Each successor lists `retained_members`
+and `added_members` relative to that earlier component. Recognized file
+renames count as retained. A split alone does not add a review finding.
+Newly introduced dependencies still get checked.
 
 Version 0.9 displayed a loop through the
 first vertex visited. Since 0.10, the representative is a shortest loop,
