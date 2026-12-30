@@ -91,6 +91,44 @@ class ReviewMoves(unittest.TestCase):
             path.write_text(changed)
             self.assertIn("fewer-assertions", {r["rule"] for r in self.review()["findings"]}, changed)
 
+    def test_assertions_in_an_awaited_returned_callback_count_per_invocation(self):
+        callback = "async (n: number) => { expect(n).toEqual(1); }"
+        case = """test("items", async () => {
+  const check = %s;
+  await check(first);
+  await check(second);
+  assert(done);
+});"""
+        path = self.write("items.test.ts", case % callback)
+        self.commit()
+        args = ("--rule=fewer-assertions", "--fail-on-findings")
+        for definition in (f"const verify = {callback}; return verify;",
+                           "async function verify(n) { expect(n).toEqual(1); } return verify;",
+                           f"return {callback};"):
+            helper = "async function prepare() { " + definition + " }\n"
+            moved = helper + case % "await prepare()"
+            path.write_text(moved)
+            self.assertFalse(self.review(*args)["findings"])
+            once = moved.replace("await check(first);", "")
+            path.write_text(once)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("3 to 2", row["reason"])
+            path.write_text(once.replace("await check(second);", ""))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn("3 to 1", row["reason"])
+        ambiguous = f"async function prepare() {{ const one = {callback}; if (ok) return one; return other; }}\n"
+        path.write_text(ambiguous + case % "await prepare()")
+        report = self.review()
+        note, = [r for r in report["uncertain"] if r["rule"] == "unresolved-callback"]
+        self.assertEqual([e["location"]["line"] for e in note["evidence"]], [4, 5])
+        helper = f"async function prepare() {{ return {callback}; }}\n"
+        direct = case.replace("const check = %s;", "").replace("await check(", "await (await prepare())(")
+        path.write_text(helper + direct)
+        self.assertFalse(self.review(*args)["findings"])
+        shadow = case.replace("await check(first);", "{ const check = other; await check(first); }")
+        path.write_text(helper + shadow % "await prepare()")
+        self.assertIn("3 to 2", self.review(*args, code=1)["findings"][0]["reason"])
+
     def test_imported_assertions_retain_matcher_location_and_changed_scope(self):
         path = self.write("tests/count.test.ts", "it('counts', () => expect(count).toBe(2));")
         self.commit()

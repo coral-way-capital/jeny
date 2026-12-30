@@ -172,7 +172,7 @@ priv fn boolean_test(t: Vec<Token>, op: u64) -> bool {
 
 // Only the entire condition counts. A call argument or the last term of
 // a larger expression need not determine the selected branch.
-priv fn ternary_start(token: str) -> bool {
+priv fn direct_value_start(token: str) -> bool {
     match token {
         "" | "return" | "=>" | "=" | "(" | "[" | "{" | "," | ";" | ":" | "?" => true,
         _ => false,
@@ -185,7 +185,7 @@ priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     loop {
         if boolean_test(t, stop) { stop += 2; continue }
         if before(t, start) == "!" { start -= 1; continue }
-        if word(t, stop) == "?" && ternary_start(before(t, start)) { return .Some(t[first].line) }
+        if word(t, stop) == "?" && direct_value_start(before(t, start)) { return .Some(t[first].line) }
         if before(t, start) != "(" || t[start - 1].mate != stop { break }
         start -= 1
         stop += 1

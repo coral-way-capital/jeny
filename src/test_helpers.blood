@@ -65,6 +65,88 @@ priv fn generic_test_call(t: Vec<Token>, i: u64, lang: Language) -> bool {
     open > i + 1 && word(t, open) == "(" && word(t, after_group(t, open)) != "{"
 }
 
+priv struct TestLocals {
+    functions: LocalFunctions = LocalFunctions {},
+    callbacks: Map<u64, u64> = Map.new(),
+}
+
+// Ignore returns inside local functions when checking the helper itself.
+priv fn other_return(t: Vec<Token>, first: u64, start: u64, locals: LocalFunctions) -> bool {
+    if start > first + 1 && before(t, start - 1) == ")" {
+        let open = t[start - 2].mate
+        if before(t, open) == "if" { return true }
+    }
+    let i = first
+    while i + 1 < start {
+        if (try locals.ends.get(i)) is .Ok(last) { i = last + 1; continue }
+        if t[i].text == "return" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn returned_callback(t: Vec<Token>, scopes: Vec<Scope>, k: u64, locals: LocalFunctions) -> Option<u64> {
+    let s = scopes[k]
+    let start = last_return(t, s)
+    if !result_expression(t, start) || other_return(t, s.first, start, locals) { return .None }
+    let value = handler_body(t, start, s.limit)
+    if value.end == value.start + 1 {
+        let .Some(entry) = local_scope(locals, t, value.start) else { return .None }
+        return .Some(entry.scope)
+    }
+    let head = if word(t, value.start) == "async" { value.start + 1 } else { value.start }
+    for j in k + 1..scopes.len() {
+        if scopes[j].head > head { break }
+        if scopes[j].head == head && scopes[j].last + 1 == value.end { return .Some(j) }
+    }
+    .None
+}
+
+// Use the binding chain so a shadowed callback cannot borrow assertions.
+priv fn bound_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, decl: u64, head: u64) {
+    let pos = spans[decl].last
+    while pos > decl {
+        if word(t, pos + 1) == "(" { calls.insert(pos, head) }
+        pos -= t[pos].previous.to_u64()
+    }
+}
+
+priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, i: u64, target: u64) {
+    let start = if before(t, i) == "await" { i - 1 } else { i }
+    let end = after_group(t, i + 1)
+    enclosing_parentheses(t, mut start, mut end)
+    if word(t, end) == "(" && word(t, start) != "await" {
+        if before(t, start) == "await" || direct_value_start(before(t, start)) { calls.insert(end, target) }
+        return
+    }
+    if before(t, start) != "=" || !initializer_ends(t, start, end) { return }
+    let .Some(decl) = constant_function(t, start - 1) else { return }
+    let head = if spans[decl].assigned { std.u64.MAX } else { target }
+    bound_calls(mut calls, t, spans, decl, head)
+}
+
+priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) -> TestLocals {
+    let result = TestLocals { functions: local_functions(t, scopes) }
+    let targets: Map<u64, u64> = Map.new()
+    for k in 0..scopes.len() {
+        let head = scopes[k].head
+        if !result.functions.ends.contains(head) { continue }
+        let .Some(callback) = returned_callback(t, scopes, k, result.functions) else { continue }
+        let s = scopes[callback]
+        targets.insert(head, s.head)
+        // A directly returned arrow belongs to its invocations as well.
+        result.functions.ends.insert(s.head, s.last)
+    }
+    for i in 0..t.len() {
+        if !free_call(t, i) { continue }
+        let .Some(entry) = local_scope(result.functions, t, i) else { continue }
+        let awaited = before(t, entry.head) != "async" || before(t, i) == "await"
+        let head = if awaited { targets.get(entry.head) ?? std.u64.MAX } else { std.u64.MAX }
+        callback_calls(mut result.callbacks, t, spans, i, head)
+    }
+    result
+}
+
 priv fn assertion_call(mut item: TestCase, t: Vec<Token>, i: u64, locals: LocalFunctions) {
     if local_scope(locals, t, i) is .Some(entry) {
         item.calls.push(line_key(item.location.path, entry.head))
@@ -73,18 +155,28 @@ priv fn assertion_call(mut item: TestCase, t: Vec<Token>, i: u64, locals: LocalF
     }
 }
 
-priv fn assertion_body(mut item: TestCase, t: Vec<Token>, lang: Language, body: AssertionSpan, locals: LocalFunctions) {
+priv fn assertion_token(mut item: TestCase, t: Vec<Token>, lang: Language, i: u64, callback: u64, locals: TestLocals) {
+    if (try locals.callbacks.get(i)) is .Ok(head) {
+        if head == std.u64.MAX { item.unresolved.push(at_line(item.location.path, t[i].line)) }
+        else { item.calls.push(line_key(item.location.path, head)) }
+        return
+    }
+    if assertion(t, i, lang) {
+        item.count += 1
+        if is_web(lang) { record_check(mut item, t, i) }
+        return
+    }
+    if !is_web(lang) || !named_reference(t, i) { return }
+    if callback == i || free_call(t, i) || generic_test_call(t, i, lang) {
+        assertion_call(mut item, t, i, locals.functions)
+    }
+}
+
+priv fn assertion_body(mut item: TestCase, t: Vec<Token>, lang: Language, body: AssertionSpan, locals: TestLocals) {
     let i = body.start
     while i < body.end {
-        if (try locals.ends.get(i)) is .Ok(last) { i = last + 1; continue }
-        if assertion(t, i, lang) {
-            item.count += 1
-            if is_web(lang) { record_check(mut item, t, i) }
-        } else if is_web(lang) && named_reference(t, i) {
-            if body.callback == i || free_call(t, i) || generic_test_call(t, i, lang) {
-                assertion_call(mut item, t, i, locals)
-            }
-        }
+        if (try locals.functions.ends.get(i)) is .Ok(last) { i = last + 1; continue }
+        assertion_token(mut item, t, lang, i, body.callback, locals)
         i += 1
     }
 }
@@ -101,16 +193,18 @@ priv fn exported_test_name(t: Vec<Token>, head: u64, binding: u64) -> str {
     if word(t, start) == "default" { "default" } else { t[binding].text.clone() }
 }
 
-priv fn collect_test_helpers(mut helpers: TestHelpers, path: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>, locals: LocalFunctions) {
+priv fn collect_test_helpers(mut helpers: TestHelpers, path: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>, locals: TestLocals) {
     for i in 0..t.len() {
         if t[i].text == "import" { test_import(mut helpers, path, t, i) }
-        if t[i].text == "export" { helper_export(mut helpers, path, t, locals, i) }
+        if t[i].text == "export" { helper_export(mut helpers, path, t, locals.functions, i) }
     }
     for s in scopes {
-        let .Some(binding) = local_function(t, s) else { continue }
+        if !locals.functions.ends.contains(s.head) { continue }
         let id = line_key(path, s.head)
-        let name = exported_test_name(t, s.head, binding)
-        if !name.is_empty() { unique_key(mut helpers.exported, "${path}\u{0}${name}", id) }
+        if local_function(t, s) is .Some(binding) {
+            let name = exported_test_name(t, s.head, binding)
+            if !name.is_empty() { unique_key(mut helpers.exported, "${path}\u{0}${name}", id) }
+        }
         let body = TestCase { title: s.name.clone(), skipped: false, location: at_line(path, t[s.head].line) }
         assertion_body(mut body, t, lang, AssertionSpan { start: s.first, end: s.limit }, locals)
         helpers.bodies.insert(move id, move body)
@@ -137,7 +231,10 @@ priv fn include_checks(mut result: TestCase, body: TestCase, id: str, mut walk: 
     let n = walk.visits.get_str(id) ?? 0
     if n >= 2 { return }
     walk.visits.insert_str_view(id, n + 1)
-    if n == 0 { result.helpers.push(body.location.clone()) }
+    if n == 0 {
+        result.helpers.push(body.location.clone())
+        for loc in body.unresolved { result.unresolved.push(loc.clone()) }
+    }
     for key in body.checks.keys_view() {
         let .Some(checks) = body.checks.get_view(key) else { continue }
         for check in checks { result.checks.push_entry(key.clone(), check.clone()) }
