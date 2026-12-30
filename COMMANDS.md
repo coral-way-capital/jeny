@@ -651,8 +651,9 @@ helper alone need not fail CI.
 - Directory scans pair functions by relative path, language or Blood
   namespace, recognized enclosing scope and name. Two explicit files can
   have different filenames. Line movement and comments do not determine
-  identity. Repeated anonymous callbacks in one scope match when their
-  token sequences and occurrence counts agree. Review also checks unique
+  identity. Repeated anonymous callbacks and repeated callback properties
+  in one scope match when their token sequences and occurrence counts
+  agree within each name. Review also checks unique
   file contents, function bodies, structural matches, names and shared token
   sequences for moves and renames. It checks newly called helpers for
   forwarded arguments, including

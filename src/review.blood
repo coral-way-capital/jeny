@@ -29,11 +29,17 @@ priv fn compare_surface(mut out: Outcome, old: Revision, new: Revision) {
 // Use the full callback tokens, including parameters and nested bodies.
 // A repeated callback must have the same multiplicity on both sides.
 priv fn unchanged_callbacks(old: Vec<Revision>, new: Vec<Revision>) -> bool {
-    if old.len() != new.len() || !old[0].name.ends_with("<anonymous>") { return false }
+    if old.len() != new.len() { return false }
     let before: Vec<u64> = []
     let after: Vec<u64> = []
-    for r in old { before.push(r.callback_digest) }
-    for r in new { after.push(r.callback_digest) }
+    for r in old {
+        let .Some(digest) = r.callback_digest else { return false }
+        before.push(digest)
+    }
+    for r in new {
+        let .Some(digest) = r.callback_digest else { return false }
+        after.push(digest)
+    }
     before.sort()
     after.sort()
     before == after

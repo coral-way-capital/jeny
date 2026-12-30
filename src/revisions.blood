@@ -19,7 +19,7 @@ priv struct Revision {
     surface: str = "",
     visible: bool = false,
     family: Language = .JavaScript,
-    callback_digest: u64 = 0,
+    callback_digest: Option<u64> = .None,
     body: u64 = 0,
     shape: u64 = 0,
     size: u64 = 0,
@@ -76,14 +76,22 @@ priv fn header_start(t: Vec<Token>, head: u64) -> u64 {
     i
 }
 
+priv fn callback_digest(t: Vec<Token>, start: u64, s: Scope) -> Option<u64> {
+    if s.name != "<anonymous>" {
+        if start < 3 || before(t, start) != ":" || t[start - 2].text != s.name { return .None }
+        if t[start - 3].text != "{" && t[start - 3].text != "," { return .None }
+    }
+    let digest: u64 = 0
+    for i in start..s.last + 1 { digest = std.hash.wyhash(t[i].text, digest) }
+    .Some(digest)
+}
+
 priv fn function_revision(path: str, name: str, t: Vec<Token>, s: Scope) -> Revision {
     let start = header_start(t, s.head)
     let visible = before(t, start) == "export" || rust_public(t, start)
     let loc = Location { path: path.clone(), line: t[s.head].line, end_line: t[s.last].last }
     let rev = Revision { name: name.clone(), location: move loc, visible: visible, input_count: s.parameters }
-    if s.name == "<anonymous>" {
-        for i in start..s.last + 1 { rev.callback_digest = std.hash.wyhash(t[i].text, rev.callback_digest) }
-    }
+    rev.callback_digest = callback_digest(t, start, s)
     if visible && s.first > start && s.first - start <= 512 {
         let p = if before(t, start) == ")" { t[start - 1].mate - 1 } else { start - 1 }
         rev.signature = tokens_text(t, p, s.first - 1)

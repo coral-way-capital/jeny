@@ -175,6 +175,24 @@ class GitReview(unittest.TestCase):
             self.assertEqual(row["symbol"], "run.<anonymous>")
             self.assertIn("4 before, 4 after", row["reason"])
 
+    def test_named_callback_properties_match_within_their_own_group(self):
+        first = "submit({try: async () => load(1), catch: e => recover(e)});"
+        second = "submit({try: async () => load(2), catch: e => recover(e)});"
+        body = "export function run() {\n%s\n%s\nreturn %d;\n}"
+        path = self.write("callbacks.ts", body % (first, second, 1))
+        self.commit()
+        gate = "--fail-on-unmatched"
+        path.write_text(body % (second, first.replace("async", "async /* same */"), 2))
+        self.assertEqual(self.review(gate)["summary"]["unmatched"], 0)
+        for changed, names in [(first.replace("load(1)", "load(2)"), ["run.try"]),
+                               (first.replace("e =>", "x =>"), ["run.catch"]),
+                               (first.replace("async ", ""), ["run.try"]),
+                               ("", ["run.try", "run.catch"])]:
+            path.write_text(body % (changed, second, 2))
+            rows = self.review(gate, code=1)["unmatched"]
+            self.assertCountEqual([row["symbol"] for row in rows], names)
+            self.assertTrue(all("Ambiguous name" in row["reason"] for row in rows))
+
     def test_initial_commit_and_clean_tree(self):
         self.assertFalse(self.changes(self.review("--fail-on-findings")))
         self.review("--last", code=2)
