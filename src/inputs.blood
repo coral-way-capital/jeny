@@ -262,12 +262,42 @@ priv fn fallback_result(t: Vec<Token>, mut row: Condition, arm: HandlerBody, ite
     true
 }
 
-priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
-    let body = handler_body(t, first, limit)
+// A preceding exit decides which inputs reach the returned list. Do
+// not pair its guard twice with a fallback on the same binding.
+priv fn guarded_list(rows: Vec<Condition>, first: u64, operand: str) -> bool {
+    if rows.is_empty() { return false }
+    let prior = rows[rows.len() - 1]
+    prior.flow.returned_at == first && prior.flow.result == .Undefined && prior.operand == operand
+}
+
+priv fn returned_item(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, body: HandlerBody) {
+    let item = body.start + 1
+    if input_path_end(t, item, body.end - 1) != body.end - 1 { return }
+    let path = tokens_text(t, item, body.end - 1)
+    if guarded_list(rows, first, path) { return }
+    rows.push(Condition {
+        operand: move path, kind: .Truth, literal: tokens_text(t, body.start, body.end),
+        operator: "<", value: 0, line: t[item].line, start: item, end: body.end - 1,
+        flow: GuardFlow { result: .NonemptyList },
+    })
+}
+
+priv fn fallback_operator(t: Vec<Token>, body: HandlerBody) -> u64 {
     let op = body.start
     while op < body.end && t[op].text != "?" && t[op].text != "?." { op = after_group(t, op) }
+    op
+}
+
+priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
+    let body = handler_body(t, first, limit)
+    if !iterated && list_result(t, body.start, body.end) == .NonemptyList {
+        returned_item(mut rows, t, first, body)
+        return
+    }
+    let op = fallback_operator(t, body)
     if op >= body.end { return }
     let .Some(check) = fallback_test(t, body.start, op) else { return }
+    if !iterated && guarded_list(rows, first, check.operand) { return }
     let row = check.clone()
     let .Some(arm) = missing_arm(t, mut row, body.end) else { return }
     if arm.start < arm.end && fallback_result(t, mut row, arm, iterated) { rows.push(move row) }

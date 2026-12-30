@@ -2006,6 +2006,27 @@ function separate(input, separator) {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["location"]["line"]), ("guard-removed", 2))
 
+    def test_extracted_label_guard_dominates_a_returned_list(self):
+        for result in ('label?.split(",") ?? []', '[label]'):
+            for check, inverse in (("!label", "label"), ("label === undefined", "label !== undefined")):
+                with self.subTest(result=result, check=check):
+                    guard = f"if ({check}) return undefined;"
+                    body = f"""  const label = rows.find(row => row.length);
+  {guard}
+  return {result};
+}}"""
+                    before = self.write("before.ts", "export function read(rows) {\n" + body)
+                    moved = ("export function read(rows) { return parts(rows); }\n"
+                             "function parts(rows) {\n" + body)
+                    after = self.write("after.ts", moved)
+                    args = (before, after, "--fail-on-findings")
+                    self.assertFalse(self.review(*args)["findings"])
+                    for edit in ("", f"if ({inverse}) return undefined;"):
+                        after.write_text(moved.replace(guard, edit))
+                        row, = self.review(*args, code=1)["findings"]
+                        self.assertIn(row["rule"], {"boundary-change", "guard-removed"})
+                        self.assertEqual(row["before"], check)
+
     def test_extracted_typeof_guard_tracks_the_discriminator(self):
         before = self.write("before.ts", '''export function read(v: string | number) {
   if (typeof v === "string") return v;

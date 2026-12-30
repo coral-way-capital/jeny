@@ -672,7 +672,11 @@ priv fn presence_change(old: Revision, new: Revision, a: Condition, b: Condition
         before: condition_text(a), after: condition_text(b),
     }
     if changed_loop_result(a.flow, b.flow) {
-        row.reason = loop_result_detail(b.flow)
+        row.reason = if b.literal.starts_with("[") {
+            "The former exit returned undefined. The returned list now includes the missing value."
+        } else { loop_result_detail(b.flow) }
+    } else if value_test(a) && a.operator != b.operator && a.flow.result == b.flow.result {
+        row.reason = "The guard now returns undefined on the opposite branch. Check the result when the input is absent."
     } else if a.kind == .TypeOf {
         row.reason = "The typeof check selects a different branch. Check inputs of each tested type."
     } else if value_test(a) {
@@ -698,9 +702,14 @@ priv fn changed_presence(a: Condition, b: Condition) -> bool {
     changed_value_test(a, b)
 }
 
+priv fn reversed_exit(a: Condition, b: Condition) -> bool {
+    a.flow.result == .Undefined && b.flow.result == .Undefined && a.operator != b.operator
+}
+
 priv fn changed_value_test(a: Condition, b: Condition) -> bool {
     if a.source.is_some() && b.source.is_some() && a.source != b.source { return false }
     if changed_loop_result(a.flow, b.flow) { return true }
+    if reversed_exit(a, b) { return true }
     if a.kind == b.kind || b.flow.result == .EmptyLoop { return false }
     a.operator == b.operator || (returns_present_value(a) && returns_present_value(b))
 }

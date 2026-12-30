@@ -477,6 +477,18 @@ priv fn presence_value(t: Vec<Token>, start: u64, end: u64) -> Option<Condition>
     .Some(move check)
 }
 
+priv fn presence_exit(mut row: Condition, t: Vec<Token>, end: u64) -> bool {
+    let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
+    if word(t, first) != "return" { return false }
+    let stop = guard_statement_end(t, first)
+    row.flow.result = guard_return(t, first, stop)
+    let next = after_statement(t, stop)
+    if end + 2 == first && next == t[end + 1].mate { next += 1 }
+    if returns_value(t, next) { row.flow.returned_at = next + 1 }
+    if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return false }
+    true
+}
+
 priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
     if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
     let end = t[guard + 1].mate
@@ -484,11 +496,7 @@ priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limi
     let row = test_at.clone()
     row.early = exits_early(t, end)
     if value_test(row) {
-        let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
-        if word(t, first) != "return" { return }
-        let stop = guard_statement_end(t, first)
-        row.flow.result = guard_return(t, first, stop)
-        if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return }
+        if !presence_exit(mut row, t, end) { return }
     } else { row.flow = guard_flow(t, row, limit) }
     rows.push(move row)
 }
