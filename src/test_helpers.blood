@@ -103,17 +103,17 @@ priv fn returned_callback(t: Vec<Token>, scopes: Vec<Scope>, k: u64, locals: Loc
 }
 
 // Use the binding chain so a shadowed callback cannot borrow assertions.
-priv fn bound_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, decl: u64, head: u64) {
+priv fn bound_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, decl: u64, head: u64, lang: Language) {
     let pos = spans[decl].last
     while pos > decl {
-        if word(t, pos + 1) == "(" { calls.insert(pos, head) }
+        if word(t, pos + 1) == "(" || generic_test_call(t, pos, lang) { calls.insert(pos, head) }
         pos -= t[pos].previous.to_u64()
     }
 }
 
-priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, i: u64, target: u64) {
+priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<BindingSpan>, i: u64, target: u64, lang: Language) {
     let start = if before(t, i) == "await" { i - 1 } else { i }
-    let end = after_group(t, i + 1)
+    let end = after_group(t, after_generics(t, i + 1))
     enclosing_parentheses(t, mut start, mut end)
     if word(t, end) == "(" && word(t, start) != "await" {
         if before(t, start) == "await" || direct_value_start(before(t, start)) { calls.insert(end, target) }
@@ -122,14 +122,24 @@ priv fn callback_calls(mut calls: Map<u64, u64>, t: Vec<Token>, spans: Vec<Bindi
     if before(t, start) != "=" || !initializer_ends(t, start, end) { return }
     let .Some(decl) = constant_function(t, start - 1) else { return }
     let head = if spans[decl].assigned { std.u64.MAX } else { target }
-    bound_calls(mut calls, t, spans, decl, head)
+    bound_calls(mut calls, t, spans, decl, head, lang)
 }
 
-priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) -> TestLocals {
+// Returning a function does not execute its body, even when another
+// return makes the choice of callback ambiguous.
+priv fn inline_callback_result(t: Vec<Token>, s: Scope) -> bool {
+    let first = if before(t, s.head) == "async" { s.head - 1 } else { s.head }
+    let end = s.last + 1
+    enclosing_parentheses(t, mut first, mut end)
+    first > 0 && returns_value(t, first - 1) && initializer_ends(t, first, end)
+}
+
+priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>, lang: Language) -> TestLocals {
     let result = TestLocals { functions: local_functions(t, scopes) }
     let targets: Map<u64, u64> = Map.new()
     for k in 0..scopes.len() {
         let head = scopes[k].head
+        if inline_callback_result(t, scopes[k]) { result.functions.ends.insert(head, scopes[k].last) }
         if !result.functions.ends.contains(head) { continue }
         let .Some(callback) = returned_callback(t, scopes, k, result.functions) else { continue }
         let s = scopes[callback]
@@ -138,11 +148,11 @@ priv fn test_locals(t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) 
         result.functions.ends.insert(s.head, s.last)
     }
     for i in 0..t.len() {
-        if !free_call(t, i) { continue }
+        if !free_call(t, i) && !generic_test_call(t, i, lang) { continue }
         let .Some(entry) = local_scope(result.functions, t, i) else { continue }
         let awaited = before(t, entry.head) != "async" || before(t, i) == "await"
         let head = if awaited { targets.get(entry.head) ?? std.u64.MAX } else { std.u64.MAX }
-        callback_calls(mut result.callbacks, t, spans, i, head)
+        callback_calls(mut result.callbacks, t, spans, i, head, lang)
     }
     result
 }

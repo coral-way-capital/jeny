@@ -56,7 +56,7 @@ priv fn collect_cases(mut index: ReviewIndex, path: str, lang: Language, t: Vec<
     if is_web(lang) {
         let _ = index.test_helpers.files.insert_str_view(path)
         if regions.is_empty() && !assertion_file(path, t, lang) { return }
-        locals = test_locals(t, scopes, spans)
+        locals = test_locals(t, scopes, spans, lang)
         collect_test_helpers(mut index.test_helpers, path, t, lang, scopes, locals)
     }
     let disabled_until: u64 = 0

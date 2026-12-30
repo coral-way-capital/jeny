@@ -116,11 +116,17 @@ class ReviewMoves(unittest.TestCase):
             path.write_text(once.replace("await check(second);", ""))
             row, = self.review(*args, code=1)["findings"]
             self.assertIn("3 to 1", row["reason"])
-        ambiguous = f"async function prepare() {{ const one = {callback}; if (ok) return one; return other; }}\n"
-        path.write_text(ambiguous + case % "await prepare()")
-        report = self.review()
-        note, = [r for r in report["uncertain"] if r["rule"] == "unresolved-callback"]
-        self.assertEqual([e["location"]["line"] for e in note["evidence"]], [4, 5])
+        for ambiguous in (f"const one = {callback}; if (ok) return one; return other;",
+                          f"if (ok) return {callback}; return other;"):
+            path.write_text(f"async function prepare() {{ {ambiguous} }}\n" + case % "await prepare()")
+            report = self.review()
+            row, = [r for r in report["findings"] if r["rule"] == "fewer-assertions"]
+            self.assertIn("3 to 1", row["reason"])
+            note, = [r for r in report["uncertain"] if r["rule"] == "unresolved-callback"]
+            self.assertEqual([e["location"]["line"] for e in note["evidence"]], [4, 5])
+        typed = "async function prepare<T>() { return async function verify<U>(n: U) { expect(n).toEqual(1); }; }\n"
+        path.write_text(typed + case.replace("check(", "check<number>(") % "await prepare<number>()")
+        self.assertFalse(self.review(*args)["findings"])
         helper = f"async function prepare() {{ return {callback}; }}\n"
         direct = case.replace("const check = %s;", "").replace("await check(", "await (await prepare())(")
         path.write_text(helper + direct)
