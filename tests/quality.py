@@ -72,7 +72,9 @@ export function route() {
             return row
 
         for statement, line in (("if (attempt()) queue();", 8),
-                                ("const failed = attempt();\n  if (!failed) finish();", 9)):
+                                ("if ((attempt()) === true) queue();", 8),
+                                ("const failed = attempt();\n  if (!failed) finish();", 9),
+                                ("const failed: boolean = attempt();\n  log();\n  if (failed !== false) queue();", 10)):
             row = read(statement)
             self.assertEqual(row["confidence"], "low")
             branch, = row["evidence"]
@@ -90,6 +92,8 @@ export function route() {
         for statement, source in (("attempt();", body), ("if (obj.attempt()) queue();", body),
                                   ("if (attempt()) queue();", body.replace("route()", "route(attempt)")),
                                   ("if (attempt()) queue();", asynchronous),
+                                  ("const failed = attempt() && ready; if (failed) queue();", body),
+                                  ("const failed = attempt(); { const failed = true; if (failed) queue(); }", body),
                                   ("let failed = attempt(); failed = true; if (failed) queue();", body)):
             row = read(statement, source)
             self.assertNotIn("evidence", row)
