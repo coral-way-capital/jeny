@@ -708,6 +708,9 @@ helper alone need not fail CI.
   A change to the exported value can appear at its declaration with
   the comparison included as evidence.
   Review follows simple destructured names back to their input fields.
+  For a renamed local in an extracted helper, review can match a unique
+  constant initializer and its inputs. An `indexOf(label) < 0` test can
+  become `!text.includes(label)` on the same text and label.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
   show a changed threshold or a missing early exit. In a range check,

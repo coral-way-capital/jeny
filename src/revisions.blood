@@ -166,6 +166,7 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
     if !global && is_web(rev.family) && t[i].text == "if" {
         list_guard(mut rev.conditions, t, i, limit)
+        presence_guard(mut rev.conditions, t, i)
     }
     if !comparison(t[i].text) { return }
     let .Some(c) = simple_condition(t, i, numbers) else { return }
@@ -214,6 +215,9 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         collect_inputs(mut rev, t, scopes[k], spans)
         if is_web(lang) { collect_object_fields(mut rev, t, scopes[k], spans) }
         inspect_range(mut rev, t, scopes, k, lang, numbers)
+        if is_web(lang) {
+            for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
+        }
         save_revision(mut index, move key, move rev)
     }
     let root = Revision { name: "<module>", location: at_line(path, 1) }

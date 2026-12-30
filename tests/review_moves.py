@@ -1484,6 +1484,69 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         path.write_text(wrapper.replace("x.rows", "x.other", 1))
         self.assertTrue(self.review("--rule=guard-removed")["findings"])
 
+    def test_positive_guard_follows_the_value_computed_by_a_helper(self):
+        path = self.write("amount.ts", """export function read(line) {
+  const second = parseAmount(line[1]);
+  if (second > 0) return second;
+  return 0;
+}""")
+        self.commit()
+        moved = """export function read(line) { return amount(line); }
+function amount(row) {
+  const value = parseAmount(row[1]);
+  if (value > 0) return value;
+  return 0;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for edit, rule in ((moved.replace("> 0", ">= 0"), "boundary-change"),
+                           (moved.replace("> 0", "> 1"), "threshold-change"),
+                           (moved.replace("row[1]", "row[0]"), "guard-removed"),
+                           (moved.replace("amount(line)", "amount(other)"), "guard-removed")):
+            path.write_text(edit)
+            rows = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertIn(rule, {r["rule"] for r in rows})
+
+    def test_label_presence_and_nonempty_values_in_nested_helpers(self):
+        path = self.write("label.ts", """export function read(line, label) {
+  const norm = normalize(line);
+  const index = norm.indexOf(label);
+  if (index < 0) return undefined;
+  const tail = line.slice(index + label.length).trim();
+  if (tail.length > 0) return tail;
+  const rest = line.split(":")[1].trim();
+  if (rest.length > 0) return rest;
+}""")
+        self.commit()
+        moved = """export function read(line, label) { return lookup(line, label); }
+function lookup(text, name) {
+  const normalized = normalize(text);
+  if (!normalized.includes(name)) return undefined;
+  const index = normalized.indexOf(name);
+  const value = valueAt(text, name, index);
+  if (value) return value;
+}
+function valueAt(text, name, pos) {
+  const right = text.slice(pos + name.length).trim();
+  if (right.length > 0) return right;
+  const suffix = text.split(":")[1].trim();
+  if (suffix.length > 0) return suffix;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for edit, rule, before in (("includes(other)", "guard-removed", "index < 0"),
+                                   ("includes(name, 2)", "guard-removed", "index < 0"),
+                                   ("right.length > 1", "threshold-change", "tail.length > 0"),
+                                   ("suffix.length >= 0", "boundary-change", "rest.length > 0")):
+            after = moved.replace("includes(name)", edit) if edit.startswith("includes") else moved.replace(
+                edit.split()[0] + " > 0", edit)
+            path.write_text(after)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"]), (rule, before))
+        path.write_text(moved.replace("!normalized.includes", "normalized.includes"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "boundary-change")
+
     def test_guard_limit_can_move_to_a_module_constant(self):
         original = """export function accept(chunk) {
   if (chunk.length > 8192) return false;

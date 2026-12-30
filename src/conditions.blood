@@ -8,6 +8,9 @@ priv enum LogicalLink { Single, And, Or }
 // are deliberately excluded.
 priv struct Condition {
     operand: str,
+    presence: bool = false,
+    source: Option<GuardSource> = .None,
+    receiver: Option<GuardSource> = .None,
     operator: str,
     value: i64,
     literal: str = "",
@@ -329,6 +332,7 @@ priv fn returned_test(t: Vec<Token>, start: u64, limit: u64, c: Condition) -> bo
 }
 
 priv fn condition_text(c: Condition) -> str {
+    if c.presence { return c.operand.clone() }
     if c.implicit { return if c.operator == ">" { c.operand.clone() } else { "!${c.operand}" } }
     let n = if c.value < 0 { "-${c.literal}" } else { c.literal.clone() }
     if c.reversed { return "${n} ${reverse_comparison(c.operator)} ${c.operand}" }
@@ -421,11 +425,13 @@ priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
 }
 
 @derive(Copy)
-priv enum GuardKey { Exact, Value, Direction, Operand }
+priv enum GuardKey { Exact, Source, Receiver, Value, Direction, Operand }
 
 priv fn guard_key(c: Condition, by: GuardKey) -> str {
     match by {
         .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
+        .Source => source_key(c.source),
+        .Receiver => source_key(c.receiver),
         .Value => "${c.alias}\u{0}${c.value}",
         .Direction => "${c.alias}\u{0}${at(c.operator, 0)}",
         .Operand => c.alias.clone(),
@@ -441,7 +447,9 @@ priv struct GuardPairs {
 priv fn condition_index(entries: Vec<Condition>, used: Map<u64, u64>, by: GuardKey) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
-        if !used.contains(i) { index_position(mut ids, guard_key(entries[i], by), i) }
+        if used.contains(i) { continue }
+        let key = guard_key(entries[i], by)
+        if !key.is_empty() { index_position(mut ids, key, i) }
     }
     ids
 }
@@ -450,7 +458,7 @@ priv fn condition_index(entries: Vec<Condition>, used: Map<u64, u64>, by: GuardK
 // account for a removed upper bound on the same operand.
 priv fn pair_guards(sources: Vec<Condition>, targets: Vec<Condition>) -> GuardPairs {
     let pairs = GuardPairs {}
-    for by in [GuardKey.Exact, GuardKey.Value, GuardKey.Direction, GuardKey.Operand] {
+    for by in [GuardKey.Exact, GuardKey.Source, GuardKey.Receiver, GuardKey.Value, GuardKey.Direction, GuardKey.Operand] {
         if pairs.old.len() == sources.len() { break }
         let left = condition_index(sources, pairs.old, by)
         let right = condition_index(targets, pairs.new, by)
@@ -483,6 +491,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     let pairs = pair_guards(sources, targets)
     for k in 0..sources.len() {
         let a = sources[k]
+        if a.presence { continue }
         if (try pairs.old.get(k)) is .Ok(i) {
             let b = targets[i]
             if same_boundary(a, b) { continue }
