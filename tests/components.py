@@ -337,6 +337,24 @@ let position: number, value: import('./b').Value;
         self.write("a.ts", "type Amount = number\nuse(import('./b'))")
         self.assertTrue(self.report("coupling")["findings"][0]["runtime_cycle"])
 
+    def test_scan_health_counts_runtime_groups_like_coupling(self):
+        self.write("a.ts", "import type { B } from './b';")
+        self.write("b.ts", "import './a';")
+        self.write("types.ts", "import type { T } from './types';")
+        self.write("values.ts", "export const x = 0;")
+        for count, code in ((0, "export const x = 0;"), (1, "import './values';"),
+                            (2, "import './values'; import './a';")):
+            self.write("values.ts", code)
+            if count == 2:
+                self.write("a.ts", "import type { B } from './b'; import './b';")
+            summary = self.report("coupling")["cycle_summary"]
+            self.assertEqual(summary["runtime"], count)
+            for args in ((), ("--path=types.ts",)):
+                health = self.report("scan", *args)["health"]
+                self.assertEqual(health["cycles"]["count"], summary["cycles"])
+                self.assertEqual(health["cycles"]["runtime"], count)
+                self.assertNotIn("runtime", health["metrics"])
+
     def test_runtime_count_distinguishes_mixed_groups_with_and_without_value_cycles(self):
         self.write("a.ts", "import './b';")
         self.write("b.ts", "type A = import('./a').A;")

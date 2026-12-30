@@ -369,21 +369,77 @@ priv fn unique_call(calls: LocalCalls, scope: u64) -> Option<u64> {
     .Some(sites[0])
 }
 
-// The entire body must return this exact call. An earlier exit, a
-// conversion or a newline after return can change what reaches the caller.
+// A return arm must consist entirely of the returned expression.
+priv fn return_arm(t: Vec<Token>, mut next: u64) -> Option<HandlerBody> {
+    let start = next
+    let braced = word(t, start) == "{"
+    let first = if braced { start + 1 } else { start }
+    if !returns_value(t, first) { return .None }
+    let end = guard_statement_end(t, first)
+    next = after_statement(t, end)
+    if braced {
+        if next != t[start].mate { return .None }
+        next += 1
+    }
+    .Some(handler_body(t, first, end))
+}
+
+priv fn constant_arm(t: Vec<Token>, body: HandlerBody) -> bool {
+    if body.start + 1 == body.end { return atomic_value(t, body.start) }
+    if !returned_object(t, body) { return false }
+    let fields = plain_fields(t, body.start)
+    if fields.is_empty() { return body.start + 2 == body.end }
+    for field in fields {
+        if field.end != field.start + 1 || !atomic_value(t, field.start) { return false }
+    }
+    true
+}
+
+priv fn forwards_call(t: Vec<Token>, body: HandlerBody, call: u64) -> bool {
+    let first = if word(t, body.start) == "await" { body.start + 1 } else { body.start }
+    first == call && body.end == after_group(t, call + 1)
+}
+
+priv fn forwarding_pair(t: Vec<Token>, yes: HandlerBody, no: HandlerBody, call: u64) -> bool {
+    (forwards_call(t, yes, call) && constant_arm(t, no)) ||
+        (forwards_call(t, no, call) && constant_arm(t, yes))
+}
+
+priv fn conditional_forward(t: Vec<Token>, s: Scope, call: u64) -> bool {
+    if word(t, s.first) == "if" && paired(t, s.first + 1) {
+        let next = after_group(t, s.first + 1)
+        let .Some(yes) = return_arm(t, mut next) else { return false }
+        if word(t, next) == "else" { next += 1 }
+        let .Some(no) = return_arm(t, mut next) else { return false }
+        return next == s.limit && forwarding_pair(t, yes, no, call)
+    }
+    if !returns_value(t, s.first) && before(t, s.first) != "=>" { return false }
+    let value = handler_body(t, s.first, s.limit)
+    forwards_call(t, value, call) || ternary_forward(t, value, call)
+}
+
+priv fn ternary_forward(t: Vec<Token>, value: HandlerBody, call: u64) -> bool {
+    let i = value.start
+    while i < value.end && word(t, i) != "?" { i = after_group(t, i) }
+    if i >= value.end { return false }
+    let split = i + 1
+    while split < value.end && word(t, split) != ":" { split = after_group(t, split) }
+    if split >= value.end { return false }
+    let yes = handler_body(t, i + 1, split)
+    let no = handler_body(t, split + 1, value.end)
+    forwarding_pair(t, yes, no, call)
+}
+
+// Follow an exact return, including a branch whose alternative is constant.
 priv fn returning_scope(t: Vec<Token>, scopes: Vec<Scope>, call: u64) -> Option<u64> {
     match before(t, call) {
-        "return" | "=>" | "(" | "await" => {},
+        "return" | "=>" | "(" | "await" | "?" | ":" => {},
         _ => return .None,
     }
     let cursor: u64 = 0
     let owner = handler_scope(scopes, mut cursor, call)
     if owner == scopes.len() { return .None }
-    let s = scopes[owner]
-    if !returns_value(t, s.first) && before(t, s.first) != "=>" { return .None }
-    let body = handler_body(t, s.first, s.limit)
-    let start = if word(t, body.start) == "await" { body.start + 1 } else { body.start }
-    if start != call || body.end != after_group(t, call + 1) { return .None }
+    if !conditional_forward(t, scopes[owner], call) { return .None }
     .Some(owner)
 }
 
@@ -438,21 +494,106 @@ priv fn consumer_open(t: Vec<Token>, calls: LocalCalls, obj: HandlerBody) -> Opt
     .Some(t[close].mate)
 }
 
-priv fn direct_consumer(t: Vec<Token>, scopes: Vec<Scope>, owner: u64, values: Vec<HandlerBody>) -> bool {
+// A caller can unpack the checked flag before or after an early return.
+// Only skip a direct copy whose binding reaches this exact check.
+priv fn after_flag_binding(t: Vec<Token>, i: u64, use_at: u64) -> u64 {
+    if word(t, i) != "const" || word(t, i + 1) != "{" || !paired(t, i + 1) { return i }
+    let source = after_group(t, i + 1) + 1
+    if source >= use_at || !identifier_at(t, source) { return i }
+    let .Some(open) = object_pattern(t, source, source + 1) else { return i }
+    for binding in object_locals(t, open, source + 1) {
+        if binding.certain && binding.uses.contains(use_at) { return after_statement(t, source + 1) }
+    }
+    i
+}
+
+priv fn earlier_outcome(t: Vec<Token>, mut i: u64, limit: u64) -> str {
+    let result = ""
+    i = after_flag_binding(t, i, limit)
+    while i < limit && word(t, i) == "if" && paired(t, i + 1) {
+        let next = after_group(t, i + 1)
+        if next > limit { break }
+        let .Some(arm) = return_arm(t, mut next) else { return "" }
+        if arm.start + 1 != arm.end || !atomic_value(t, arm.start) { return "" }
+        if !result.is_empty() && t[arm.start].text != result { return "" }
+        result = t[arm.start].text.clone()
+        i = after_flag_binding(t, next, limit)
+    }
+    result
+}
+
+priv fn failure_ternary(t: Vec<Token>, stop: u64, takes_branch: bool, result: str) -> bool {
+    if word(t, stop) != "?" || word(t, stop + 2) != ":" { return false }
+    let arm = if takes_branch { stop + 1 } else { stop + 3 }
+    word(t, arm) == result && (takes_branch || initializer_ends(t, arm, arm + 1))
+}
+
+priv fn failure_return(t: Vec<Token>, start: u64, takes_branch: bool, result: str) -> bool {
+    let stop = start
+    let .Some(yes) = return_arm(t, mut stop) else { return false }
+    if takes_branch { return yes.start + 1 == yes.end && word(t, yes.start) == result }
+    if word(t, stop) == "else" { stop += 1 }
+    let .Some(no) = return_arm(t, mut stop) else { return false }
+    no.start + 1 == no.end && word(t, no.start) == result
+}
+
+// Only identical literal outcomes justify an earlier exit. Compare the
+// branch taken by the failure value, including a false-valued failure.
+priv fn same_failure_exits(t: Vec<Token>, first: u64, value: HandlerBody, positive: bool) -> bool {
+    let i = first
+    let result = earlier_outcome(t, mut i, value.start)
+    if result.is_empty() { return false }
+    let start = value.start
+    let stop = value.end
+    let takes_branch = positive
+    if boolean_test(t, stop) {
+        takes_branch = (positive == (word(t, stop + 1) == "true")) == null_equality(t, stop)
+        stop += 2
+    }
+    if before(t, start) == "!" { start -= 1; takes_branch = !takes_branch }
+    enclosing_parentheses(t, mut start, mut stop)
+    if start != i + 1 { return false }
+    if t[i].text == "return" { return failure_ternary(t, stop, takes_branch, result) }
+    if t[i].text != "if" || t[start].text != "(" { return false }
+    failure_return(t, stop, takes_branch, result)
+}
+
+priv fn direct_consumer(t: Vec<Token>, scopes: Vec<Scope>, owner: u64, values: Vec<HandlerBody>, positive: bool) -> bool {
     if values.is_empty() { return false }
     let cursor: u64 = 0
     for value in values {
         if handler_scope(scopes, mut cursor, value.start) != owner { return false }
     }
-    for i in scopes[owner].first..values[0].start {
-        if t[i].text == "throw" || (t[i].text == "return" && expression_end(t, i) <= values[0].start) { return false }
+    safe_flag_exits(t, scopes[owner].first, values[0], positive)
+}
+
+priv fn safe_flag_exits(t: Vec<Token>, first: u64, value: HandlerBody, positive: bool) -> bool {
+    for i in first..value.start {
+        if t[i].text == "throw" { return false }
+        if t[i].text == "return" && expression_end(t, i) <= value.start {
+            return same_failure_exits(t, first, value, positive)
+        }
     }
     true
 }
 
+// A local result only exists after its initializer has run.
+priv fn local_flag_exits(t: Vec<Token>, obj: HandlerBody, value: HandlerBody, positive: bool) -> bool {
+    if obj.end != obj.start + 1 && object_pattern(t, obj.start, obj.end).is_some() {
+        return safe_flag_exits(t, after_statement(t, obj.end), value, positive)
+    }
+    let local = if obj.end == obj.start + 1 { obj } else { value }
+    if local.end != local.start + 1 { return true }
+    let gap = t[local.start].previous.to_u64()
+    if gap == 0 || gap >= local.start { return true }
+    let .Some(first) = initializer_value(t, local.start - gap - 1, local.start) else { return true }
+    let next = after_statement(t, expression_end(t, first))
+    next <= value.start && safe_flag_exits(t, next, value, positive)
+}
+
 // Follow one local consumer only. Check every use of its parameter with
 // the same write and escape checks as an object read in the caller.
-priv fn consumer_values(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, obj: HandlerBody, field: str, mut via: str) -> Vec<HandlerBody> {
+priv fn consumer_values(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, obj: HandlerBody, field: str, mut step: FlagPath) -> Vec<HandlerBody> {
     let .Some(open) = consumer_open(t, calls, obj) else { return [] }
     let .Ok(owner) = try calls.targets.get(open - 1) else { return [] }
     if unique_call(calls, owner) != .Some(open - 1) { return [] }
@@ -462,13 +603,14 @@ priv fn consumer_values(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, ob
     let .Ok(read) = try calls.reads.get(param) else { return [] }
     if read < s.first || read >= s.limit { return [] }
     let values = property_values(t, HandlerBody { start: read, end: read + 1 }, field, calls)
-    if !direct_consumer(t, scopes, owner, values) { return [] }
-    via = flag_step(via, "${s.name}()")
+    if !direct_consumer(t, scopes, owner, values, step.positive) { return [] }
+    step.via = flag_step(step.via, "${s.name}()")
     values
 }
 
 priv struct FlagPath {
     via: str,
+    positive: bool,
     transferred: bool = false,
 }
 
@@ -477,7 +619,7 @@ priv fn check_flag_read(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope
         branch.line = line
         branch.via = path.via.clone()
     } else if !path.transferred {
-        check_property(mut branch, t, scopes, calls, value, FlagPath { via: path.via.clone(), transferred: true })
+        check_property(mut branch, t, scopes, calls, value, FlagPath { via: path.via.clone(), positive: path.positive, transferred: true })
     } else { branch.unchecked = true }
 }
 
@@ -491,13 +633,20 @@ priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>
     if field.is_empty() { branch.unchecked = true; return }
     if calls.escaped.contains(owner) { branch.unchecked = true }
     for i in sites {
-        let step = FlagPath { via: flag_step(path.via, "${scopes[owner].name}().${field}"), transferred: path.transferred }
+        let step = FlagPath { via: flag_step(path.via, "${scopes[owner].name}().${field}"), positive: path.positive, transferred: path.transferred }
         let .Some(obj) = signal_use(t, scopes, calls, owner, i, mut step.via) else { branch.unchecked = true; continue }
         let values = property_values(t, obj, field, calls)
-        if values.is_empty() { values = consumer_values(t, scopes, calls, obj, field, mut step.via) }
+        if values.is_empty() { values = consumer_values(t, scopes, calls, obj, field, mut step) }
+        else if !local_flag_exits(t, obj, values[0], branch.positive) { branch.unchecked = true; continue }
         if values.is_empty() { branch.unchecked = true }
         for use_at in values { check_flag_read(mut branch, t, scopes, calls, use_at, step) }
     }
+}
+
+priv fn direct_flag_branch(t: Vec<Token>, value: HandlerBody, calls: LocalCalls, positive: bool) -> Option<u64> {
+    let .Some(line) = signal_branch(t, value.start, value.end) else { return .None }
+    if !sole_use(calls, value) || !local_flag_exits(t, value, value, positive) { return .None }
+    .Some(line)
 }
 
 priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, scope: u64, positive: bool) -> FlagBranch {
@@ -507,10 +656,10 @@ priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, sc
         let via = ""
         let .Some(value) = signal_use(t, scopes, calls, scope, i, mut via) else { branch.unchecked = true; continue }
         if !via.is_empty() && !sole_use(calls, value) { branch.unchecked = true; continue }
-        if signal_branch(t, value.start, value.end) is .Some(line) {
+        if direct_flag_branch(t, value, calls, positive) is .Some(line) {
             branch.line = line
             branch.via = move via
-        } else { check_property(mut branch, t, scopes, calls, value, FlagPath { via: move via }) }
+        } else { check_property(mut branch, t, scopes, calls, value, FlagPath { via: move via, positive: positive }) }
     }
     branch
 }
@@ -538,6 +687,22 @@ priv fn catch_owner(path: str, t: Vec<Token>, scopes: Vec<Scope>, scope: u64) ->
     metric_name_id(path, t[scopes[scope].head].line, scopes[scope].name)
 }
 
+priv struct FailureSite {
+    keyword: u64,
+    kind: str,
+}
+
+priv fn silent_finding(path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, scope: u64, site: FailureSite) -> Finding {
+    let i = site.keyword
+    let row = Finding {
+        function: handler_name(scopes, scope),
+        rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
+        reason: failure_reason(site.kind), value: 1, threshold: 0,
+    }
+    if is_web(lang) && scope < scopes.len() { cite_test_diagnostic(mut row, t, scopes[scope], i, site.kind) }
+    row
+}
+
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
@@ -559,11 +724,8 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
             site.owner = catch_owner(path, t, scopes, scope)
             facts.review.catches.insert(report.findings.len(), move site)
         }
-        report.findings.push(Finding {
-            function: handler_name(scopes, scope),
-            rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
-            reason: failure_reason(kind), value: 1, threshold: 0,
-        })
+        let row = silent_finding(path, lang, t, scopes, scope, FailureSite { keyword: i, kind: move kind })
+        report.findings.push(move row)
     }
     if signals.is_empty() && parsers.is_empty() { return }
     let calls = local_calls(t, locals)

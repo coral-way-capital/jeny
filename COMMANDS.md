@@ -1,4 +1,4 @@
-# Using Jeny 0.17.0
+# Using Jeny 0.18.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -232,6 +232,12 @@ In text and JSON, `scan src`, `check src` and `metrics src` include the
 `src/` prefix on files, warnings and both sides of copies. Open those paths
 from the working directory without adding `root` again. When exceptions
 apply, the scan summary shows the suppressed count next to visible findings.
+In scan JSON, `suppressed_findings` lists those rows with the same rule and
+location fields as `findings`. Each row adds `suppression.source` (`allowlist`,
+`inherited-allowlist` or `jeny-ignore-next-line`), `suppression.reason` (empty
+when omitted) and `suppression.location` for the matching side of a copy.
+The list follows path and rule filters. Suppressed rows stay outside the
+active count, score penalties and exit status.
 Directory scans such as `jeny scan src` and `jeny next src` combine local
 exceptions with the allowlists in the checkout's root `jeny.json` and
 `.jeny.json`. A root entry for `src/lib/**` matches `lib/**` inside that
@@ -280,7 +286,10 @@ These describe complete snapshots before report filters or changed-file
 selection. Exclusions, disabled checks, thresholds and rule exceptions
 can affect comparisons. Suppressed scan findings and suppression notices
 are omitted from the numerator. Cycles are counted directly from the
-dependency graph. Use consistent settings to track a project over time.
+dependency graph. `health.cycles.runtime` counts the groups that still
+contain a cycle after removing type-only imports, as in the unfiltered
+`coupling` report. The penalty uses `health.cycles.count` for all groups.
+Use consistent settings to track a project over time.
 Findings determine quality checks.
 
 An incomplete `scan` or `check` exits with status 2. In JSON, `score` and
@@ -331,15 +340,24 @@ the following measurements.
 When a catch sets a boolean flag and the function immediately returns it,
 Jeny can cite a same-file `if` or ternary that checks the call directly or
 tests the first use of a local initialized from it. Jeny follows up to
-two wrappers that return the flag in a plain object. It also follows a
-unique local wrapper that only returns the call. A caller can check
-`result.failed`, destructure the property into a local constant or pass
+two wrappers that return the flag in a plain object. A local dispatcher
+with one caller can return the call unchanged, either unconditionally
+or with a constant on the other path. A caller can check `result.failed`,
+destructure the property into a local constant or pass
 the object to one local decision function that checks the property. For
 a flag set to `true` on failure, `if (result.failed || blocked)` also
-selects the branch on failure. The warning stays visible. JSON marks the
-finding with `"confidence":"low"` when every known use checks the flag.
+selects the branch on failure. An earlier exit can keep the citation when
+it returns the same literal as the failure branch. For example, both a
+blocked request and a failed one might return `"review"`.
+The warning stays visible. JSON marks the finding with
+`"confidence":"low"` when every known use checks the flag.
 A discarded result, a write before the check or an unresolved consumer
 keeps ordinary confidence. Look for `caller branch` in `evidence`.
+
+Inside a recognized test callback, an assertion on rejection, cancellation
+or timeout diagnostics immediately after an empty or undefined fallback
+can add `test assertion` evidence. The warning remains visible. Check that
+the assertion covers the error caught by this handler.
 
 Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
 `.catch(() => ({}))` counts as a silent failure. Upgrading from an older
@@ -450,6 +468,8 @@ Paired names such as `previousPage` and `nextPage` with opposite unit
 steps get the `likely-inverse` label and keep both locations. So do
 adjacent handlers in JSX or object properties that update the same
 destination, including steps clamped with `Math.max` or `Math.min`.
+A block callback can also store the step in a `const` and immediately
+pass that value to a setter such as `setPage(next)`.
 They still appear in findings. A different offset, including
 `- 1` paired with `+ 2`, stays an `inconsistent-duplicate`. When a function
 and its nested callback show the same two differing tokens, one finding
@@ -702,12 +722,17 @@ helper alone need not fail CI.
   including normalized calls and direct local wrappers. A trailing comma in
   a multiline call or after a promise catch callback can change without
   creating a new finding. Review uses the last outer call in a `try`
-  block, so a setup call can move out of the block. If a parse failure
-  previously led to `continue`, a local helper can return `null` and let
-  the caller immediately skip the same iteration. Review checks the
-  parser, input and loop, and warns if the catch covers additional work,
-  even when the handler still uses `continue`. If a callback moves outside
-  the catch, `catch-scope-narrowed` reports that its errors can propagate.
+  block, so a setup call can move out of the block. After an unchanged
+  awaited request, several updates can move into a single helper that
+  receives the update functions. The catch must stay in the same handler
+  with the same fallback.
+  If a parse failure previously led to `continue`, a local helper can
+  return `null` and let the caller immediately skip the same iteration.
+  Review checks the parser, input and loop. Moving `out.push(event)`
+  inside the `try` can swallow an accumulation error. Review warns about
+  this wider scope even when the handler still uses `continue`. If a
+  callback moves outside the catch, `catch-scope-narrowed` reports that
+  its errors can propagate.
   When a list or callback previously received the direct result of
   `JSON.parse`, `valid-null-skipped` points out that the new skip drops
   a valid JSON `null` along with malformed inputs. Plain `JSON.parse`
@@ -723,16 +748,26 @@ helper alone need not fail CI.
   A change to the exported value can appear at its declaration with
   the comparison included as evidence.
   Review follows simple destructured names back to their input fields.
+  It also compares `typeof` checks across extraction. Changing `"string"`
+  to `"number"` selects a different branch, even if the helper renamed
+  the parameter. Changing only the quote style keeps the check equivalent.
   For a renamed local in an extracted helper, review can match a unique
   constant initializer and its inputs. An `indexOf(label) < 0` test can
   become `!text.includes(label)` on the same text and label. Review cites
   the call when an extracted helper drops or reverses the label check.
   A change from `!value` to `value === undefined` can change the result
-  for the empty string.
+  for the empty string. A guard that returns `undefined` before `[label]`
+  or `label?.split(",") ?? []` still matters. Removing or inverting it can
+  let a missing label reach the list expression.
   An early `return undefined` can also move to a helper that supplies
   `[]` to a final `for...of` loop. Review checks that zero iterations
   still lead to `undefined`. A nonempty fallback can trigger a warning,
   including in a conditional expression or after an optional call.
+  A list of empty strings can preserve a search that only returns the
+  first nonempty item. A later qualifying item or another operation in the
+  loop keeps the warning. For a loop over `labels ?? []`, review also
+  checks whether zero iterations give the same `undefined` or zero as the
+  former exit. A zero-initialized counter can supply that result.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
   show a changed threshold or a missing early exit. In a range check,
@@ -748,9 +783,10 @@ helper alone need not fail CI.
   inside a loop or in an extracted helper. A nested branch at the end
   of an iteration can become another `continue`. A changed inner threshold
   is reported separately from the outer comparison. Review follows a direct
-  return into a unique helper and checks renamed inputs, an unmodified
-  local `const` alias of a list and shared trailing results when an update
-  moves behind an early exit.
+  return into a unique helper and checks renamed inputs and shared
+  trailing results when an update moves behind an early exit. It can
+  follow a list through a TypeScript assertion such as `rows as string[]`
+  and up to two unmodified local `const` aliases.
   For a negated validator such as `if (!valid(items))`, review follows
   comparisons returned directly or in a boolean expression. It applies
   the caller's negation and cites that call when a boundary changes.
@@ -763,7 +799,9 @@ helper alone need not fail CI.
   even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
   The same holds for `lines.push(...(await render(rows, fields)))` and
-  for an awaited renderer that fetches the rows itself.
+  for an awaited renderer that fetches the rows itself. The checks can
+  also move into an existing same-file renderer when the spread still
+  calls it with the same arguments.
   Review also follows a local spread in the next statement and compares
   trailing elements when a fresh list is returned directly.
   Passing the list as a single argument adds one element.

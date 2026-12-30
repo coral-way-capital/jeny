@@ -510,6 +510,32 @@ export function read(lines) {
         self.assertEqual(row["rule"], "new-silent-failure")
         self.assertIn("transform", row["reason"])
 
+    def test_parse_catch_widened_to_cover_accumulation(self):
+        loop = """export function collect(rows) {
+  const out = [];
+  for (const row of rows) {
+    %s
+  }
+  return out;
+}"""
+        outside = "let event; try { event = JSON.parse(row); } catch { continue; } out.push(event);"
+        inside = "try { out.push(JSON.parse(row)); } catch { continue; }"
+        split = "try { const event = JSON.parse(row); out.push(event); } catch { continue; }"
+        before = self.write("before.ts", loop % outside)
+        after = self.write("after.ts", loop % inside)
+        args = (before, after, "--fail-on-findings")
+        for target in (inside, split):
+            after.write_text(loop % target)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("push", row["reason"])
+            self.assertIn("scope", row["reason"])
+        after.write_text(loop % outside.replace("event", "value"))
+        self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % split)
+        after.write_text(loop % inside)
+        self.assertFalse(self.review(*args)["findings"])
+
     def test_parse_helper_called_inside_the_original_catch(self):
         before = """export function read(lines, transform) {
   const items = [];
@@ -714,6 +740,33 @@ export function read(lines) {
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
         self.assertIn("fallback null", row["reason"])
 
+    def test_undefined_parse_skip_only_reports_the_callback_leaving_the_catch(self):
+        loop = """export function events(rows: string[], onEvent: (ev: unknown) => void) {
+  for (const row of rows) {
+    %s
+  }
+}"""
+        before = self.write("before.ts", loop % "try { onEvent(JSON.parse(row)); } catch { continue; }")
+        moved = """function parseEvent(raw: string) {
+  try { return JSON.parse(raw); } catch { return undefined; }
+}
+""" + loop % """const ev = parseEvent(row);
+    if (ev === undefined) continue;
+    onEvent(ev);"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "catch-scope-narrowed")
+        self.assertIn("onEvent", row["reason"])
+        self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        after.write_text(moved.replace("return JSON.parse(raw)", "return transform(JSON.parse(raw))"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual({r["rule"] for r in rows}, {"catch-scope-narrowed", "new-silent-failure"})
+        before.write_text(loop % "onEvent(JSON.parse(row));")
+        after.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "new-silent-failure")
+
     def test_moved_parse_keeps_or_narrows_the_protected_operations(self):
         path = self.write("process.ts", """export async function process(lines) {
   for (const line of lines) {
@@ -781,6 +834,38 @@ export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""
             after.write_text(version)
             row, = self.review(*args, code=1)["findings"]
             self.assertEqual(row["symbol"], "apply")
+
+    def test_protected_updates_extracted_after_an_unchanged_request(self):
+        updates = """setItems(items => items.filter(item => item.id !== id));
+      setCount(count => count + 1);"""
+        handler = """export function actions(setItems, setCount) {
+  const save = async (id: string) => {
+    try {
+      await fetch("/items/" + id, { method: "PUT" });
+      %s
+    } catch { /* ignore */ }
+  };
+  const reset = async () => { try { await clear(); } finally { finish(); } };
+  return { save, reset };
+}"""
+        before = self.write("before/actions.ts", handler % updates)
+        moved = ("import { applySaved } from './updates';\n"
+                 + handler % "applySaved(id, setItems, setCount);")
+        after = self.write("after/actions.ts", moved)
+        self.write("after/updates.ts", "export function applySaved(id, setItems, setCount) { " + updates + " }")
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for change, symbol in ((moved.replace("PUT", "DELETE"), "save"),
+                               (moved.replace("/* ignore */", "return false;"), "save"),
+                               (moved.replace("finally", "catch {} finally"), "actions.reset"),
+                               (moved.replace("applySaved(id, setItems, setCount)", "archive(id)"), "save")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], symbol)
+        before.write_text((handler % updates).replace("catch { /* ignore */ }", "catch (err) { throw err; }"))
+        after.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["symbol"], "save")
 
     def test_moved_named_handler_can_leave_a_followup_outside_its_catch(self):
         before = """export function actions() {
@@ -1307,6 +1392,44 @@ function update(rows) {
             after.write_text(moved.replace("const items = rows;", alias).replace("=== 0", "<= 1"))
             self.assertFalse(self.review(before, after, "--rule=threshold-change")["findings"])
 
+    def test_polling_guard_follows_assertions_and_two_unmodified_aliases(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) save(result.pending);
+  return result;
+}""")
+        template = """export function poll(result) {
+  %s
+  return result;
+}
+function update(rows: string[]) {
+  %s
+  if (%s.length === 0) return;
+  save(%s);
+}"""
+        after = self.write("after.ts", "")
+        args = (before, after, "--fail-on-findings")
+        for local in ("const items = rows as string[];",
+                      "const first = rows; const items = first;",
+                      "const first = rows as string[]; const items = first as string[];"):
+            for moved in (template % ("update(result.pending);", local, "items", "items"),
+                          template % (local.replace("rows", "result.pending") + " update(items);",
+                                      "", "rows", "rows")):
+                with self.subTest(source=moved):
+                    after.write_text(moved)
+                    self.assertFalse(self.review(*args)["findings"])
+                    after.write_text(moved.replace("=== 0", "<= 1"))
+                    row, = self.review(*args, code=1)["findings"]
+                    self.assertEqual(row["rule"], "threshold-change")
+                    self.assertIn("result.pending.length = 1", row["reason"])
+        local = "const first = rows; const items = first;"
+        after.write_text(template % ("update(result.pending);", local, "items", "first"))
+        self.assertFalse(self.review(*args)["findings"])
+        for mutation in ("rows.pop();", "first.length = 0;", "items.push('a');", "change(first);"):
+            local = "const first = rows; const items = first; " + mutation
+            moved = template % ("update(result.pending);", local, "items", "items")
+            after.write_text(moved.replace("=== 0", "<= 1"))
+            self.assertFalse(self.review(*args, "--rule=threshold-change")["findings"])
+
     def test_update_guard_follows_a_list_alias_at_the_call_site(self):
         before = self.write("before.ts", """export function poll(result) {
   if (result.pending.length > 0) { save(result.pending); }
@@ -1457,6 +1580,31 @@ function section(rows) {
             path.write_text(code.replace("return []", 'return ["extra"]'))
             row, = self.review("--fail-on-findings", code=1)["findings"]
             self.assertEqual(row["rule"], "boundary-change")
+
+    def test_guard_moves_inside_an_existing_awaited_grid_renderer(self):
+        original = """export async function report(rows, cols) {
+  const out = [];
+  if (rows.length > 0 && cols.length > 0) out.push(...(await renderGrid(rows, cols)));
+  return out;
+}
+async function renderGrid(rows, cols) {
+  return [format(rows, cols)];
+}"""
+        before = self.write("before.ts", original)
+        moved = original.replace("if (rows.length > 0 && cols.length > 0) ", "").replace(
+            "return [format", "if (rows.length === 0 || cols.length === 0) return [];\n  return [format")
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        changed = moved.replace('return [];', 'return ["empty"];')
+        after.write_text(changed.replace("out.push", "if (rows.length > 0 && cols.length > 0) out.push"))
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(changed)
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual({r["before"] for r in rows}, {"rows.length > 0", "cols.length > 0"})
+        for row in rows:
+            self.assertEqual((row["rule"], row["symbol"]), ("boundary-change", "renderGrid"))
+            self.assertIn("nonempty", row["reason"])
 
     def test_awaited_renderer_must_spread_an_empty_result_and_keep_the_output(self):
         path = self.write("display.ts", """export async function display(rows, fields) {
@@ -2006,6 +2154,47 @@ function separate(input, separator) {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["location"]["line"]), ("guard-removed", 2))
 
+    def test_extracted_label_guard_dominates_a_returned_list(self):
+        for result in ('label?.split(",") ?? []', '[label]'):
+            for check, inverse in (("!label", "label"), ("label === undefined", "label !== undefined")):
+                with self.subTest(result=result, check=check):
+                    guard = f"if ({check}) return undefined;"
+                    body = f"""  const label = rows.find(row => row.length);
+  {guard}
+  return {result};
+}}"""
+                    before = self.write("before.ts", "export function read(rows) {\n" + body)
+                    moved = ("export function read(rows) { return parts(rows); }\n"
+                             "function parts(rows) {\n" + body)
+                    after = self.write("after.ts", moved)
+                    args = (before, after, "--fail-on-findings")
+                    self.assertFalse(self.review(*args)["findings"])
+                    for edit in ("", f"if ({inverse}) return undefined;"):
+                        after.write_text(moved.replace(guard, edit))
+                        row, = self.review(*args, code=1)["findings"]
+                        self.assertIn(row["rule"], {"boundary-change", "guard-removed"})
+                        self.assertEqual(row["before"], check)
+
+    def test_extracted_typeof_guard_tracks_the_discriminator(self):
+        before = self.write("before.ts", '''export function read(v: string | number) {
+  if (typeof v === "string") return v;
+  return undefined;
+}''')
+        moved = """export function read(v: string | number) { return pick(v); }
+function pick(value: string | number) {
+  if (typeof value === 'string') return value;
+  return undefined;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for test in ("typeof value === 'number'", "typeof value !== 'string'"):
+            after.write_text(moved.replace("typeof value === 'string'", test))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 3))
+            self.assertEqual(row["before"], 'typeof v === "string"')
+            self.assertEqual(row["after"], test)
+
     def test_extracted_string_guard_distinguishes_the_empty_string(self):
         before = self.write("before.ts", """export function read(source: string) {
   const value = source.trim();
@@ -2045,6 +2234,30 @@ function check(text: string) {
             after.write_text(changed)
             row, = self.review(*args, code=1)["findings"]
             self.assertIn('""', row["examples"])
+
+    def test_blank_fallback_only_skips_a_pure_nonempty_search(self):
+        loop = 'for (const item of %s) { if (item.length > 0) return item; }'
+        source = """export function first(rows) {
+  const label = rows[0];
+  if (!label) return undefined;
+  %s
+}""" % (loop % 'label.split(",")')
+        before = self.write("before.ts", source)
+        after = self.write("after.ts", "")
+        args = (before, after, "--fail-on-findings")
+        fallback = 'rows[0]?.split(",") ?? [""]'
+        for moved in ("export function first(rows) { " + loop % fallback + " }",
+                      "export function first(rows) { " + loop % 'parts(rows)' + " }\n"
+                      "function parts(rows) { return " + fallback + "; }"):
+            for blank in ('[""]', "['', '',]", '[]'):
+                after.write_text(moved.replace('[""]', blank))
+                self.assertFalse(self.review(*args)["findings"])
+            for changed in (moved.replace('[""]', '["", "other"]'), moved.replace('[""]', '[" "]'),
+                            moved.replace("if (item", "record(item); if (item"),
+                            moved.replace("length > 0", "length >= 0")):
+                after.write_text(changed)
+                rows = self.review(*args, code=1)["findings"]
+                self.assertIn("boundary-change", {r["rule"] for r in rows})
 
     def test_missing_label_fallback_is_compared_at_the_loop_input(self):
         before = self.write("before.ts", """export function first(lines) {
@@ -2153,6 +2366,70 @@ function first(rows) {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual(row["rule"], "boundary-change")
         self.assertIn("nonempty", row["reason"])
+
+    def test_empty_guard_replaced_by_an_empty_loop_input(self):
+        original = """export function find(labels?: string[]) {
+  if (!labels || labels.length === 0) return undefined;
+  for (const label of labels) {
+    if (label.length > 0) return label;
+  }
+  return undefined;
+}"""
+        moved = original.replace("if (!labels || labels.length === 0) return undefined;",
+                                 "const list = labels ?? [];").replace("of labels", "of list")
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for source in (moved, moved.replace("  return undefined;\n}", "}"),
+                       moved.replace("const list = labels ?? [];\n  ", "").replace("of list", "of labels ?? []")):
+            after.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        for check in ("labels == null || labels.length === 0", "labels === undefined || labels.length === 0",
+                      "!labels?.length", "!labels || !labels.length"):
+            before.write_text(original.replace("!labels || labels.length === 0", check))
+            after.write_text(moved)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(moved.replace("?? []", '?? ["extra"]'))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("guard-removed", {r["rule"] for r in rows})
+        before.write_text(original.replace("!labels ||", "!other ||"))
+        after.write_text(moved)
+        self.assertTrue(self.review(*args, "--rule=guard-removed", code=1)["findings"])
+        before.write_text(original)
+        for changed in (moved.replace("?? []", '?? ["extra"]'), moved.replace("of list", "of other"),
+                        moved.replace("return undefined;", "return 1;"),
+                        moved.replace("for (", "record(); for ("), moved.replace("?? []", "?? build()")):
+            after.write_text(changed)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("guard-removed", {r["rule"] for r in rows})
+
+    def test_redundant_zero_return_on_a_renamed_loop_input(self):
+        original = """export function count(items: string[]) {
+  if (items.length === 0) return 0;
+  let total = 0;
+  for (const item of items) total += item.length;
+  return total;
+}"""
+        moved = original.replace("  if (items.length === 0) return 0;\n", "").replace("items", "batch")
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--rule=guard-removed", "--fail-on-findings")
+        for source in (moved, moved.replace("total += item.length;", "{ total += item.length; }")):
+            after.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        before.write_text(original.replace("return total;", "return 0;"))
+        after.write_text(moved.replace("return total;", "return 0;"))
+        self.assertFalse(self.review(*args)["findings"])
+        before.write_text(original)
+        for changed in (moved.replace("total = 0", "total = 1"), moved.replace("return total", "return 2"),
+                        moved.replace("return total", "return 0"), moved.replace("+=", "-="),
+                        moved.replace("of batch", "of other"), moved.replace("for (", "save(); for (")):
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["before"], "items.length === 0")
+        before.write_text(original.replace("=== 0", "<= 1"))
+        after.write_text(moved)
+        self.assertTrue(self.review(*args, code=1)["findings"])
 
     def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
         path = self.write("window.ts", """export function read(lines) {

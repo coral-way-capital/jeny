@@ -35,6 +35,42 @@ class QualityTests(unittest.TestCase):
         self.run_cmd("git", "add", "-A")
         self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
 
+    def test_duplicate_ids_survive_counterpart_rematching(self):
+        def block(name, amount=4):
+            return (f"export function count({name}) {{\n"
+                    f"  record({name});\n"
+                    f"  return {name} + {amount};\n"
+                    "}\n")
+
+        self.write("b.ts", block("value"))
+        self.write("c.ts", block("value"))
+        args = ("scan", "--min-lines=3", "--min-tokens=14")
+        first, = self.report(*args)["findings"]
+        self.assertEqual(first["original"]["path"], "b.ts")
+        self.write("a.ts", block("value"))
+        self.write("c.ts", "// moved down\n" + block("value"))
+        rows = self.report(*args)["findings"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["duplicate_id"] for r in rows}, {first["duplicate_id"]})
+        self.assertEqual(len({r["location_id"] for r in rows}), 2)
+        second = next(r for r in rows if r["location"]["path"] == "c.ts")
+        self.assertEqual(second["original"]["path"], "a.ts")
+        self.assertEqual(second["location_id"], first["location_id"])
+        self.assertNotEqual(second["original_id"], first["original_id"])
+        reverse = self.report(*args, "--path=a.ts")["findings"]
+        self.assertEqual({r["original_id"] for r in reverse}, {r["location_id"] for r in rows})
+        self.assertEqual({r["location_id"] for r in reverse}, {second["original_id"]})
+        self.write("a.ts", block("item"))
+        self.write("b.ts", block("thing"))
+        renamed = self.report(*args)["findings"]
+        self.assertEqual({r["rule"] for r in renamed}, {"renamed-duplicate"})
+        self.assertEqual({r["duplicate_id"] for r in renamed}, {first["duplicate_id"]})
+        self.write("b.ts", block("value", 9))
+        self.write("c.ts", block("value", 9))
+        (self.dir / "a.ts").unlink()
+        changed, = self.report(*args)["findings"]
+        self.assertNotEqual(changed["duplicate_id"], first["duplicate_id"])
+
     def test_duplicate_fragments_stop_before_the_next_test_title(self):
         body = """describe('%s', () => {
   it('first %s', () => {
@@ -341,6 +377,97 @@ function decide(status: Status, pending: boolean) {
                      source + "decide(other, false);", source + "register(decide);"):
             self.assertNotIn("confidence", self.signal_report(code))
 
+    def test_failure_flag_after_earlier_consumer_exits(self):
+        source = """function read() { return { failed: attempt() }; }
+export function route(blocked) { return decide(read(), blocked); }
+function decide(status, blocked) {
+  if (blocked) return "review";
+  if (status.failed) return "review";
+  return "verified";
+}
+"""
+        for code in (source, source.replace('return "review";', '{ return "review"; }'),
+                     source.replace('if (blocked)', 'if (paused) return "review"; if (blocked)'),
+                     source.replace('if (status.failed) return "review";\n  return',
+                                    'return status.failed ? "review" :')):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 10)
+            self.assertIn("decide", evidence["detail"])
+        for code in (source.replace('"review"', '"verified"', 1),
+                     source.replace('if (blocked)', 'if (paused) return "verified"; if (blocked)'),
+                     source.replace("status.failed)", "!status.failed)"),
+                     source.replace("if (blocked)", "if (blocked) throw err; if (blocked)"),
+                     source + "read();"):
+            self.assertNotIn("confidence", self.signal_report(code))
+
+        direct = """function read() { return { failed: attempt() }; }
+export function route(blocked) {
+  const status = read();
+  if (blocked) return "review";
+  if (status.failed) return "review";
+  return "verified";
+}"""
+        self.assertEqual(self.signal_report(direct)["confidence"], "low")
+        self.assertNotIn("confidence", self.signal_report(direct.replace('"review"', '"verified"', 1)))
+
+    def test_early_exit_checked_for_local_and_unpacked_failure_flags(self):
+        wrapper = "function read() { return { failed: attempt() }; }\n"
+        for initializer in ("const failed = attempt();", "const { failed } = read();",
+                            "const failed = read().failed;"):
+            prefix = "" if "attempt()" in initializer else wrapper
+            source = prefix + """export function route(blocked) {
+  %s
+  if (blocked) return "review";
+  if (failed) return "review";
+  return "verified";
+}""" % initializer
+            with self.subTest(initializer=initializer):
+                self.assertEqual(self.signal_report(source)["confidence"], "low")
+                for changed in (source.replace('"review"', '"verified"', 1),
+                                source.replace('if (blocked)', 'if (blocked) throw error; if (blocked)'),
+                                source.replace('if (failed)', 'if (!failed)'),
+                                source.replace('return "verified";', 'audit(failed); return "verified";')):
+                    self.assertNotIn("confidence", self.signal_report(changed))
+        for unpack in ('const { failed } = status; if (blocked) return "review";',
+                       'if (blocked) return "review"; const { failed } = status;'):
+            copy = wrapper + f"""export function route(blocked) {{
+  const status = read();
+  {unpack}
+  if (failed) return "review";
+  return "verified";
+}}"""
+            self.assertEqual(self.signal_report(copy)["confidence"], "low")
+            self.assertNotIn("confidence", self.signal_report(copy.replace('"review"', '"verified"', 1)))
+
+    def test_failure_flag_through_one_conditional_forwarding_path(self):
+        source = """function read() { return { failed: attempt() }; }
+function dispatch(blocked) { %s }
+function decide(status) {
+  if (status.failed) return "review";
+  return "verified";
+}
+export function route(blocked) { return decide(dispatch(blocked)); }
+"""
+        for body in ("if (blocked) return { failed: true }; return read();",
+                     "if (!blocked) { return read(); } else { return false; }",
+                     "return blocked ? { failed: true } : read();",
+                     "if (blocked) return null; return (read());"):
+            row = self.signal_report(source % body)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 9)
+            for name in ("dispatch", "decide"):
+                self.assertIn(name, evidence["detail"])
+        for body in ("if (blocked) return cached; return read();",
+                     "if (blocked) return null; return change(read());",
+                     "if (blocked) return null; const r = read(); r.failed = false; return r;"):
+            self.assertNotIn("confidence", self.signal_report(source % body))
+        forwarded = source % "if (blocked) return false; return read();"
+        for extra in ("read();", "dispatch(false);", "register(dispatch);"):
+            self.assertNotIn("confidence", self.signal_report(forwarded + extra))
+
     def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
         source = """async function run() { return { failed: attempt(), id: 1 }; }
 export async function route() {
@@ -412,6 +539,41 @@ export function route(blocked) {
         self.assertFalse(failures((catch % "fallback(log())") + "\nfunction fallback(){return []}"))
         self.assertFalse(failures((catch % "fallback()").replace("(raw) {", "(raw, fallback) {") +
                                   "\nfunction fallback(){return []}"))
+
+    def test_expected_rejection_cites_the_following_diagnostic_assertion(self):
+        def report(body):
+            self.write("queue.test.ts", body)
+            row, = self.report("scan", "--rule=silent-failure")["findings"]
+            return row
+
+        source = """test("rejects", async () => {
+  await pending.catch(() => undefined);
+  %s
+});"""
+        for check in ("expect(stats.rejections).toBe(1);",
+                      "assert.strictEqual(stats.checkoutTimeouts, 1);",
+                      "expect(diagnostics()).toMatchObject({ cancelled: 1 });"):
+            row = report(source % check)
+            self.assertIn("test", row["reason"])
+            self.assertIn("failure diagnostics", row["reason"])
+            assertion, = row["evidence"]
+            self.assertEqual((assertion["role"], assertion["location"]["line"]), ("test assertion", 3))
+        observed = source % "expect(stats.rejected).toEqual(1);"
+        caught = observed.replace("await pending.catch(() => undefined);", "try { await pending; } catch (err) {}")
+        self.assertEqual(report(caught)["evidence"][0]["role"], "test assertion")
+        later = observed.replace("expect(stats", "expect(started).toBe(true);\n  expect(stats")
+        self.assertEqual(report(later)["evidence"][0]["location"]["line"], 4)
+        for code in (source % "", source % "expect(stats.total).toBe(1);",
+                     source % 'expect(message).toBe("rejected");',
+                     source % "log(stats.rejections);", source % "expect(stats.rejections);",
+                     source % "function later() { expect(stats.rejections).toBe(1); }",
+                     (source % "") + '\nit("another", () => { expect(stats.rejections).toBe(1); });',
+                     observed.replace("test(", "describe("),
+                     observed.replace('test("rejects", async () =>', "async function run()").replace("});", "}")):
+            row = report(code)
+            self.assertIn("Possible swallowed error", row["reason"])
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
 
     def test_empty_object_fallback_and_intentional_recovery_guidance(self):
         self.write("handler.ts", """export function read() { try { load() } catch { return {}; } }
@@ -638,6 +800,31 @@ function next(n) { return go(n + 2, true); }""")
         self.assertEqual(compare(gap="    <span>More</span>\n")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
+
+    def test_inverse_steps_stored_in_jsx_callback_blocks(self):
+        def compare(right="+ 1", action="setPage(next);", multiline=False, semicolons=True):
+            def handler(step):
+                block = f"const next = page {step}; {action}"
+                if multiline:
+                    block = "\n      " + block.replace("; ", ";\n      ") + "\n    "
+                if not semicolons:
+                    block = block.replace(";", "")
+                return "<button onClick={() => { " + block + " }} />"
+
+            self.write("pager.tsx", "export function Pager() { return <>\n    " +
+                       handler("- 1") + "\n    " + handler(right) + "\n  </>; }")
+            row, = self.report("drift")["findings"]
+            return row
+
+        for multiline in (False, True):
+            row = compare(multiline=multiline)
+            self.assertEqual(row["rule"], "likely-inverse")
+            changed = compare("+ 2", multiline=multiline)
+            self.assertEqual((changed["rule"], changed["before"], changed["after"]),
+                             ("inconsistent-duplicate", "- 1", "+ 2"))
+        self.assertEqual(compare(multiline=True, semicolons=False)["rule"], "likely-inverse")
+        for action in ("setPage(page);", "audit(next);", "setPage(convert(next));", "log(); setPage(next);"):
+            self.assertEqual(compare(action=action)["rule"], "inconsistent-duplicate")
 
     def test_inverse_steps_in_object_properties_and_clamped_click_handlers(self):
         for template in (

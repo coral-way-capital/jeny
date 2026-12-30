@@ -185,11 +185,18 @@ priv fn compare_inputs(mut out: Outcome, old: Revision, new: Revision) {
 // An empty iterable can preserve an undefined return if the loop is the
 // only remaining work and its zero-iteration path still returns undefined.
 @derive(Copy, Eq)
-priv enum GuardReturn { Other, Undefined, EmptyList, NonemptyList, EmptyLoop }
+priv enum GuardReturn { Other, Undefined, EmptyList, BlankList, NonemptyList, EmptyLoop }
 
 priv fn list_result(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
     if word(t, first) != "[" || after_group(t, first) != end { return .Other }
-    if first + 2 == end { .EmptyList } else { .NonemptyList }
+    if first + 2 == end { return .EmptyList }
+    let i = first + 1
+    while i + 1 < end {
+        if t[i].text != "\"\"" && t[i].text != "''" { return .NonemptyList }
+        if i + 2 < end && t[i + 1].text != "," { return .NonemptyList }
+        i += 2
+    }
+    .BlankList
 }
 
 // A helper can fold the tested initializer directly into the optional
@@ -262,12 +269,42 @@ priv fn fallback_result(t: Vec<Token>, mut row: Condition, arm: HandlerBody, ite
     true
 }
 
-priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
-    let body = handler_body(t, first, limit)
+// A preceding exit decides which inputs reach the returned list. Do
+// not pair its guard twice with a fallback on the same binding.
+priv fn guarded_list(rows: Vec<Condition>, first: u64, operand: str) -> bool {
+    if rows.is_empty() { return false }
+    let prior = rows[rows.len() - 1]
+    prior.flow.returned_at == first && prior.flow.result == .Undefined && prior.operand == operand
+}
+
+priv fn returned_item(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, body: HandlerBody) {
+    let item = body.start + 1
+    if input_path_end(t, item, body.end - 1) != body.end - 1 { return }
+    let path = tokens_text(t, item, body.end - 1)
+    if guarded_list(rows, first, path) { return }
+    rows.push(Condition {
+        operand: move path, kind: .Truth, literal: tokens_text(t, body.start, body.end),
+        operator: "<", value: 0, line: t[item].line, start: item, end: body.end - 1,
+        flow: GuardFlow { result: .NonemptyList },
+    })
+}
+
+priv fn fallback_operator(t: Vec<Token>, body: HandlerBody) -> u64 {
     let op = body.start
     while op < body.end && t[op].text != "?" && t[op].text != "?." { op = after_group(t, op) }
+    op
+}
+
+priv fn fallback_guard(mut rows: Vec<Condition>, t: Vec<Token>, first: u64, limit: u64, iterated: bool = false) {
+    let body = handler_body(t, first, limit)
+    if !iterated && list_result(t, body.start, body.end) == .NonemptyList {
+        returned_item(mut rows, t, first, body)
+        return
+    }
+    let op = fallback_operator(t, body)
     if op >= body.end { return }
     let .Some(check) = fallback_test(t, body.start, op) else { return }
+    if !iterated && guarded_list(rows, first, check.operand) { return }
     let row = check.clone()
     let .Some(arm) = missing_arm(t, mut row, body.end) else { return }
     if arm.start < arm.end && fallback_result(t, mut row, arm, iterated) { rows.push(move row) }
@@ -280,11 +317,11 @@ priv fn guard_return(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
 }
 
 priv fn changed_loop_result(a: GuardFlow, b: GuardFlow) -> bool {
-    a.result == .Undefined && (b.result == .EmptyList || b.result == .NonemptyList)
+    a.result == .Undefined && (b.result == .EmptyList || b.result == .NonemptyList || b.result == .BlankList)
 }
 
 priv fn loop_result_detail(b: GuardFlow) -> str {
-    if b.result == .NonemptyList {
+    if b.result == .NonemptyList || b.result == .BlankList {
         return "The former exit returned undefined. A nonempty fallback can now run the loop body."
     }
     "Check whether the empty input still leads to the former undefined result."
@@ -342,25 +379,62 @@ priv fn final_iteration(t: Vec<Token>, s: Scope) -> Option<HandlerBody> {
     .Some(HandlerBody { start: header + 4, end: close })
 }
 
+// Recognize only a loop whose entire body returns the current item
+// when nonempty. Any other work makes even a blank iteration observable.
+priv fn skips_blank_items(t: Vec<Token>, input: HandlerBody) -> bool {
+    let item = input.start - 2
+    if before(t, item) != "const" && before(t, item) != "let" { return false }
+    if !identifier_at(t, item) { return false }
+    let body = input.end + 1
+    let braced = word(t, body) == "{"
+    let guard = if braced { body + 1 } else { body }
+    if word(t, guard) != "if" || !paired(t, guard + 1) { return false }
+    let close = t[guard + 1].mate
+    if !nonempty_item(t, guard + 2, close, t[item].text) { return false }
+    returns_current_item(t, body, close, item)
+}
+
+priv fn nonempty_item(t: Vec<Token>, first: u64, close: u64, name: str) -> bool {
+    if word(t, first) != name { return false }
+    if close == first + 1 { return true }
+    if word(t, first + 1) != "." || word(t, first + 2) != "length" { return false }
+    close == first + 3 || (close == first + 5 && word(t, first + 3) == ">" && word(t, first + 4) == "0")
+}
+
+priv fn returns_current_item(t: Vec<Token>, body: u64, close: u64, item: u64) -> bool {
+    let braced = word(t, body) == "{"
+    let next = close + 1
+    let .Some(arm) = return_arm(t, mut next) else { return false }
+    if braced && next != t[body].mate { return false }
+    arm.end == arm.start + 1 && word(t, arm.start) == t[item].text
+}
+
 priv fn final_loop_input(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
     let .Some(input) = final_iteration(t, s) else { return }
+    rev.skips_blanks = skips_blank_items(t, input)
     rev.loop_call = input_provider(t, input.start, input.end)
     rev.loops_over_input = input.start + 1 == input.end && !rev.inputs.is_empty() && rev.inputs[0].read_at == input.start
-    if rev.loop_call.is_empty() { loop_fallback(mut rev.conditions, t, input.start, input.end, spans) }
+    if !rev.loop_call.is_empty() { return }
+    let n = rev.conditions.len()
+    loop_fallback(mut rev.conditions, t, input.start, input.end, spans)
+    if rev.skips_blanks && rev.conditions.len() > n && rev.conditions[n].flow.result == .BlankList {
+        rev.conditions[n].flow.result = .EmptyLoop
+    }
 }
 
 priv fn project_loop(mut target: Condition, r: Revision, helper: Revision, callee: str, right: ReviewIndex, names: Map<str, str>) {
-    if target.flow.result != .EmptyList || helper.asynchronous { return }
-    if iterated_call(r, callee, right, names) { target.flow.result = .EmptyLoop }
+    let blanks = target.flow.result == .BlankList
+    if (target.flow.result != .EmptyList && !blanks) || helper.asynchronous { return }
+    if iterated_call(r, callee, right, names, blanks) { target.flow.result = .EmptyLoop }
 }
 
-priv fn iterated_call(r: Revision, provider: str, right: ReviewIndex, names: Map<str, str>) -> bool {
-    if r.loop_call == provider { return true }
+priv fn iterated_call(r: Revision, provider: str, right: ReviewIndex, names: Map<str, str>, blanks: bool) -> bool {
+    if r.loop_call == provider { return !blanks || r.skips_blanks }
     let name = r.result_shape.call
     let .Some(call) = r.arguments.get_view(name) else { return false }
     if call.provider != provider { return false }
     let .Some(reader) = right.revisions.get_view(helper_id(names, r, name)) else { return false }
-    reader[0].loops_over_input
+    reader[0].loops_over_input && (!blanks || reader[0].skips_blanks)
 }
 
 priv fn shared_input(old: Revision, new: Revision, reader: str) -> str {
@@ -385,20 +459,20 @@ priv fn match_loop_inputs(mut m: RevisionMatches, old: Revision, new: Revision, 
         let helper = helper_id(names, new, name)
         let .Some(provider) = right.revisions.get_view(helper) else { continue }
         let input = ForwardedCall { names: [group[0].inputs[0].name.clone()] }
-        let guards = loop_guards(provider[0], helper, input)
+        let guards = loop_guards(provider[0], helper, input, group[0].skips_blanks)
         if m.loop_guards.contains_str(key) { guards.clear() }
         m.loop_guards.insert(key.to_owned(), move guards)
     }
 }
 
-priv fn loop_guards(provider: Revision, helper: str, input: ForwardedCall) -> Vec<Condition> {
+priv fn loop_guards(provider: Revision, helper: str, input: ForwardedCall, skips_blanks: bool) -> Vec<Condition> {
     let guards: Vec<Condition> = []
     for c in provider.conditions {
-        if provider.asynchronous || (c.flow.result != .EmptyList && c.flow.result != .NonemptyList) { continue }
+        if provider.asynchronous || (c.flow.result != .EmptyList && c.flow.result != .NonemptyList && c.flow.result != .BlankList) { continue }
         let target = c.clone()
         map_source(mut target, provider, input)
         target.helper = helper.clone()
-        if c.flow.result == .EmptyList { target.flow.result = .EmptyLoop }
+        if c.flow.result == .EmptyList || (skips_blanks && c.flow.result == .BlankList) { target.flow.result = .EmptyLoop }
         target.alias = forwarded_operand(c.operand, provider, input)
         guards.push(move target)
     }

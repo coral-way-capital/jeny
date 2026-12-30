@@ -134,7 +134,16 @@ priv struct Change {
 }
 
 @derive(std.Json)
+priv struct Suppression {
+    source: str,
+    reason: str,
+    location: Location,
+}
+
+@derive(std.Json)
 priv struct Finding {
+    @std.Json(omit_empty: true)
+    suppression: Option<Suppression> = .None,
     rule: str,
     location: Location,
     @std.Json(omit_empty: true)
@@ -147,6 +156,12 @@ priv struct Finding {
     value: u64,
     threshold: u64,
     original: Option<Location> = .None,
+    @std.Json(omit_empty: true)
+    duplicate_id: str = "",
+    @std.Json(omit_empty: true)
+    location_id: str = "",
+    @std.Json(omit_empty: true)
+    original_id: str = "",
     @std.Json(omit_empty: true)
     symbol: str = "",
     @std.Json(omit_empty: true)
@@ -199,6 +214,7 @@ priv struct Report {
     summary: Summary = Summary {},
     files: Vec<FileReport> = [],
     findings: Vec<Finding> = [],
+    suppressed_findings: Vec<Finding> = [],
     warnings: Vec<Notice> = [],
 }
 

@@ -1,0 +1,187 @@
+namespace jeny
+
+// A zero-iteration path is comparable only when both functions iterate
+// the same parameter and keep the same loop body and trailing result.
+@derive(Copy)
+priv struct EmptyLoop {
+    guard: u64 = 0,
+    slot: u64 = 0,
+    missing: bool = false,
+    zero: bool = false,
+    counter: bool = false,
+    body: u64 = 0,
+}
+
+priv fn empty_exit(t: Vec<Token>, mut i: u64, mut info: EmptyLoop) -> bool {
+    if word(t, i) != "if" || !paired(t, i + 1) { return false }
+    let close = t[i + 1].mate
+    if !empty_test(t, i + 2, close, mut info) { return false }
+    empty_return(t, close + 1, mut i, mut info)
+}
+
+priv fn length_receiver(t: Vec<Token>, first: u64) -> view str {
+    if word(t, first) == "!" { return word(t, first + 1) }
+    word(t, first)
+}
+
+priv fn missing_prefix(t: Vec<Token>, first: u64) -> u64 {
+    if word(t, first) == "!" && word(t, first + 2) == "||" {
+        if word(t, first + 1) == length_receiver(t, first + 3) { return first + 3 }
+    }
+    if word(t, first + 3) != "||" || !null_equality(t, first + 1) { return first }
+    if missing_literal(word(t, first + 2)) && word(t, first) == length_receiver(t, first + 4) { return first + 4 }
+    first
+}
+
+priv fn empty_test(t: Vec<Token>, start: u64, close: u64, mut info: EmptyLoop) -> bool {
+    let first = missing_prefix(t, start)
+    info.missing = first != start
+    if word(t, first) == "!" && close == first + 4 && word(t, first + 3) == "length" {
+        let op = word(t, first + 2)
+        if op != "." && op != "?." { return false }
+        info.missing = info.missing || op == "?."
+        info.guard = first + 1
+        return true
+    }
+    if !empty_length(t, first, close) { return false }
+    info.guard = first
+    true
+}
+
+priv fn empty_length(t: Vec<Token>, first: u64, close: u64) -> bool {
+    close == first + 5 && word(t, first + 1) == "." && word(t, first + 2) == "length" &&
+        null_equality(t, first + 3) && word(t, first + 4) == "0"
+}
+
+priv fn empty_return(t: Vec<Token>, block: u64, mut i: u64, mut info: EmptyLoop) -> bool {
+    let start = if word(t, block) == "{" { block + 1 } else { block }
+    let end = guard_statement_end(t, start)
+    if guard_return(t, start, end) != .Undefined {
+        if !returns_value(t, start) || end != start + 2 || word(t, start + 1) != "0" { return false }
+        info.zero = true
+    }
+    i = after_statement(t, end)
+    if start != block {
+        if i != t[block].mate { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn loop_input(t: Vec<Token>, start: u64, end: u64, mut info: EmptyLoop) -> bool {
+    if start + 1 == end { return true }
+    if start + 4 != end || word(t, start + 1) != "??" || list_result(t, start + 2, end) != .EmptyList { return false }
+    info.missing = true
+    true
+}
+
+priv fn loop_default(t: Vec<Token>, next: u64, limit: u64, counter: str, mut info: EmptyLoop) -> bool {
+    if undefined_tail(t, next, limit) { return !info.zero }
+    let end = if before(t, limit) == ";" { limit - 1 } else { limit }
+    if !returns_value(t, next) || next + 2 != end { return false }
+    if info.guard != 0 && !info.zero { return false }
+    info.zero = true
+    if word(t, next + 1) == "0" { return true }
+    info.counter = !counter.is_empty() && word(t, next + 1) == counter
+    info.counter
+}
+
+priv struct LoopSetup {
+    alias: u64 = 0,
+    source: u64 = 0,
+    counter: str = "",
+}
+
+// Accept only a literal zero accumulator or a fresh nullish fallback
+// before the loop. An intervening statement could run on an empty input.
+priv fn loop_setup(t: Vec<Token>, mut i: u64, limit: u64, mut info: EmptyLoop) -> Option<LoopSetup> {
+    let setup = LoopSetup {}
+    for _ in 0..2 {
+        let .Some(value) = initializer_value(t, i, limit) else { break }
+        let end = expression_end(t, value)
+        if end == value + 1 && t[value].text == "0" && setup.counter.is_empty() {
+            setup.counter = t[i + 1].text.clone()
+        } else {
+            if setup.alias != 0 || t[i].text != "const" || !loop_input(t, value, end, mut info) { return .None }
+            setup.alias = i + 1
+            setup.source = value
+        }
+        i = after_statement(t, end)
+    }
+    .Some(move setup)
+}
+
+priv fn iteration_header(t: Vec<Token>, open: u64) -> bool {
+    if before(t, open) != "for" || !paired(t, open) || word(t, open + 3) != "of" { return false }
+    word(t, open + 1) == "const" || word(t, open + 1) == "let"
+}
+
+priv fn iteration_input(t: Vec<Token>, open: u64, setup: LoopSetup, spans: Vec<BindingSpan>, mut info: EmptyLoop) -> Option<u64> {
+    let close = t[open].mate
+    let input = open + 4
+    if input >= close || !identifier_at(t, input) { return .None }
+    if setup.alias == 0 {
+        if !loop_input(t, input, close, mut info) { return .None }
+        return .Some(input)
+    }
+    if input + 1 != close || spans[input].declaration != setup.alias { return .None }
+    .Some(setup.source)
+}
+
+priv fn iteration_slot(rev: Revision, spans: Vec<BindingSpan>, source: u64, mut info: EmptyLoop) -> bool {
+    if info.guard != 0 && spans[info.guard].declaration != spans[source].declaration { return false }
+    for k in 0..rev.inputs.len() {
+        if rev.inputs[k].declaration == spans[source].declaration {
+            info.slot = k
+            return true
+        }
+    }
+    false
+}
+
+priv fn iteration_result(t: Vec<Token>, open: u64, limit: u64, counter: str, mut info: EmptyLoop) -> bool {
+    let body = t[open].mate + 1
+    if body >= limit { return false }
+    let end = guard_statement_end(t, body)
+    let braced = t[body].text == "{"
+    let next = if braced { end + 1 } else { after_statement(t, end) }
+    if next > limit || !loop_default(t, next, limit, counter, mut info) { return false }
+    let first = if braced { body + 1 } else { body }
+    info.body = exact_operation(t, first, end, t[open + 2].text)
+    true
+}
+
+priv fn empty_loop(t: Vec<Token>, s: Scope, rev: Revision, spans: Vec<BindingSpan>) -> Option<EmptyLoop> {
+    if rev.inputs.is_empty() || s.first == s.limit { return .None }
+    let info = EmptyLoop {}
+    let i = s.first
+    if word(t, i) == "if" && !empty_exit(t, mut i, mut info) { return .None }
+    let .Some(setup) = loop_setup(t, mut i, s.limit, mut info) else { return .None }
+    let open = i + 1
+    if !iteration_header(t, open) { return .None }
+    let .Some(source) = iteration_input(t, open, setup, spans, mut info) else { return .None }
+    if !iteration_slot(rev, spans, source, mut info) { return .None }
+    if !iteration_result(t, open, s.limit, setup.counter, mut info) { return .None }
+    .Some(info)
+}
+
+// Negated lengths have no comparison token. Record them only after
+// verifying the input binding and the entire zero-iteration path.
+priv fn record_empty_loop(mut rev: Revision, t: Vec<Token>, s: Scope, spans: Vec<BindingSpan>) {
+    let .Some(info) = empty_loop(t, s, rev, spans) else { return }
+    rev.empty_loop = .Some(info)
+    let i = info.guard
+    if i == 0 || before(t, i) != "!" { return }
+    rev.conditions.push(Condition {
+        start: i, end: i + 3, operand: tokens_text(t, i, i + 3), line: t[i].line,
+        operator: "===", value: 0, implicit: true, early: true,
+    })
+}
+
+priv fn redundant_loop_exit(old: Revision, new: Revision, c: Condition) -> bool {
+    let .Some(a) = old.empty_loop else { return false }
+    let .Some(b) = new.empty_loop else { return false }
+    if a.guard == 0 || a.guard != c.start || b.guard != 0 || a.slot != b.slot { return false }
+    if a.missing && !b.missing { return false }
+    a.zero == b.zero && a.counter == b.counter && a.body == b.body
+}

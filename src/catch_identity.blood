@@ -9,6 +9,9 @@ priv struct CatchIdentity {
     owner: str = "",
     first: Option<u64> = .None,
     single: bool = false,
+    request: Option<u64> = .None,
+    updates: Vec<str> = [],
+    passed: Vec<str> = [],
 }
 
 priv fn forwarded_operation(t: Vec<Token>, body: HandlerBody, scopes: Vec<Scope>, locals: LocalFunctions) -> HandlerBody {
@@ -30,6 +33,32 @@ priv fn direct_operation(t: Vec<Token>, s: Scope) -> Option<HandlerBody> {
     .Some(result)
 }
 
+// Match an extraction after the same awaited request only in its
+// original handler. Each protected update must be passed to the helper.
+priv fn protected_updates(mut site: CatchIdentity, t: Vec<Token>, first: u64, end: u64) {
+    let i = first
+    while i < end {
+        if !identifier_at(t, i) || reserved_method(t[i].text) || word(t, i + 1) != "(" || !paired(t, i + 1) { break }
+        let next = after_statement(t, after_group(t, i + 1))
+        if next > end { break }
+        if i == first && next == end {
+            site.passed = forwarded_arguments(t, i + 1).names
+            return
+        }
+        site.updates.push(t[i].text.clone())
+        i = next
+    }
+    if i != end { site.updates.clear() }
+}
+
+priv fn transferred_updates(a: ReviewIndex, b: ReviewIndex, old: u64, new: u64) -> bool {
+    let .Some(left) = a.catches.get_view(old) else { return false }
+    let .Some(right) = b.catches.get_view(new) else { return false }
+    if left.updates.len() < 2 || right.passed.is_empty() || right.passed.contains("") { return false }
+    for name in left.updates { if !right.passed.contains(name) { return false } }
+    true
+}
+
 priv fn catch_identity(t: Vec<Token>, i: u64, kind: str, scopes: Vec<Scope>, locals: LocalFunctions) -> CatchIdentity {
     let body = attempted_operation(t, i)
     let exact = exact_operation(t, body.start, body.end, kind)
@@ -43,16 +72,21 @@ priv fn catch_identity(t: Vec<Token>, i: u64, kind: str, scopes: Vec<Scope>, loc
         if start < stop && before(t, stop) == ")" {
             site.first = .Some(std.hash.wyhash(kind, operation_digest(t, start, stop)))
             site.single = after_statement(t, stop) == i - 1
+            if !site.single && t[start].text == "await" {
+                site.request = .Some(exact_operation(t, start, stop, kind))
+                protected_updates(mut site, t, after_statement(t, stop), i - 1)
+            }
         }
     }
     site
 }
 
 @derive(Copy)
-priv enum CatchBy { Exact, Operation, Forwarded, First }
+priv enum CatchBy { Exact, Operation, Forwarded, First, Updates }
 
 priv fn catch_digest(site: CatchIdentity, by: CatchBy, after: bool) -> Option<u64> {
     match by {
+        .Updates => site.request,
         .Exact => .Some(site.exact),
         .Operation => .Some(site.operation),
         .Forwarded => .Some(site.forwarded),
@@ -105,10 +139,15 @@ priv fn reserve_catches(mut pairs: CatchPairs, a: ReviewIndex, b: ReviewIndex, o
         let .Some(ids) = available.get_view(key) else { continue }
         let n = counts.get(key) ?? 0
         if n >= ids.len() { continue }
+        if pass.by is .Updates && !transferred_updates(a, b, ids[n], i) { continue }
         counts.insert(key, n + 1)
         let _ = pairs.used.insert(ids[n])
         pairs.earlier.insert(i, ids[n])
     }
+}
+
+priv fn owner_required(by: CatchBy) -> bool {
+    by is .First || by is .Updates
 }
 
 // The scan records sites by finding index, even for multiple catches on
@@ -117,8 +156,8 @@ priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<s
     let pairs = CatchPairs {}
     let skips = pair_parse_skips(a, b, mut pairs)
     for owners in [true, false] {
-        for by in [CatchBy.Exact, CatchBy.Operation, CatchBy.Forwarded, CatchBy.First] {
-            if !owners && by is .First { continue }
+        for by in [CatchBy.Exact, CatchBy.Operation, CatchBy.Forwarded, CatchBy.First, CatchBy.Updates] {
+            if !owners && owner_required(by) { continue }
             if pairs.used.len() == a.catches.len() || pairs.earlier.len() == b.catches.len() { break }
             reserve_catches(mut pairs, a, b, order, CatchPass { by: by, owners: owners }, matches)
         }
@@ -423,9 +462,10 @@ priv fn parse_calls(t: Vec<Token>, start: u64, end: u64, parser: u64) -> Vec<str
     let names: Vec<str> = []
     for i in start..end {
         if i == parser || !identifier_at(t, i) || reserved_method(t[i].text) { continue }
-        if t[i].text == "push" && before(t, i) == "." { continue }
         let open = if word(t, i + 1) == "?." { i + 2 } else { i + 1 }
-        if word(t, open) == "(" { names.push(t[i].text.clone()) }
+        if word(t, open) != "(" { continue }
+        if t[i].text == "push" && before(t, i) == "." { names.push("Array.push") }
+        else { names.push(t[i].text.clone()) }
     }
     names
 }
@@ -482,6 +522,9 @@ priv struct ParseMatches {
 
 priv fn changed_parse_call(from: ParseSkip, to: ParseSkip, leaving: bool) -> str {
     for name in from.inside {
+        // Keep the existing delivery evidence when accumulation moves
+        // out of the catch. Newly protected pushes can swallow errors.
+        if leaving && name == "Array.push" { continue }
         if to.inside.contains(name) { continue }
         if leaving && (!to.outside.contains(name) || from.outside.contains(name)) { continue }
         return name.clone()

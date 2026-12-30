@@ -223,11 +223,40 @@ priv fn evidence(pool: Corpus, pair: Region) -> Vec<Change> {
     changes
 }
 
+// Use token spellings instead of corpus-local intern IDs. Binding
+// distances are relative to the copied region, independent of its peer.
+priv fn duplicate_identity(pool: Corpus, pair: Region) -> str {
+    let unit = pool.units[pair.later.file]
+    let names = pool.symbols.keys_view()
+    let text = "${language_name(unit.family)}/"
+    for i in 0..pair.length {
+        let piece = unit.items[pair.later.pos + i]
+        if piece.previous > 0 {
+            let gap = piece.previous.to_u64()
+            text.push("b${if gap > i { 0u64 } else { gap }}/")
+        } else {
+            let raw = names[piece.id.to_u64() - 1]
+            text.push("t${raw.len()}:${raw}")
+        }
+    }
+    let digest = std.enc.hex_32(std.hash.blake3(text))
+    "dup-${digest[0..24]}"
+}
+
+priv fn occurrence_identity(pool: Corpus, at: Anchor, content: str) -> str {
+    let key = "${content}/${at.pos}/${pool.units[at.file].path}"
+    let digest = std.enc.hex_32(std.hash.blake3(key))
+    "copy-${digest[0..24]}"
+}
+
 priv fn add_duplicate(mut findings: Vec<Finding>, pool: Corpus, pair: Region, threshold: u64) -> bool {
     let changes = evidence(pool, pair)
     let renamed = !changes.is_empty()
     let rule = if renamed { "renamed-duplicate" } else { "duplicate" }
+    let id = duplicate_identity(pool, pair)
     findings.push(Finding {
+        duplicate_id: id.clone(), location_id: occurrence_identity(pool, pair.later, id),
+        original_id: occurrence_identity(pool, pair.earlier, id),
         rule: move rule, value: pair.length, threshold: threshold, renames: move changes,
         location: location(pool.units, pair.later, pair.length),
         original: .Some(location(pool.units, pair.earlier, pair.length)),

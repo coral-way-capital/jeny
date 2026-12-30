@@ -12,7 +12,7 @@ priv struct Facts {
     links: ImportTable = ImportTable {},
     config: ProjectConfig = ProjectConfig {},
     inherited: InheritedAllowlist = InheritedAllowlist {},
-    ignored_lines: Map<str, str> = Map.new(),
+    ignored_lines: Map<str, RuleException> = Map.new(),
     git: Option<GitSources> = .None,
     command: Command = .Scan,
     capture: bool = false,

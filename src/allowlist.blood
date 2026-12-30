@@ -73,7 +73,7 @@ priv fn line_key(path: str, line: u64) -> str {
 priv fn collect_exceptions(mut facts: Facts, path: str, directives: Vec<Directive>) {
     for d in directives {
         let .Ok(rule) = try d.name.strip_prefix("jeny-ignore-next-line ") else { continue }
-        facts.ignored_lines.insert(line_key(path, d.line + 1), rule.clone())
+        facts.ignored_lines.insert(line_key(path, d.line + 1), RuleException { rule: rule.clone(), reason: d.reason.clone() })
     }
 }
 
@@ -83,38 +83,49 @@ priv fn rule_applies(want: str, rule: str) -> bool {
     rule == "new-${want}" || rule == "increased-${want}"
 }
 
-priv fn ignored_line(facts: Facts, rule: str, loc: Location) -> bool {
-    if facts.ignored_lines.is_empty() { return false }
-    let key = line_key(loc.path, loc.line)
-    let .Some(want) = facts.ignored_lines.get_view(key) else { return false }
-    rule_applies(want, rule)
-}
-
 priv fn has_exceptions(facts: Facts) -> bool {
     !facts.config.allowlist.is_empty() || !facts.inherited.entries.is_empty() || !facts.ignored_lines.is_empty()
 }
 
-priv fn allowed_by(entries: Vec<RuleException>, rule: str, path: str, symbol: str) -> bool {
+priv fn allowed_by(entries: Vec<RuleException>, rule: str, path: str, symbol: str) -> Option<str> {
     for entry in entries {
         if !rule_applies(entry.rule, rule) { continue }
         if !entry.symbol.is_empty() && entry.symbol != symbol { continue }
-        if entry.path.is_empty() || match_path_filter(path, pattern_text(entry.path)) { return true }
+        if entry.path.is_empty() || match_path_filter(path, pattern_text(entry.path)) { return .Some(entry.reason.clone()) }
     }
-    false
+    .None
+}
+
+priv fn matching_exception(facts: Facts, rule: str, loc: Location, symbol: str) -> Option<Suppression> {
+    if rule == "suppression" || rule == "new-suppression" { return .None }
+    if !facts.ignored_lines.is_empty() && facts.ignored_lines.get_view(line_key(loc.path, loc.line)) is .Some(entry) {
+        if rule_applies(entry.rule, rule) {
+            return .Some(Suppression { source: "jeny-ignore-next-line", reason: entry.reason.clone(), location: loc.clone() })
+        }
+    }
+    if allowed_by(facts.config.allowlist, rule, loc.path, symbol) is .Some(reason) {
+        return .Some(Suppression { source: "allowlist", reason: move reason, location: loc.clone() })
+    }
+    if facts.inherited.entries.is_empty() { return .None }
+    let path = "${facts.inherited.prefix}${loc.path}"
+    let .Some(reason) = allowed_by(facts.inherited.entries, rule, path, symbol) else { return .None }
+    .Some(Suppression { source: "inherited-allowlist", reason: move reason, location: loc.clone() })
 }
 
 priv fn excepted(facts: Facts, rule: str, loc: Location, symbol: str) -> bool {
-    if rule == "suppression" || rule == "new-suppression" { return false }
-    if ignored_line(facts, rule, loc) || allowed_by(facts.config.allowlist, rule, loc.path, symbol) { return true }
-    if facts.inherited.entries.is_empty() { return false }
-    allowed_by(facts.inherited.entries, rule, "${facts.inherited.prefix}${loc.path}", symbol)
+    matching_exception(facts, rule, loc, symbol).is_some()
+}
+
+priv fn source_exception(facts: Facts, row: Finding) -> Option<Suppression> {
+    let symbol = if row.function.is_empty() { row.symbol.clone() } else { row.function.clone() }
+    let primary = matching_exception(facts, row.rule, row.location, symbol)
+    if primary.is_some() { return primary }
+    let .Some(other) = row.original else { return .None }
+    matching_exception(facts, row.rule, other, symbol)
 }
 
 priv fn hidden_source(facts: Facts, row: Finding) -> bool {
-    let symbol = if row.function.is_empty() { row.symbol.clone() } else { row.function.clone() }
-    if excepted(facts, row.rule, row.location, symbol) { return true }
-    let .Some(other) = row.original else { return false }
-    excepted(facts, row.rule, other, symbol)
+    source_exception(facts, row).is_some()
 }
 
 priv fn show_suppressed(mut out: str, n: u64) {

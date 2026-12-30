@@ -190,6 +190,10 @@ priv fn display_findings(mut rows: Vec<Finding>, prefix: str) {
     for f in mut rows {
         f.location.path = "${prefix}${f.location.path}"
         for e in mut f.evidence { e.location.path = "${prefix}${e.location.path}" }
+        if f.suppression.clone() is .Some(info) {
+            info.location.path = "${prefix}${info.location.path}"
+            f.suppression = .Some(move info)
+        }
         if f.original.clone() is .Some(loc) {
             loc.path = "${prefix}${loc.path}"
             f.original = .Some(move loc)
@@ -205,6 +209,7 @@ priv fn display_scan(mut report: Report) {
     if prefix.is_empty() { return }
     for file in mut report.files { file.path = "${prefix}${file.path}" }
     display_findings(mut report.findings, prefix)
+    display_findings(mut report.suppressed_findings, prefix)
 }
 
 // Prefix only the selected copies. Task IDs, editor input and verification

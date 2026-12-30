@@ -105,6 +105,32 @@ class Filters(unittest.TestCase):
         broken = self.data("scan", "src", code=2)
         self.assertEqual(broken["warnings"][0]["path"], "src/lib/bad.ts")
 
+    def test_scan_lists_only_selected_suppressed_findings(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.assertEqual(self.data("scan")["suppressed_findings"], [])
+        self.write("src/input.ts", """// jeny-ignore-next-line silent-failure -- optional cache
+export function read() { try { load() } catch { return null; } }
+function stale() {}
+""")
+        self.config([{"rule": "dead-code", "path": "src/**", "reason": "entry point"}])
+        out = self.data("scan", "src", "--fail-on-findings")
+        self.assertEqual(out["summary"]["suppressed"], 2)
+        self.assertEqual(out["findings"], [])
+        rows = {r["rule"]: r for r in out["suppressed_findings"]}
+        self.assertEqual(set(rows), {"dead-code", "silent-failure"})
+        for rule, line, source, reason in (("dead-code", 3, "inherited-allowlist", "entry point"),
+                                           ("silent-failure", 2, "jeny-ignore-next-line", "optional cache")):
+            row = rows[rule]
+            self.assertEqual((row["location"]["path"], row["location"]["line"]), ("src/input.ts", line))
+            self.assertEqual(row["suppression"]["source"], source)
+            self.assertEqual(row["suppression"]["reason"], reason)
+            self.assertEqual(row["suppression"]["location"], row["location"])
+        selected = self.data("scan", "--path=src", "--rule=dead-code")
+        row, = selected["suppressed_findings"]
+        self.assertEqual(row["suppression"]["source"], "allowlist")
+        self.assertEqual(selected["summary"]["suppressed"], 1)
+        self.assertEqual(self.data("scan", "--path=ui")["suppressed_findings"], [])
+
     def test_scan_counts_suppressions_on_the_verdict_line(self):
         self.config([{"rule": "dead-code", "path": "ui/**"}])
         for cmd, code in (("scan", 0), ("check", 1)):
@@ -235,6 +261,9 @@ class Filters(unittest.TestCase):
         args = ["--min-lines=1", "--min-tokens=10", "--max-complexity=1", "--path", "stories/"]
         data = self.data("scan", *args)
         self.assertEqual(data["summary"]["duplicated_blocks"], 1)
+        suppressed, = data["suppressed_findings"]
+        self.assertEqual(suppressed["suppression"]["location"]["path"], "stories/b.ts")
+        self.assertEqual(suppressed["suppression"]["reason"], "")
         self.assertEqual(len([r for r in data["findings"] if r["rule"] == "complexity"]), 3)
         suggestions = self.data("improve", *args)
         self.assertTrue(all(i < len(suggestions["source_findings"])

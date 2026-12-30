@@ -37,6 +37,8 @@ priv struct Revision {
     guard_body: Option<GuardWork> = .None,
     loop_call: str = "",
     loops_over_input: bool = false,
+    skips_blanks: bool = false,
+    empty_loop: Option<EmptyLoop> = .None,
     result_shape: ReturnShape = ReturnShape {},
 }
 
@@ -229,6 +231,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
             let scope = scopes[k]
             rev.guard_body = guard_body(t, scope, rev, returned)
             final_loop_input(mut rev, t, scope, spans)
+            record_empty_loop(mut rev, t, scope, spans)
             for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
             let calls = rev.arguments.values_view_mut()
             for call in mut calls { list_arguments(mut call, t, spans) }
@@ -311,16 +314,35 @@ priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end:
     .Some(move lookup)
 }
 
-// Project a list alias only while neither name has been used since the
-// assignment. Even a const binding can refer to a mutated array.
-priv fn list_alias(t: Vec<Token>, spans: Vec<BindingSpan>, init: HandlerBody, pos: u64, limit: u64) -> str {
-    if limit - init.start > 128 || t[init.start].previous == 0 { return "" }
-    if spans[spans[init.start].declaration].assigned { return "" }
-    let path = argument_path(t, init.start, init.end)
+// A complete type assertion leaves the list unchanged. Stop at any
+// runtime operation on the asserted value.
+priv fn alias_path(t: Vec<Token>, init: HandlerBody) -> str {
+    let end = input_path_end(t, init.start, init.end)
+    if end == init.start || parse_cast_end(t, end) != init.end { return "" }
+    tokens_text(t, init.start, end)
+}
+
+priv fn unused_alias(t: Vec<Token>, start: u64, end: u64, use_at: u64, source: u64) -> bool {
+    for i in start..end {
+        if i == use_at { continue }
+        if t[i].text == t[use_at].text || t[i].text == t[source].text { return false }
+    }
+    true
+}
+
+// Check both bindings through the final use, including the original
+// source of a second alias. Even a const can refer to a mutated array.
+priv fn list_alias(t: Vec<Token>, spans: Vec<BindingSpan>, init: HandlerBody, pos: u64, limit: u64, depth: u64 = 2) -> str {
+    let value = handler_body(t, init.start, init.end)
+    if limit - value.start > 128 || t[value.start].previous == 0 { return "" }
+    if spans[spans[value.start].declaration].assigned { return "" }
+    let path = alias_path(t, value)
     if path.is_empty() { return "" }
-    for i in init.end..limit {
-        if i == pos { continue }
-        if t[i].text == t[pos].text || t[i].text == t[init.start].text { return "" }
+    if !unused_alias(t, init.end, limit, pos, value.start) { return "" }
+    if depth > 1 && path == t[value.start].text && constant_expression(t, spans, value.start) is .Some(previous) {
+        if !alias_path(t, handler_body(t, previous.start, previous.end)).is_empty() {
+            return list_alias(t, spans, previous, value.start, limit, depth - 1)
+        }
     }
     "${path}.length"
 }
@@ -341,6 +363,25 @@ priv fn list_arguments(mut call: ForwardedCall, t: Vec<Token>, spans: Vec<Bindin
     }
 }
 
+priv fn tested_operand(t: Vec<Token>, c: Condition) -> u64 {
+    if c.reversed { return operand_start(t, c.end) }
+    if word(t, c.start) == "!" || word(t, c.start) == "typeof" { return c.start + 1 }
+    c.start
+}
+
+priv fn project_alias(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>, init: HandlerBody, pos: u64) -> bool {
+    c.alias = list_alias(t, spans, init, pos, pos)
+    if c.alias.is_empty() { return false }
+    c.flow.work = alias_work(c.flow.work, c.alias)
+    c.flow.after_exit = alias_work(c.flow.after_exit, c.alias)
+    let direct = alias_path(t, handler_body(t, init.start, init.end))
+    if c.alias != "${direct}.length" {
+        c.flow.work = alias_work(c.flow.work, direct)
+        c.flow.after_exit = alias_work(c.flow.after_exit, direct)
+    }
+    true
+}
+
 priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
     if c.kind == .Lookup {
         let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
@@ -348,18 +389,10 @@ priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSp
         return
     }
     if c.source.is_some() { return }
-    let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
-    if word(t, pos) == "!" { pos += 1 }
+    let pos = tested_operand(t, c)
     let .Some(init) = constant_expression(t, spans, pos) else { return }
     let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
-    if suffix == ".length" {
-        c.alias = list_alias(t, spans, init, pos, pos)
-        if !c.alias.is_empty() {
-            c.flow.work = alias_work(c.flow.work, c.alias)
-            c.flow.after_exit = alias_work(c.flow.after_exit, c.alias)
-            return
-        }
-    }
+    if suffix == ".length" && project_alias(mut c, t, spans, init, pos) { return }
     c.source = .Some(guard_source(t, init.start, init.end, suffix))
     if suffix.is_empty() && word(t, init.start + 2) == "indexOf" {
         c.receiver = lookup_receiver(t, spans, init.start, init.end)
@@ -427,10 +460,36 @@ priv fn nullish_test(mut check: Condition, t: Vec<Token>, open: u64) -> bool {
     true
 }
 
+// Keep the operand separate from its type tag for projection through a call.
+priv fn typeof_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    let reversed = word(t, start) != "typeof"
+    let first = if reversed { start + 2 } else { start }
+    if word(t, first) != "typeof" || end < start + 4 { return .None }
+    let op = if reversed { start + 1 } else { end - 2 }
+    let stop = if reversed { end } else { op }
+    if input_path_end(t, first + 1, stop) != stop { return .None }
+    match word(t, op) {
+        "==" | "===" | "!=" | "!==" => {},
+        _ => return .None,
+    }
+    let tag = if reversed { start } else { end - 1 }
+    if quoted_text(t[tag].text).is_none() { return .None }
+    .Some(Condition {
+        kind: .TypeOf, operand: tokens_text(t, first + 1, stop), operator: t[op].text.clone(),
+        literal: t[tag].text.clone(), reversed: reversed, start: start, end: end,
+        value: 0, line: t[start].line,
+    })
+}
+
 // Record the tested path separately so a helper can rename it. The
 // operator describes whether the branch tests absence or presence.
 priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
     if start >= end { return .None }
+    if word(t, start) == "typeof" || word(t, start + 2) == "typeof" { return typeof_test(t, start, end) }
+    presence_value(t, start, end)
+}
+
+priv fn presence_value(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
     let negated = word(t, start) == "!"
     let first = if negated { start + 1 } else { start }
     let open = input_path_end(t, first, end)
@@ -446,6 +505,18 @@ priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> 
     .Some(move check)
 }
 
+priv fn presence_exit(mut row: Condition, t: Vec<Token>, end: u64) -> bool {
+    let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
+    if word(t, first) != "return" { return false }
+    let stop = guard_statement_end(t, first)
+    row.flow.result = guard_return(t, first, stop)
+    let next = after_statement(t, stop)
+    if end + 2 == first && next == t[end + 1].mate { next += 1 }
+    if returns_value(t, next) { row.flow.returned_at = next + 1 }
+    if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return false }
+    true
+}
+
 priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
     if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
     let end = t[guard + 1].mate
@@ -453,11 +524,7 @@ priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limi
     let row = test_at.clone()
     row.early = exits_early(t, end)
     if value_test(row) {
-        let first = if word(t, end + 1) == "{" { end + 2 } else { end + 1 }
-        if word(t, first) != "return" { return }
-        let stop = guard_statement_end(t, first)
-        row.flow.result = guard_return(t, first, stop)
-        if row.flow.result == .Other && argument_path(t, first + 1, stop) != row.operand { return }
+        if !presence_exit(mut row, t, end) { return }
     } else { row.flow = guard_flow(t, row, limit) }
     rows.push(move row)
 }

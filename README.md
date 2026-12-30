@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.17.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.18.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.17.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.17.0)
+Download the executable and checksum list from the [v0.18.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.18.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.17.0
-name=jeny-0.17.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.18.0
+name=jeny-0.18.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -289,6 +289,13 @@ variables declared before the copied block. For example, `x + x` may
 match `a + a` but cannot match `a + b`. Literal values, ordinary member
 names and unbound calls stay significant. Destructuring, complex patterns,
 unusual scopes and shorthand fields can limit precision.
+
+In scan JSON, `duplicate_id` groups copies with the same normalized tokens
+across changes in line numbers, local names and counterpart selection.
+`location_id` and `original_id` distinguish individual occurrences using
+the group, scan-relative path and starting token offset. If a copy is
+paired with another occurrence, its own ID stays the same. Changes to
+the matched token range can change the group ID.
 
 The earlier location follows sorted file order. It makes no claim about
 authorship. The later copy is reported once per covered region. The index

@@ -89,6 +89,7 @@ priv fn handler_step(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
 priv fn adjacent_handlers(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> bool {
     if !a.handler || !b.handler || a.path != b.path { return false }
     if b.start < a.start + a.tokens.len() { return false }
+    if a.stored_step == .Some(i) && b.stored_step == .Some(i) { return b.head_line <= a.last_line + 1 }
     if b.tokens[0].line > a.tokens[a.tokens.len() - 1].line + 1 { return false }
     handler_step(a, i, symbols)
 }
@@ -104,6 +105,7 @@ priv fn opposite_steps(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) ->
     if !pair || !step_operand(a, i, symbols) { return false }
     if !std.text.is_ascii_digit(at(formula_word(a, i + 1, symbols), 0)) { return false }
     if !std.text.is_ascii_digit(at(formula_word(b, i + 1, symbols), 0)) { return false }
+    if a.stored_step == .Some(i) && b.stored_step == .Some(i) { return true }
     match formula_word(b, i + 2, symbols) {
         "" | ")" | "]" | "}" | ";" | "," => true,
         _ => false,
