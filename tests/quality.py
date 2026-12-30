@@ -190,6 +190,8 @@ export async function route() {
 """
         for code in (source, source.replace("failed:", "bad:").replace("status.failed", "status.bad"),
                      source.replace("const result", "const { failed }").replace("failed: result.failed", "failed"),
+                     source.replace("failed: result.failed", "value: result.value, failed: result.failed"),
+                     source.replace("failed: result.failed", "failed: result.failed, value: result.value"),
                      source.replace("status.failed", "status.failed || blocked")):
             row = self.signal_report(code)
             self.assertEqual(row["confidence"], "low")
@@ -202,6 +204,11 @@ export async function route() {
             row = self.signal_report(source.replace("return { failed:", work + " return { failed:"))
             self.assertNotIn("confidence", row)
             self.assertNotIn("evidence", row)
+        for code in (source.replace("failed: result.failed", "failed: result.failed, raw: result"),
+                     source.replace("retry();", "retry(); status.failed = false;"),
+                     source.replace("retry();", "retry(); consume(status);"),
+                     source.replace("retry();", "retry(); const alias = status; alias.failed = false;")):
+            self.assertNotIn("confidence", self.signal_report(code))
         for use in ("relay();", "subscribe(relay);", "read();"):
             row = self.signal_report(source + use)
             self.assertNotIn("confidence", row)
@@ -234,11 +241,13 @@ export function route(blocked) {
   if (%s) retry();
 }
 """
-        for test in ("result.failed || blocked", "(result.failed) || blocked", "result.failed || ready && blocked"):
+        for test in ("result.failed || blocked", "(result.failed) || blocked", "result.failed || ready && blocked",
+                     "result.failed === true || blocked", "(result.failed !== false) || blocked"):
             row = self.signal_report(source % test)
             self.assertEqual(row["confidence"], "low")
             self.assertEqual(row["evidence"][0]["location"]["line"], 9)
         for test in ("blocked || result.failed", "result.failed && blocked", "!result.failed || blocked",
+                     "result.failed === false || blocked", "result.failed !== true || blocked",
                      "result.failed || blocked ? a : b", "(result.failed || blocked) && ready",
                      "read(result.failed || blocked)"):
             row = self.signal_report(source % test)

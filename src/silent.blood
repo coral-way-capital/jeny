@@ -180,6 +180,10 @@ priv fn leading_flag(t: Vec<Token>, value: HandlerBody) -> Option<u64> {
     let start = value.start
     let stop = value.end
     enclosing_parentheses(t, mut start, mut stop)
+    if boolean_test(t, stop) && null_equality(t, stop) == (word(t, stop + 1) == "true") {
+        stop += 2
+        enclosing_parentheses(t, mut start, mut stop)
+    }
     if word(t, stop) != "||" || before(t, start) != "(" { return .None }
     let first = start - 1
     let end = after_group(t, first)
@@ -214,8 +218,8 @@ priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     .None
 }
 
-// Follow the first use of a binding. A write, shadowing declaration or
-// intervening consumer breaks the link to the initializer.
+// Each link connects consecutive uses of the same binding, excluding
+// shadowing declarations.
 priv struct LocalCalls {
     reads: Map<u64, u64> = Map.new(),
     sites: Map<u64, Vec<u64>> = Map.new(),
@@ -226,9 +230,7 @@ priv fn local_calls(t: Vec<Token>, locals: LocalFunctions) -> LocalCalls {
     let calls = LocalCalls {}
     for i in 0..t.len() {
         let gap = t[i].previous.to_u64()
-        if gap > 0 && gap <= i && t[i - gap].previous == std.u32.MAX {
-            calls.reads.insert(i - gap, i)
-        }
+        if gap > 0 && gap <= i { calls.reads.insert(i - gap, i) }
         let .Some(entry) = local_scope(locals, t, i) else { continue }
         if free_call(t, i) { calls.sites.push_entry(entry.scope, i) }
         else if before(t, i) != "function" && !constant_at(t, i) {
@@ -249,6 +251,7 @@ priv fn signal_initializer(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
 
 priv fn value_use(t: Vec<Token>, first: u64, end: u64, calls: LocalCalls) -> Option<HandlerBody> {
     if signal_initializer(t, first, end) is .Some(name) {
+        if t[name].previous != std.u32.MAX { return .None }
         let .Ok(read) = try calls.reads.get(name) else { return .None }
         return .Some(HandlerBody { start: read, end: read + 1 })
     }
@@ -287,24 +290,59 @@ priv struct FlagBranch {
     unchecked: bool = false,
 }
 
-priv fn property_values(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Vec<HandlerBody> {
-    let first = use_at.start
-    let end = use_at.end
+priv fn destructured_flags(mut values: Vec<HandlerBody>, t: Vec<Token>, open: u64, end: u64, field: str) -> bool {
+    for binding in object_locals(t, open, end) {
+        if !binding.certain { return false }
+        if binding.field != field { continue }
+        for i in binding.uses { values.push(HandlerBody { start: i, end: i + 1 }) }
+    }
+    true
+}
+
+priv fn field_read(t: Vec<Token>, first: u64, end: u64) -> bool {
+    // await load().flag reads the property on the promise.
+    if word(t, first) == "await" { return false }
+    if word(t, end) != "." && word(t, end) != "?." { return false }
+    match before(t, first) {
+        "delete" | "++" | "--" => false,
+        _ => !updating(word(t, end + 2)) && word(t, end + 2) != "(",
+    }
+}
+
+priv fn flag_uses(mut values: Vec<HandlerBody>, t: Vec<Token>, obj: HandlerBody, field: str, calls: LocalCalls) -> bool {
+    let first = obj.start
+    let end = obj.end
     enclosing_parentheses(t, mut first, mut end)
     if object_pattern(t, first, end) is .Some(open) {
-        let values: Vec<HandlerBody> = []
-        for binding in object_locals(t, open, end) {
-            if !binding.certain || binding.field != field { continue }
-            for i in binding.uses { values.push(HandlerBody { start: i, end: i + 1 }) }
-        }
-        return values
+        return destructured_flags(mut values, t, open, end, field)
     }
-    // await load().flag reads the property on the promise.
-    if word(t, first) == "await" { return [] }
-    if word(t, end) != "." && word(t, end) != "?." { return [] }
-    if word(t, end + 1) != field { return [] }
-    let .Some(value) = value_use(t, first, end + 2, calls) else { return [] }
-    [value]
+    if !field_read(t, first, end) { return false }
+    if word(t, end + 1) != field { return true }
+    let .Some(value) = value_use(t, first, end + 2, calls) else { return false }
+    values.push(value)
+    if value.end != value.start + 1 { return true }
+    let i = value.start
+    if binding_write(t, i) { return false }
+    while (try calls.reads.get(i)) is .Ok(next) {
+        if binding_write(t, next) { return false }
+        values.push(HandlerBody { start: next, end: next + 1 })
+        i = next
+    }
+    true
+}
+
+// Reading a sibling field before copying the flag is harmless. A write
+// or an escape anywhere in the binding's use chain invalidates the link.
+priv fn property_values(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Vec<HandlerBody> {
+    let values: Vec<HandlerBody> = []
+    let obj = use_at
+    loop {
+        if !flag_uses(mut values, t, obj, field, calls) { return [] }
+        if obj.end != obj.start + 1 { break }
+        let .Ok(next) = try calls.reads.get(obj.start) else { break }
+        obj = HandlerBody { start: next, end: next + 1 }
+    }
+    values
 }
 
 priv fn checked_flag(t: Vec<Token>, value: HandlerBody, positive: bool) -> Option<u64> {
