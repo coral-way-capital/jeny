@@ -236,8 +236,22 @@ priv fn scoped_queue(mut result: Outcome, move queue: Vec<Candidate>, filters: F
     scoped
 }
 
+// Keep all source rows and their indices for task selection and verification.
+// A task may address several findings, or none may reach the queue.
+priv fn suppressed_sources(a: Analysis, filters: Filters) -> u64 {
+    if !has_exceptions(a.facts) { return 0 }
+    let count: u64 = 0
+    for row in a.report.findings {
+        if !hidden_source(a.facts, row) { continue }
+        if visible_path(filters, row.location.path) { count += 1 }
+        else if row.original is .Some(other) && visible_path(filters, other.path) { count += 1 }
+    }
+    count
+}
+
 priv fn next_tasks(a: Analysis, opts: Options) -> Outcome needs { std.sys.Fs, std.sys.Process } {
     let result = outcome(a.report, "next")
+    result.summary.suppressed = suppressed_sources(a, opts.filters)
     result.tasks = .Some([])
     if !result.warnings.is_empty() { return result }
     let queue = scoped_queue(mut result, candidates(a), opts.filters)

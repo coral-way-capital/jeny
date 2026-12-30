@@ -18,7 +18,9 @@ to either command to request model advice.
 For example, a queue of 24 tasks with the default limit shows 24 available
 and 1 selected. The top-level `available` also counts the full queue.
 `findings` mirrors the selected tasks in rank order, keyed by the same
-`id`. `summary.findings` counts the selected rows. Use `tasks` for the full
+`id`. `summary.findings` counts the selected rows. `summary.suppressed`
+counts source findings hidden by exceptions in the selected paths, before
+task rule filters, provider selection and the limit. Use `tasks` for the full
 constraints and edit instructions. Paths in `next src` include `src/` so
 they can be opened from the calling directory. Absolute inputs yield
 absolute paths. `root` identifies the scan directory. Do not prepend it
