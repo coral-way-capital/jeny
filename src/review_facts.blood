@@ -167,11 +167,16 @@ priv fn work_digest(t: Vec<Token>, start: u64, end: u64, operand: str, kind: str
 // A fallthrough branch still executes the shared trailing return.
 priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand: str) -> Option<u64> {
     if start >= end { return .None }
-    if !returns_value(t, fallback) { return .Some(work_digest(t, start, end, operand, "")) }
-    let stop = guard_statement_end(t, fallback)
-    if !exit_only(t, fallback, stop) { return .Some(work_digest(t, start, end, operand, "")) }
-    let digest = work_digest(t, start, end, operand, tokens_text(t, fallback + 1, stop))
-    if fallback >= end && !terminal_return(t, start, end) {
+    let result = fallback
+    if word(t, fallback) == "else" {
+        if simple_return_digest(t, fallback + 1).is_none() { return .None }
+        result = if word(t, fallback + 1) == "{" { fallback + 2 } else { fallback + 1 }
+    }
+    if !returns_value(t, result) { return .Some(work_digest(t, start, end, operand, "")) }
+    let stop = guard_statement_end(t, result)
+    if !exit_only(t, result, stop) { return .Some(work_digest(t, start, end, operand, "")) }
+    let digest = work_digest(t, start, end, operand, tokens_text(t, result + 1, stop))
+    if result == fallback && fallback >= end && !terminal_return(t, start, end) {
         digest = operation_tokens(t, fallback, stop, digest)
     }
     .Some(digest)
@@ -236,10 +241,10 @@ priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64,
     let first = if braced { start + 1 } else { start }
     let end = guard_statement_end(t, start)
     let next = if braced { end + 1 } else { after_statement(t, end) }
-    if next > limit || word(t, next) == "else" { return }
+    if next > limit { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
     flow.work = work_tokens(t, first, stop, next, operand)
-    if !exit_only(t, first, stop) { return }
+    if word(t, next) == "else" || !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.
     let last = next_block(t, next, std.num.min(limit, next + 1024))
     if !exit_at_tail(t, last, limit, t[first].text == "continue") { return }

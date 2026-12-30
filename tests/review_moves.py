@@ -660,9 +660,23 @@ async function wait(remaining, job) {
             self.assertIn(f"remaining = {value}", row["reason"])
             self.assertIn("guarded", row["reason"])
         for code in (moved.replace("<= 0) return 0", "<= 0) return 2"), combined.replace("Finite(remaining)", "Finite(other)"),
+                     moved.replace("Finite(remaining)", "Finite(other)"),
+                     moved.replace("  if (!Number.isFinite(remaining)) return 0;\n", ""),
                      moved.replace("work(remaining)", "work(other)"), moved.replace("return 1", "return 2")):
             path.write_text(code)
             self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_finite_guard_and_explicit_else_preserve_both_results(self):
+        head = "export function step(n) { if (!Number.isFinite(n)) return false; "
+        path = self.write("step.ts", head + "if (n > 0) { work(n); return true; } else { return false; } }")
+        self.commit()
+        moved = head + "if (n <= 0) return false; work(n); return true; }"
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for code in (moved.replace("<= 0", "<= 1"), moved.replace("<= 0) return false", "<= 0) return true"),
+                     moved.replace("work(n)", "work(other)")):
+            path.write_text(code)
+            self.assertTrue(self.review("--fail-on-findings", code=1)["findings"])
 
     def test_finite_guard_preserves_a_shared_trailing_result(self):
         header = "export function process(n) { if (!Number.isFinite(n)) return 0; let count = 0; "
