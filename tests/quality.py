@@ -128,6 +128,46 @@ export function route() {
         self.assertNotIn("confidence", mixed)
         self.assertIn("Other calls", mixed["evidence"][0]["detail"])
 
+    def test_failure_flag_forwarded_through_a_returned_property(self):
+        wrapper = """function run() {
+  const failed = attempt();
+  return { failed, label: "job" };
+}
+"""
+        caller = """export function route() {
+  const result = run();
+  if (result.failed) retry();
+}
+"""
+        for source in (wrapper + caller, wrapper.replace("failed,", "bad: failed,") + caller.replace(".failed", ".bad"),
+                       wrapper.replace("failed,", "failed: attempt(),").replace("const failed = attempt();", "") + caller,
+                       "async " + wrapper + caller.replace("function", "async function").replace("= run();", "= await run();"),
+                       wrapper + caller.replace("if (result.failed) retry();", "return result.failed ? retry() : done();"),
+                       wrapper + caller.replace("const result = run();", "").replace("result.", "run().")):
+            row = self.signal_report(source)
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual((branch["role"], branch["location"]["line"]), ("caller branch", 12))
+            self.assertIn("attempt", branch["detail"])
+            self.assertIn("run", branch["detail"])
+        for source in (wrapper + caller.replace("if (", "result.failed = false; if ("),
+                       wrapper + caller.replace("if (", "consume(result); if ("),
+                       wrapper + caller.replace(".failed", ".other"),
+                       wrapper.replace("failed,", "failed, ...extra,") + caller,
+                       wrapper.replace("failed,", "failed, failed: true,") + caller,
+                       wrapper.replace("const failed", "let failed").replace("return", "failed = false; return") + caller,
+                       wrapper.replace("const failed", "if (cached) return cached; const failed") + caller,
+                       "async " + wrapper + "async function next() { if (await run().failed) retry(); }",
+                       wrapper + "run();"):
+            row = self.signal_report(source)
+            self.assertNotIn("confidence", row)
+            self.assertNotIn("evidence", row)
+        mixed = self.signal_report(wrapper + caller + "run();")
+        self.assertNotIn("confidence", mixed)
+        self.assertIn("Other calls", mixed["evidence"][0]["detail"])
+        escaped = self.signal_report(wrapper + caller + "other(run);")
+        self.assertNotIn("confidence", escaped)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)
