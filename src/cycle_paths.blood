@@ -6,12 +6,14 @@ priv fn is_cyclic(g: ModuleGraph, c: Components, id: u64) -> bool {
     g.seen.contains("${root}/${root}")
 }
 
-priv fn cycle_count(g: ModuleGraph, c: Components) -> u64 {
-    let count: u64 = 0
+priv fn cycle_counts(g: ModuleGraph, c: Components) -> CycleSummary {
+    let summary = CycleSummary {}
     for id in 0..c.members.len() {
-        if is_cyclic(g, c, id) { count += 1 }
+        if !is_cyclic(g, c, id) { continue }
+        summary.cycles += 1
+        if value_cycle(g, c, id) { summary.runtime += 1 }
     }
-    count
+    summary
 }
 
 priv struct ClosedPath {
@@ -110,7 +112,7 @@ test "a component contains many cycles but contributes one to the score" {
     add_arc(mut g, 1, 1, 3)
     add_arc(mut g, 0, 2, 4)
     let c = components(g)
-    assert cycle_count(g, c) == 1
+    assert cycle_counts(g, c).cycles == 1
     let .Some(best) = shortest_cycle(g, c, c.owner[0]) else { assert false; return }
     assert best.paths.len() == 2 && best.line == 3
 }

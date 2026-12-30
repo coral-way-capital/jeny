@@ -286,7 +286,10 @@ These describe complete snapshots before report filters or changed-file
 selection. Exclusions, disabled checks, thresholds and rule exceptions
 can affect comparisons. Suppressed scan findings and suppression notices
 are omitted from the numerator. Cycles are counted directly from the
-dependency graph. Use consistent settings to track a project over time.
+dependency graph. `health.cycles.runtime` counts the groups that still
+contain a cycle after removing type-only imports, as in the unfiltered
+`coupling` report. The penalty uses `health.cycles.count` for all groups.
+Use consistent settings to track a project over time.
 Findings determine quality checks.
 
 An incomplete `scan` or `check` exits with status 2. In JSON, `score` and
