@@ -60,9 +60,9 @@ priv fn compare_parse_scope(mut out: Outcome, skip: ParseChange, finding: Insigh
         out.findings.push(row.clone())
         if skip.outside.is_empty() { return }
     }
-    if skip.lost_null {
+    if !skip.lost_null.is_empty() {
         row.rule = "valid-null-skipped"
-        row.reason = "The caller still skips malformed input, but JSON.parse also returns null for valid JSON null. The caller now skips that list element."
+        row.reason = "JSON.parse returns null for valid JSON null. The caller now skips the value previously passed to ${skip.lost_null} along with malformed input."
         out.findings.push(row.clone())
     }
     if !skip.outside.is_empty() {

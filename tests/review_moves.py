@@ -579,6 +579,79 @@ export function read(lines) {
         self.write("after/list.ts", moved.replace("parseLine", "decode"))
         self.assertFalse(self.review(*args)["findings"])
 
+    def test_parse_null_sentinel_drops_a_valid_callback_argument(self):
+        loop = """export function consume(lines, deliver) {
+  for (const line of lines) {
+    %s
+  }
+}"""
+        original = """let item;
+    try { item = JSON.parse(line); } catch { continue; }
+    deliver(item);"""
+        moved = """function decode(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+""" + loop % """const item = decode(line);
+    if (item === null) continue;
+    deliver(item);"""
+        before = self.write("before.ts", loop % original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "valid-null-skipped")
+        self.assertIn("deliver", row["reason"])
+        self.assertIn("valid JSON null", row["reason"])
+        self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        for skip in ("if (item === null) continue;", "if (!item) continue;", "item = sanitize(item);"):
+            before.write_text(loop % original.replace("deliver(item);", skip + " deliver(item);"))
+            self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % original.replace("deliver(item);", "deliver(convert(item));"))
+        self.assertFalse(self.review(*args)["findings"])
+
+    def test_parse_only_undefined_sentinel_keeps_valid_null(self):
+        loop = """export function decodeAll(lines) {
+  const values = [];
+  for (const line of lines) {
+    %s
+  }
+  return values;
+}"""
+        original = loop % """let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    values.push(value);"""
+        moved = """function parseOne(text) {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+""" + loop % """const value = parseOne(line);
+    if (value === undefined) continue;
+    values.push(value);"""
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for version in (moved, moved.replace("value === undefined", "undefined === value"),
+                        moved.replace("return undefined;", "return;")):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+        for check in ("value == undefined", "value == null", "!value"):
+            after.write_text(moved.replace("value === undefined", check))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped")
+        for edit in ("prepare(); return JSON.parse(text);", "return validate(JSON.parse(text));"):
+            after.write_text(moved.replace("return JSON.parse(text);", edit))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("scope", row["reason"])
+        for change in (moved.replace("=== undefined", "=== null"), moved.replace("continue;", "break;"),
+                       moved.replace("parseOne(line)", "parseOne(other)")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+        for parser in ("codec.parse(%s)", "JSON.parse(%s, revive)"):
+            before.write_text(original.replace("JSON.parse(line)", parser % "line"))
+            after.write_text(moved.replace("JSON.parse(text)", parser % "text"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+
     def test_skipped_malformed_event_and_callback_leaving_the_catch_are_separate(self):
         loop = """export function read(lines, onEvent) {
   for (const line of lines) {
@@ -598,12 +671,18 @@ export function read(lines) {
         for handler in ("continue;", "/* skip malformed input */"):
             original = loop % ("try { const event = JSON.parse(raw); onEvent(event); } catch { " + handler + " }")
             self.write("before/read.ts", original)
-            row, = self.review(*args, code=1)["findings"]
+            lost, row = self.review(*args, code=1)["findings"]
+            self.assertEqual(lost["rule"], "valid-null-skipped")
+            self.assertIn("onEvent", lost["reason"])
             self.assertEqual(row["rule"], "catch-scope-narrowed")
             self.assertIn("onEvent", row["reason"])
             self.assertIn("malformed", row["reason"])
             self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
             self.assertFalse(self.review(*args, "--rule", "new-silent-failure")["findings"])
+            self.write("after/read.ts", moved.replace("null", "undefined"))
+            narrowed, = self.review(*args, code=1)["findings"]
+            self.assertEqual(narrowed["rule"], "catch-scope-narrowed")
+            self.write("after/read.ts", moved)
         self.write("after/read.ts", moved.replace("return JSON.parse(input)", "return convert(JSON.parse(input))"))
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
         self.assertIn("convert", row["reason"])
@@ -612,7 +691,8 @@ export function read(lines) {
         nested = loop.replace("%s", "if (raw) { %s }")
         self.write("before/read.ts", nested % "try { onEvent(JSON.parse(raw)); } catch {}")
         self.write("after/read.ts", helper + nested % "const e = decode(raw); if (e === null) continue; onEvent(e);")
-        row, = self.review(*args, code=1)["findings"]
+        lost, row = self.review(*args, code=1)["findings"]
+        self.assertEqual(lost["rule"], "valid-null-skipped")
         self.assertEqual(row["rule"], "catch-scope-narrowed")
         self.write("after/read.ts", moved)
         self.write("before/read.ts", original.replace("/* skip malformed input */", "throw error;"))
