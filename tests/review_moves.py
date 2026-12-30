@@ -2208,6 +2208,30 @@ function check(text: string) {
             row, = self.review(*args, code=1)["findings"]
             self.assertIn('""', row["examples"])
 
+    def test_blank_fallback_only_skips_a_pure_nonempty_search(self):
+        loop = 'for (const item of %s) { if (item.length > 0) return item; }'
+        source = """export function first(rows) {
+  const label = rows[0];
+  if (!label) return undefined;
+  %s
+}""" % (loop % 'label.split(",")')
+        before = self.write("before.ts", source)
+        after = self.write("after.ts", "")
+        args = (before, after, "--fail-on-findings")
+        fallback = 'rows[0]?.split(",") ?? [""]'
+        for moved in ("export function first(rows) { " + loop % fallback + " }",
+                      "export function first(rows) { " + loop % 'parts(rows)' + " }\n"
+                      "function parts(rows) { return " + fallback + "; }"):
+            for blank in ('[""]', "['', '',]", '[]'):
+                after.write_text(moved.replace('[""]', blank))
+                self.assertFalse(self.review(*args)["findings"])
+            for changed in (moved.replace('[""]', '["", "other"]'), moved.replace('[""]', '[" "]'),
+                            moved.replace("if (item", "record(item); if (item"),
+                            moved.replace("length > 0", "length >= 0")):
+                after.write_text(changed)
+                rows = self.review(*args, code=1)["findings"]
+                self.assertIn("boundary-change", {r["rule"] for r in rows})
+
     def test_missing_label_fallback_is_compared_at_the_loop_input(self):
         before = self.write("before.ts", """export function first(lines) {
   const label = lines.find(line => line.startsWith("tag"));

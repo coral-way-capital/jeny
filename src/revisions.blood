@@ -37,6 +37,7 @@ priv struct Revision {
     guard_body: Option<GuardWork> = .None,
     loop_call: str = "",
     loops_over_input: bool = false,
+    skips_blanks: bool = false,
     result_shape: ReturnShape = ReturnShape {},
 }
 
