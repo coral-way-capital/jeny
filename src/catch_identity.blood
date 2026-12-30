@@ -32,7 +32,7 @@ priv fn catch_identity(t: Vec<Token>, i: u64, kind: str, scopes: Vec<Scope>, loc
     let body = attempted_operation(t, i)
     let exact = std.hash.wyhash(kind, 0)
     for k in body.start..body.end {
-        if t[k].text != ";" { exact = std.hash.wyhash(t[k].text, exact) }
+        if !operation_separator(t, k) { exact = std.hash.wyhash(t[k].text, exact) }
     }
     let inner = forwarded_operation(t, body, scopes, locals)
     let operation = std.hash.wyhash(kind, operation_digest(t, body.start, body.end))

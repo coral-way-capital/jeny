@@ -56,6 +56,7 @@ priv fn web_handler(t: Vec<Token>, i: u64) -> Option<HandlerBody> {
     }
     if !paired(t, open) { return .None }
     let end = t[open].mate
+    if before(t, end) == "," { end -= 1 }
     if open + 2 == end { return .Some(HandlerBody { start: open + 1, end: end, reference: true }) }
     let first = if word(t, open + 1) == "async" { open + 2 } else { open + 1 }
     let arrow = after_group(t, first)

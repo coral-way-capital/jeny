@@ -641,8 +641,10 @@ helper alone need not fail CI.
   new wrappers that directly delegate and
   forward the checked input. For silent web handlers,
   review reserves matching attempts and fallbacks across files, then
-  checks normalized calls and direct local wrappers. It uses the last
-  outer call in a `try` block, so a setup call can move out of the block.
+  checks normalized calls and direct local wrappers. A trailing comma in
+  a multiline call or after a promise catch callback can change without
+  creating a new finding. Review uses the last outer call in a `try`
+  block, so a setup call can move out of the block.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust

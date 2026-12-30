@@ -386,6 +386,48 @@ export function finish(job) { return job.catch(() => false); }
                    "function read(raw){try{return parse('constant')}catch{return []}}")
         self.assertEqual(len(self.review("--rule", "new-silent-failure")["findings"]), 1)
 
+    def test_reformatted_promise_catch_extracted_from_a_loop(self):
+        path = self.write("jobs.ts", """export async function finish(rows, {store}) {
+  for (const row of rows) {
+    const ready = await check(
+      row.id,
+      (key) =>
+        store.read(key, row.state),
+    ).catch(() => true);
+    if (ready) send(row);
+  }
+}""")
+        self.commit()
+        moved = """export async function finish(rows, {store}) {
+  for (const row of rows) if (await safe(row, store)) send(row);
+}
+async function safe(row, store) {
+  return await check(row.id, (key) => store.read(key, row.state)).catch(() => true);
+}"""
+        args = ("--since", "main", "--rule", "new-silent-failure", "--fail-on-findings")
+        path.write_text(moved)
+        self.assertFalse(self.review(*args)["findings"])
+        for edit in (moved.replace("true", "false"), moved.replace("check(", "refresh("),
+                     moved.replace("store.read", "store.write")):
+            path.write_text(edit)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["symbol"], row["location"]["line"]), ("safe", 5))
+
+    def test_trailing_comma_after_catch_callback_keeps_the_fallback(self):
+        path = self.write("load.ts", """export async function load(job) {
+  return await fetch(job).catch(
+    () => true,
+  );
+}""")
+        self.commit()
+        moved = """export async function load(job) { return read(job); }
+async function read(job) { return await fetch(job).catch(() => true); }"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--rule=new-silent-failure")["findings"])
+        path.write_text(moved.replace("true", "false,"))
+        row, = self.review("--rule=new-silent-failure")["findings"]
+        self.assertIn("fallback false", row["reason"])
+
     def test_promise_move_keeps_the_chain_and_distinguishes_new_operations(self):
         self.write("a.ts", """export function run(input) {
   return fetch(input.url, {method: 'GET', headers: input.headers}).then(parse).catch(() => {});
