@@ -6,6 +6,65 @@ priv fn formula_word(f: Formula, i: u64, dict: Map<str, u8>) -> str {
     names[f.tokens[i].id / 2].clone()
 }
 
+priv fn positive_direction(part: str) -> str {
+    match part {
+        "previous" | "prev" => "next",
+        "decrement" => "increment",
+        "decrease" => "increase",
+        "dec" => "inc",
+        "minus" => "plus",
+        "back" | "backward" => "forward",
+        "down" => "up",
+        "subtract" => "add",
+        _ => "",
+    }
+}
+
+// Change just one name component, preserving the subject on both sides.
+priv fn paired_names(minus: str, plus: str) -> bool {
+    let lower = std.text.ascii_lower_str(minus)
+    let start: u64 = 0
+    for i in 1..minus.len() + 1 {
+        let c = at(minus, i)
+        if i < minus.len() && c != '_' && !std.text.is_ascii_upper(c) { continue }
+        let direction = positive_direction(lower[start..i])
+        if !direction.is_empty() {
+            let expected = "${lower[0..start]}${direction}${lower[i..]}"
+            if expected == std.text.ascii_lower_str(plus) { return true }
+        }
+        start = if c == '_' { i + 1 } else { i }
+    }
+    false
+}
+
+priv fn step_operand(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
+    if i == 0 { return false }
+    if f.tokens[i - 1].id % 2 == 1 { return true }
+    let name = formula_word(f, i - 1, symbols)
+    match name {
+        "return" | "throw" | "yield" | "await" => false,
+        ")" | "]" => true,
+        _ => id_start(at(name, 0)),
+    }
+}
+
+priv fn opposite_steps(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> bool {
+    let left = formula_word(a, i, symbols)
+    let right = formula_word(b, i, symbols)
+    let pair = match "${left} ${right}" {
+        "- +" | "-= +=" => paired_names(a.label, b.label),
+        "+ -" | "+= -=" => paired_names(b.label, a.label),
+        _ => false,
+    }
+    if !pair || !step_operand(a, i, symbols) { return false }
+    if !std.text.is_ascii_digit(at(formula_word(a, i + 1, symbols), 0)) { return false }
+    if !std.text.is_ascii_digit(at(formula_word(b, i + 1, symbols), 0)) { return false }
+    match formula_word(b, i + 2, symbols) {
+        "" | ")" | "]" | "}" | ";" | "," => true,
+        _ => false,
+    }
+}
+
 priv fn decimal_rate(f: Formula, i: u64, symbols: Map<str,u8>) -> str {
     if formula_word(f, i + 1, symbols) != "(" || formula_word(f, i + 3, symbols) != "*" { return "" }
     if formula_word(f, i + 4, symbols) != "0" || formula_word(f, i + 5, symbols) != "." { return "" }

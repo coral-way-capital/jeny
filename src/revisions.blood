@@ -18,8 +18,9 @@ priv struct Revision {
     signature: str = "",
     surface: str = "",
     visible: bool = false,
+    asynchronous: bool = false,
     family: Language = .JavaScript,
-    callback_digest: u64 = 0,
+    callback_digest: Option<u64> = .None,
     body: u64 = 0,
     shape: u64 = 0,
     size: u64 = 0,
@@ -76,14 +77,36 @@ priv fn header_start(t: Vec<Token>, head: u64) -> u64 {
     i
 }
 
+priv fn callback_property(t: Vec<Token>, start: u64, s: Scope) -> bool {
+    if before(t, start) == ":" {
+        if start < 3 || t[start - 2].text != s.name { return false }
+        return t[start - 3].text == "{" || t[start - 3].text == ","
+    }
+    // Method shorthand in an object literal also defines a property.
+    // Keep declarations and class methods outside these groups.
+    if t[s.head].text != s.name { return false }
+    if before(t, start) == "," { return true }
+    if before(t, start) != "{" { return false }
+    match before(t, start - 1) {
+        "(" | "," | "[" | "=" | "return" | ":" | "?" => true,
+        _ => false,
+    }
+}
+
+priv fn callback_digest(t: Vec<Token>, start: u64, s: Scope) -> Option<u64> {
+    if s.name != "<anonymous>" && !callback_property(t, start, s) { return .None }
+    let digest: u64 = 0
+    for i in start..s.last + 1 { digest = std.hash.wyhash(t[i].text, digest) }
+    .Some(digest)
+}
+
 priv fn function_revision(path: str, name: str, t: Vec<Token>, s: Scope) -> Revision {
     let start = header_start(t, s.head)
     let visible = before(t, start) == "export" || rust_public(t, start)
     let loc = Location { path: path.clone(), line: t[s.head].line, end_line: t[s.last].last }
     let rev = Revision { name: name.clone(), location: move loc, visible: visible, input_count: s.parameters }
-    if s.name == "<anonymous>" {
-        for i in start..s.last + 1 { rev.callback_digest = std.hash.wyhash(t[i].text, rev.callback_digest) }
-    }
+    rev.callback_digest = callback_digest(t, start, s)
+    rev.asynchronous = before(t, s.head) == "async"
     if visible && s.first > start && s.first - start <= 512 {
         let p = if before(t, start) == ")" { t[start - 1].mate - 1 } else { start - 1 }
         rev.signature = tokens_text(t, p, s.first - 1)
@@ -137,10 +160,20 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
 
 priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool) {
     if !global { body_token(mut rev, t, i) }
+    if !global && is_web(rev.family) && t[i].text == "if" {
+        list_guard(mut rev.conditions, t, i, limit)
+    }
     if !comparison(t[i].text) { return }
+    // A recognized list guard already recorded its comparisons together.
+    if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
     let .Some(c) = simple_condition(t, i) else { return }
-    rev.conditions.push(c.clone())
-    if !global && is_web(rev.family) { list_guard(mut rev.conditions, t, limit) }
+    let row = c.clone()
+    row.flow = guard_flow(t, row.start, row.end, if is_web(rev.family) { limit } else { 0 })
+    if is_web(rev.family) {
+        row.link = logical_link(t, row)
+        row.predicate = returned_test(t, rev.result_shape.start, limit, row)
+    }
+    rev.conditions.push(move row)
 }
 
 // A nested body belongs to its own record. Comparing the outer body as

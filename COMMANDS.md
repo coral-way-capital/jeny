@@ -1,4 +1,4 @@
-# Using Jeny 0.13.0
+# Using Jeny 0.14.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -18,7 +18,9 @@ to either command to request model advice.
 For example, a queue of 24 tasks with the default limit shows 24 available
 and 1 selected. The top-level `available` also counts the full queue.
 `findings` mirrors the selected tasks in rank order, keyed by the same
-`id`. `summary.findings` counts the selected rows. Use `tasks` for the full
+`id`. `summary.findings` counts the selected rows. `summary.suppressed`
+counts source findings hidden by exceptions in the selected paths, before
+task rule filters, provider selection and the limit. Use `tasks` for the full
 constraints and edit instructions. Paths in `next src` include `src/` so
 they can be opened from the calling directory. Absolute inputs yield
 absolute paths. `root` identifies the scan directory. Do not prepend it
@@ -239,6 +241,13 @@ Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.
 `--exclude` removes the file from the analysis.
 
+Directory scans use Jeny's exclusions by default. For example,
+`jeny scan . --respect-gitignore` and `jeny next src --respect-gitignore`
+also skip untracked paths ignored by Git, including `.git/info/exclude`,
+applicable `.gitignore` files and global excludes. Tracked files remain
+eligible. This option requires Git and a working tree. A direct file
+argument still bypasses directory exclusions.
+
 `--changed-since REV` selects added or modified sources for `scan`,
 `check`, `metrics` and `improve`. It uses the same local merge base as
 `review --since`. A path argument restricts the changed set. Paths are
@@ -287,7 +296,10 @@ the following measurements.
 - `lines` measures a function’s own code lines for `function-lines`.
   Recognized nested functions and callbacks are measured separately.
   Shared lines count once per function. The source range and file-wide
-  code line count still cover the entire function.
+  code line count still cover the entire function. Add `--line-ranges`
+  to `scan`, `check` or `metrics` to see the counted lines. With `--json`,
+  each function and each `function-lines` finding then has a `line_ranges`
+  array of one-based inclusive spans such as `{"line":3,"end_line":5}`.
 - `breakdown` partitions cyclomatic increments into branches, early guards,
   loops, logical operators, nullish defaults and error paths. Sum those six
   counts and add one for entry. `nested` overlaps those categories.
@@ -306,6 +318,12 @@ the following measurements.
   that calls a local function or constant arrow returning only a sentinel
   counts once at each catch site. Review follows up to four such calls.
   Calls that log, retry or perform other recovery need manual inspection.
+
+When a catch sets a boolean flag and the function immediately returns it,
+Jeny can cite a same-file `if` that checks the call directly or tests the
+first use of a local initialized from it. The warning stays visible.
+If all resolved calls check the flag, JSON marks the finding with
+`"confidence":"low"`. Look for the `caller branch` location in `evidence`.
 
 Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
 `.catch(() => ({}))` counts as a silent failure. Upgrading from an older
@@ -408,6 +426,10 @@ It reports one changed operator, numeric value, boolean or recognized math
 method, with evidence from both copies. The sample formulas agree on 11 of 12
 tokens. At 104 × 0.16, `round` gives 17 and `floor` gives 16. This example
 isolates a subexpression. It cannot determine which policy is correct.
+Paired names such as `previousPage` and `nextPage` with opposite unit
+steps get the `likely-inverse` label and keep both locations. They still
+appear in findings. A different offset, including `- 1` paired with
+`+ 2`, stays an `inconsistent-duplicate`.
 The defaults are 8 tokens and 1 line, with a hard range of 5–4096 tokens.
 Very common patterns are sampled, with a notice in `uncertain`.
 
@@ -522,8 +544,10 @@ Jeny never stages the fix, updates a ref, changes branches or makes a commit.
   tests and duplicates across files. It reads Git blobs in memory, without
   creating a second checkout or persisting a snapshot. Files outside the
   supported languages and generated files follow the usual exclusions.
-  Patterns in either snapshot’s root `jeny.json`, `.jeny.json` or `.jenyignore` apply to both sides.
-  `--exclude` applies to both as well. Symlinks and submodule trees are skipped.
+  Ignore patterns in either snapshot’s root `jeny.json`, `.jeny.json` or
+  `.jenyignore` apply to both sides. `--exclude` applies to both as well.
+  Each health score uses the allowlist from its own snapshot.
+  Symlinks and submodule trees are skipped.
 - Changes are based on source contents. LF and CRLF compare equally in Git
   review. File mode changes alone do not count. Custom clean and smudge
   filters are not run, so locally transformed source can differ from its
@@ -555,6 +579,14 @@ Use `--fail-on-unmatched` to exit 1 when a selected `unmatched` row has
 The flag respects `--path` and `--rule`. Even with `--all-files`, unmatched
 rows in unchanged files do not trigger it. Combine the two flags to fail
 on either condition. Both leave the report and finding counts unchanged.
+
+Review lists new entries from `jeny.json` and `.jeny.json` separately in
+`new_exceptions`, including the rule, path, symbol and reason. Editing only
+the reason or reordering entries adds no exception. The list is informational
+even with `--fail-on-findings`. Use `--fail-on-new-exceptions` to exit 1
+for additions. Select them by the configured rule or `--rule new-suppression`.
+`--path` matches the configured path or a scanned file within its scope.
+New inline suppressions remain findings.
 
 ```sh
 jeny review --since main --explain
@@ -629,8 +661,9 @@ helper alone need not fail CI.
 - Directory scans pair functions by relative path, language or Blood
   namespace, recognized enclosing scope and name. Two explicit files can
   have different filenames. Line movement and comments do not determine
-  identity. Repeated anonymous callbacks in one scope match when their
-  token sequences and occurrence counts agree. Review also checks unique
+  identity. Repeated anonymous callbacks and repeated callback properties
+  in one scope match when their token sequences and occurrence counts
+  agree within each name. Review also checks unique
   file contents, function bodies, structural matches, names and shared token
   sequences for moves and renames. It checks newly called helpers for
   forwarded arguments, including
@@ -655,10 +688,22 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
-  When a renderer is extracted, a pair of positive length checks can
-  become an early `return []` if either length is zero. Review checks the
-  inputs and the sequence of elements pushed or returned. Spreading an
+  In JavaScript and TypeScript, a positive `if` can become an early
+  `return` or `continue` followed by the same statements. Review compares
+  when that work runs, including at zero for an empty list.
+  For a negated validator such as `if (!valid(items))`, review follows
+  comparisons returned directly or in a boolean expression. It applies
+  the caller's negation and cites that call when a boundary changes.
+  When a renderer is extracted, one or two positive length checks can
+  become an early `return []` when a length is zero. For these list
+  branches Jeny also recognizes bare `rows.length` and `!rows.length`.
+  Review checks the inputs and the sequence of elements pushed or returned.
+  A nonempty list in the empty case can produce a `boundary-change`
+  even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
+  The same holds for `lines.push(...(await render(rows, fields)))`.
+  Review also follows a local spread in the next statement and compares
+  trailing elements when a fresh list is returned directly.
   Passing the list as a single argument adds one element.
   Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
@@ -889,10 +934,12 @@ machine-readable output. File locations are one-based and inclusive.
 - For `improve`, `addresses` contains zero-based indexes into `source_findings`.
   In the demo, `[0, 4]` identifies the import and duplicate. A reuse suggestion
   also includes `estimated_lines_saved`. The array order is the ranking.
-- `unmatched`, `uncertain` and `kept` are separate from actionable findings.
-  Empty optional lists are omitted. `prune --explain` includes the retained
-  paths in `kept`. These categories do not trigger `--fail-on-findings`.
-  Review has a separate `--fail-on-unmatched` option for changed files.
+- `unmatched`, `new_exceptions`, `uncertain` and `kept` are separate from
+  actionable findings. Empty optional lists are omitted.
+  `prune --explain` includes the retained paths in `kept`. These categories
+  do not trigger `--fail-on-findings`.
+  Review offers `--fail-on-unmatched` for changed files and
+  `--fail-on-new-exceptions` for allowlist additions.
 
 `improve`, `review` and `prune` exit with 0 for a complete report by default. Add
 `--fail-on-findings` to return 1 for any actionable finding. Warnings take

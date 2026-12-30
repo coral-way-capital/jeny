@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.13.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.14.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.13.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.13.0)
+Download the executable and checksum list from the [v0.14.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.14.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.13.0
-name=jeny-0.13.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.14.0
+name=jeny-0.14.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -99,13 +99,15 @@ Read [Git review](COMMANDS.md#git-review) for scope, exclusions and CI behavior.
 `scan`, `check`, `improve` and `metrics` show rule counts and five ranked
 items by default. `--top N` changes the text limit. For `scan`, `check` and
 `metrics`, `--explain` shows up to 20 entries per section by default. Add
-`--functions` for the complete listing. JSON and exit codes cover all
-matching results, including those beyond the text limit.
+`--functions` for the complete listing. Add `--line-ranges` to see the
+source lines counted for each reported function in text or JSON. JSON and
+exit codes cover all matching results, including those beyond the text limit.
 
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.
 Penalty saturation shows how close each component is to its cap.
-Review shows both snapshots. Use the same settings when comparing scores.
+Review shows both snapshots and uses each revision's own allowlist
+for its health score. Use the same settings when comparing scores.
 The [score formula and filters](COMMANDS.md#summaries-and-health)
 explain the numbers and how to narrow the report.
 
@@ -338,7 +340,7 @@ and has no import check.
 | Exit | Meaning |
 | --- | --- |
 | `0` | Report completed, or a check completed with no findings |
-| `1` | Findings in `check` or with `--fail-on-findings`, unmatched functions in changed files with `--fail-on-unmatched`, rejected check or no patch available with `--patch` |
+| `1` | Findings in `check` or with `--fail-on-findings`, unmatched functions in changed files with `--fail-on-unmatched`, new allowlist entries with `--fail-on-new-exceptions`, rejected check or no patch available with `--patch` |
 | `2` | Invalid usage, missing inputs, empty explicit scans, stale task, provider failure or incomplete coverage |
 
 For CI, use `jeny review --since <base-commit> --fail-on-findings --json`
@@ -403,9 +405,10 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   put `// jeny-ignore-next-line silent-failure -- a failed check denies access`
   immediately above the flagged line. The file still contributes to other checks.
   Scan and check show the suppressed count beside the finding total when
-  exceptions apply. JSON keeps the count in `summary.suppressed`.
-  Review flags new suppression
-  comments and distinguishes scoped exceptions with a reason.
+  exceptions apply. JSON keeps the count in `summary.suppressed`, including
+  in `next` when no tasks remain.
+  Review flags new suppression comments and lists new allowlist entries
+  separately. Use `--fail-on-new-exceptions` to fail review on those entries.
   See [silent failures](COMMANDS.md#metrics-and-silent-failures) for how
   to interpret fail-closed values and empty-object fallbacks.
 - `boundaries` lists forbidden internal dependencies. Here code under
@@ -419,6 +422,8 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   bypasses directory configuration. Git comparisons use the repository root, combine
   exclusions across both snapshots and respect Git ignores when discovering
   untracked files. Ordinary directory scans use Jeny’s own patterns.
+  Add `--respect-gitignore` to a directory scan or `next` to skip untracked
+  files ignored by Git, including local rules in `.git/info/exclude`.
 - The walker skips symlinks, dependency and output folders including
   `node_modules`, `vendor`, `target`, `dist`, `coverage`, `build`,
   `storybook-static` and `.git`, declaration files, `.min.js`, `.min.mjs`

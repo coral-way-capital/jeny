@@ -68,6 +68,24 @@ priv fn git_field(text: str, mut start: u64) -> str fails { GitIssue } {
     field
 }
 
+// Ask Git for literal, scan-relative paths. Keep tracked files even when
+// they match an ignore rule, and prune whole ignored directories early.
+priv fn git_ignored_paths(root: str) -> Set<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { GitIssue } {
+    let binary = std.sys.which("git", .BinaryOnly) ?? ""
+    if !binary.starts_with("/") { fail git_issue("Git is required for --respect-gitignore.") }
+    let repo = GitRepo { binary: move binary, root: root.clone(), env: git_env() }
+    let args: Vec<str> = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    let out = git_run(repo, args, 67108864)?
+    if out.code != 0 { fail git_issue("Cannot list Git excludes. Run --respect-gitignore in a Git working tree.") }
+    let ignored: Set<str> = Set.new()
+    let start: u64 = 0
+    while start < out.text.len() {
+        let path = git_field(out.text, mut start)?
+        let _ = ignored.insert(path.strip_suffix("/") ?? path.clone())
+    }
+    ignored
+}
+
 priv fn git_entries(text: str, committed: bool) -> GitTree fails { GitIssue } {
     let tree = GitTree {}
     let start: u64 = 0

@@ -2,6 +2,9 @@ namespace jeny
 
 priv struct ForwardedCall {
     spread_into: str = "",
+    return_tail: Option<u64> = .None,
+    awaited: bool = false,
+    negated: bool = false,
     fields: Vec<ParameterPath> = [],
     names: Vec<str> = [],
     line: u64 = 0,
@@ -138,6 +141,37 @@ priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
     end - start
 }
 
+priv fn negated_call(t: Vec<Token>, first: u64, end: u64) -> bool {
+    if before(t, first) != "!" || before(t, first - 1) == "!" { return false }
+    match word(t, end) {
+        ")" | "&&" | "||" | "?" | ";" | "}" | "," | "" => true,
+        _ => false,
+    }
+}
+
+// Follow only parentheses enclosing the entire call and a direct await.
+// A method or conversion of the result may change its contribution.
+priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
+    let start = i
+    let end = after_group(t, i + 1)
+    while start > 0 {
+        if before(t, start) == "await" {
+            call.awaited = true
+            start -= 1
+        } else if before(t, start) == "(" && t[start - 1].mate == end {
+            start -= 1
+            end += 1
+        } else { break }
+    }
+    call.negated = negated_call(t, start, end)
+    if saved_spread(t, start, end) is .Some(use_at) {
+        start = use_at
+        end = start + 1
+    }
+    call.spread_into = spread_destination(t, start, end)
+    call.return_tail = spread_tail(t, start, end)
+}
+
 // On repeated calls only positions with the same value path are
 // unambiguous. There is no single call site for clone matching.
 priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
@@ -154,7 +188,7 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
             if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
         }
     } else {
-        call.spread_into = spread_destination(t, i)
+        call_context(mut call, t, i)
         call.line = t[i].line
         call.position = i
         call.tokens = invocation_size(t, i)
@@ -220,6 +254,11 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     rows
 }
 
+priv fn forward_predicate(mut target: Condition, helper: Revision, call: ForwardedCall) {
+    if helper.asynchronous && !call.awaited { return }
+    if call.negated && target.predicate { target.negated_at = call.line }
+}
+
 // The output tokens retain their names. Check both arguments before
 // attaching that output to a call, including when one input was replaced.
 priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, mapped: str, result: ReturnShape, callee: str) {
@@ -227,8 +266,11 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
     if peer != list.peer { return }
-    target.flow.action = call.spread_into.clone()
-    target.flow.returns_list = result.direct && result.call == callee
+    if !helper.asynchronous || call.awaited {
+        target.flow.action = call.spread_into.clone()
+        target.flow.return_tail = call.return_tail
+    }
+    if result.direct && result.call == callee { target.flow.return_tail = .Some(0) }
 }
 
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
@@ -249,6 +291,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
                 let .Some(mapped) = forwarded_path(target.alias, helper, call, target.helper == id) else { continue }
                 name = mapped.clone()
                 forward_list(mut target, helper, call, name, new.result_shape, callee)
+                forward_predicate(mut target, helper, call)
             }
             target.alias = forwarded_operand(name, new, inputs)
             targets.push(move target)

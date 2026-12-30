@@ -158,35 +158,64 @@ priv fn skip_child(t: Vec<Token>, scopes: Vec<Scope>, mut child: u64, i: u64, li
     skip_in_body(t, i, lang)
 }
 
+@derive(Copy)
+priv struct MetricOptions {
+    lang: Language,
+    explain: bool,
+    ranges: bool = false,
+}
+
+priv struct LineCount {
+    collect: bool,
+    through: u64 = 0,
+    lines: u64 = 0,
+    ranges: Vec<LineRange> = [],
+}
+
+priv fn add_line_range(mut ranges: Vec<LineRange>, token: Token) {
+    if !ranges.is_empty() {
+        let i = ranges.len() - 1
+        if token.line <= ranges[i].end_line + 1 {
+            ranges[i].end_line = token.last
+            return
+        }
+    }
+    ranges.push(LineRange { line: token.line, end_line: token.last })
+}
+
 // Count the parent tokens between direct children. Shared lines (for
 // example, the call around an inline arrow) count once in the parent.
 // Token ordinals already omit blank and comment-only lines.
-priv fn span_lines(t: Vec<Token>, start: u64, end: u64, mut through: u64) -> u64 {
-    if start >= end { return 0 }
+priv fn span_lines(t: Vec<Token>, start: u64, end: u64, mut count: LineCount) {
+    if start >= end { return }
     let first = t[start]
     let previous = first.ordinal - (first.last - first.line) - 1
-    let count = t[end - 1].ordinal - std.num.max(through, previous)
-    through = t[end - 1].ordinal
-    count
+    count.lines += t[end - 1].ordinal - std.num.max(count.through, previous)
+    count.through = t[end - 1].ordinal
+    if count.collect {
+        for i in start..end { add_line_range(mut count.ranges, t[i]) }
+    }
 }
 
-priv fn function_lines(t: Vec<Token>, scopes: Vec<Scope>, k: u64) -> u64 {
+priv fn function_lines(t: Vec<Token>, scopes: Vec<Scope>, k: u64, ranges: bool) -> LineCount {
     let f = scopes[k]
     let start = f.head
-    let through: u64 = 0
-    let lines: u64 = 0
+    let count = LineCount { collect: ranges }
     for i in k + 1..scopes.len() {
         let child = scopes[i]
         if child.head > f.last { break }
         if child.head < start || child.last > f.last { continue }
-        lines += span_lines(t, start, child.head, mut through)
+        span_lines(t, start, child.head, mut count)
         start = child.last + 1
     }
-    lines + span_lines(t, start, f.last + 1, mut through)
+    span_lines(t, start, f.last + 1, mut count)
+    count
 }
 
-priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, explain: bool, mut exits: ExitCheck) -> Function {
+priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, details: MetricOptions, mut exits: ExitCheck) -> Function {
     let f = scopes[k]
+    let lang = details.lang
+    let explain = details.explain
     let tally = Tally { explain: explain, mind: Cognitive { function: f.name.clone(), explain: explain } }
     let i = f.first
     let child = k + 1
@@ -197,10 +226,11 @@ priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, expla
         score_token(mut tally, t, i, f.limit, lang)
         i += 1
     }
+    let count = function_lines(t, scopes, k, details.ranges)
     Function {
         name: f.name.clone(), line: t[f.head].line, end_line: t[f.last].last,
         complexity: tally.complexity, parameters: f.parameters, depth: tally.depth,
-        lines: function_lines(t, scopes, k),
+        lines: count.lines, line_ranges: move count.ranges,
         breakdown: tally.breakdown, decisions: move tally.decisions,
         cognitive: tally.mind.score, cognitive_decisions: move tally.mind.events,
     }
@@ -210,17 +240,18 @@ priv fn metrics(t: Vec<Token>, lang: Language, explain: bool = false) -> Vec<Fun
     let scopes = find_scopes(t, lang)
     let exits = ExitCheck {}
     let result: Vec<Function> = []
-    for k in 0..scopes.len() { result.push(measure(t, scopes, k, lang, explain, mut exits)) }
+    let details = MetricOptions { lang: lang, explain: explain }
+    for k in 0..scopes.len() { result.push(measure(t, scopes, k, details, mut exits)) }
     result
 }
 
-priv fn score_scopes(mut report: Report, path: str, x: Lexed, scopes: Vec<Scope>, lang: Language, spans: Vec<BindingSpan>) -> Vec<Function> {
+priv fn score_scopes(mut report: Report, path: str, x: Lexed, scopes: Vec<Scope>, details: MetricOptions, spans: Vec<BindingSpan>) -> Vec<Function> {
     let result: Vec<Function> = []
     for k in 0..scopes.len() {
         let exits = ExitCheck {}
         if report.checks.dead_code && !x.incomplete { exits.resume = 0 }
-        let f = measure(x.tokens, scopes, k, lang, report.explain, mut exits)
-        if !x.incomplete { profile_function(mut f, x.tokens, scopes, k, lang, spans) }
+        let f = measure(x.tokens, scopes, k, details, mut exits)
+        if !x.incomplete { profile_function(mut f, x.tokens, scopes, k, details.lang, spans) }
         for e in exits.found { report_exit(mut report, path, f.name, x.tokens[e.cause], x.tokens[e.first]) }
         check_function(mut report, path, f)
         result.push(move f)
@@ -232,6 +263,7 @@ priv fn check_limit(mut findings: Vec<Finding>, path: str, f: Function, rule: st
     if value <= threshold { return }
     findings.push(Finding {
         rule: rule.clone(), function: f.name.clone(), value: value, threshold: threshold,
+        line_ranges: if rule == "function-lines" { f.line_ranges.clone() } else { [] },
         location: Location { path: path.clone(), line: f.line, end_line: f.end_line },
     })
 }

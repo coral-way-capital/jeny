@@ -120,3 +120,44 @@ priv fn hidden_source(facts: Facts, row: Finding) -> bool {
 priv fn show_suppressed(mut out: str, n: u64) {
     if n > 0 { out.push("${n} suppressed by rule exceptions\n") }
 }
+
+// Changing the reason or moving a rule between the two configuration
+// files does not expand its scope. Account for each occurrence once.
+priv fn exception_key(entry: RuleException) -> str {
+    "${entry.rule}\u{0}${pattern_text(entry.path)}\u{0}${entry.symbol}"
+}
+
+priv fn selected_exception(entry: RuleException, filters: Filters, files: Vec<FileReport>) -> bool {
+    if !visible_rule(filters, entry.rule) && !visible_rule(filters, "new-suppression") { return false }
+    let path = pattern_text(entry.path)
+    if visible_path(filters, path) { return true }
+    for file in files {
+        if !visible_path(filters, file.path) { continue }
+        if path.is_empty() || match_path_filter(file.path, path) { return true }
+    }
+    false
+}
+
+priv fn added_exceptions(before: ProjectConfig, after: Analysis, filters: Filters) -> Vec<RuleException> {
+    let previous: Map<str, u64> = Map.new()
+    let added: Vec<RuleException> = []
+    for entry in before.allowlist { add_count(mut previous, exception_key(entry)) }
+    for entry in after.facts.config.allowlist {
+        let key = exception_key(entry)
+        let count = previous.get_str(key) ?? 0
+        if count > 0 { previous.insert(move key, count - 1); continue }
+        if selected_exception(entry, filters, after.report.files) { added.push(entry.clone()) }
+    }
+    added
+}
+
+priv fn show_exceptions(mut out: str, entries: Vec<RuleException>) {
+    if entries.is_empty() { return }
+    out.push("\nNew allowlist exceptions\n")
+    for entry in entries {
+        let path = if entry.path.is_empty() { "all paths" } else { printable(entry.path) }
+        let symbol = if entry.symbol.is_empty() { "all symbols" } else { printable(entry.symbol) }
+        let reason = if entry.reason.is_empty() { "No reason given." } else { printable(entry.reason) }
+        out.push("  ${entry.rule}   ${path}   ${symbol}\n    ${reason}\n")
+    }
+}

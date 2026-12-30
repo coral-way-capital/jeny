@@ -9,6 +9,7 @@ priv struct GitOptions {
     revision: str = "",
     exact: bool = false,
     incremental: bool = false,
+    respect_ignores: bool = false,
 }
 
 priv fn git_choice(mut opts: GitOptions, mode: GitMode) -> Option<str> {

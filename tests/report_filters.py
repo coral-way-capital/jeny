@@ -251,6 +251,18 @@ class Filters(unittest.TestCase):
         self.assertEqual([t["location"]["line"] for t in tasks["tasks"]
                           if t["rule"] == "silent-failure"], [2])
 
+    def test_explicit_review_lists_new_exceptions_without_source_changes(self):
+        for side in ("left", "right"):
+            self.write(side + "/a.ts", self.a)
+        self.write("right/jeny.json", json.dumps({
+            "allowlist": [{"path": "a.ts", "rule": "dead-code", "symbol": "stale", "reason": "ok\nnext"}],
+        }))
+        args = ("review", "left", "right", "--rule", "new-suppression")
+        row, = self.data(*args, "--fail-on-new-exceptions", code=1)["new_exceptions"]
+        self.assertEqual((row["symbol"], row["reason"]), ("stale", "ok\nnext"))
+        self.assertIn(r'"ok\nnext"', self.run_cli(*args))
+        self.run_cli("scan", "--fail-on-new-exceptions", code=2)
+
     def test_invalid_allowlist_is_a_configuration_error(self):
         for row in ({}, {"path":"ui"}, {"rule":"dead-code"}, {"rule":"*", "path":"ui"},
                     {"rule":"dead-code", "path":"../escape"}, {"rule":"unused-import","path":"qa","file":"x"}):

@@ -28,11 +28,14 @@ contains() {
 }
 
 expect_status 0 --version
-printf '%s\n' 'jeny 0.13.0' | cmp - "$tmp/out"
+printf '%s\n' 'jeny 0.14.0' | cmp - "$tmp/out"
 expect_status 0 --help
-contains 'Jeny 0.13.0'
+contains 'Jeny 0.14.0'
 contains 'Your favorite code janitor'
 contains '--fail-on-unmatched'
+contains '--fail-on-new-exceptions'
+contains '--respect-gitignore'
+contains '--line-ranges'
 contains 'antigravity (agy)'
 expect_status 0 next demo --agent agy --json
 contains '"agent":"antigravity"'
@@ -41,7 +44,7 @@ contains 'built-in finish'
 expect_status 2 fix demo --agent agy --json
 contains 'Cannot find agy on PATH'
 expect_status 0 scan examples --functions
-contains 'Jeny 0.13.0'
+contains 'Jeny 0.14.0'
 contains 'dispatch'
 contains '4 files'
 contains '3 findings'
@@ -53,7 +56,7 @@ contains 'also at examples/checkout.ts'
 expect_status 0 scan examples --explain
 contains '1 entry  +10 match (L2)  +1 if (L4)  +1 && (L4)'
 expect_status 0 scan examples --json --explain
-contains '"version":"0.13.0"'
+contains '"version":"0.14.0"'
 contains '"line":2,"token":"match","points":10'
 expect_status 1 check examples --json
 contains '"duplicated_blocks":1'

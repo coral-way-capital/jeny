@@ -57,6 +57,25 @@ class NextTests(unittest.TestCase):
         self.assertEqual(len(result["tasks"]), 20)
         self.assert_selected(result)
 
+    def test_next_counts_suppressed_source_findings_even_with_an_empty_queue(self):
+        self.src.mkdir()
+        (self.src / "read.ts").write_text(
+            "export function read() {\n"
+            "  // jeny-ignore-next-line silent-failure -- missing is allowed\n"
+            "  try { load() } catch { return null }\n}\n")
+        (self.root / "other.ts").write_text("function unused() {}\n")
+        (self.root / "jeny.json").write_text(json.dumps({
+            "allowlist": [{"rule": "dead-code", "symbol": "unused"}],
+        }))
+        for args, count in [(("src/read.ts",), 1), ((), 2), (("--path", "src/**"), 1)]:
+            for command in ("scan", "improve", "next"):
+                result = self.data(command, *args)
+                self.assertEqual(result["summary"]["suppressed"], count, (command, args))
+                self.assertEqual(result["findings"], [])
+        self.assertIn("2 suppressed", self.cli("next"))
+        (self.src / "read.ts").write_text("export function read() { return null }\n")
+        self.assertEqual(self.data("next", "src/read.ts")["summary"]["suppressed"], 0)
+
     def test_unscoped_queue_can_rank_an_out_of_scope_hotspot_first(self):
         self.src.mkdir()
         (self.src / "job.ts").write_text('import { unused } from "./lib";')

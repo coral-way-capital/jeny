@@ -55,6 +55,40 @@ class FunctionMetrics(unittest.TestCase):
         row, = json.loads(self.cli(*args, "--json"))["findings"]
         self.assertEqual((row["function"], row["value"]), ("render", 67))
 
+    def test_line_ranges_cover_exactly_the_counted_lines(self):
+        (self.root / "panel.tsx").write_text("""export function Panel() {
+  // no code
+  const title = `a
+
+b`;
+  function inner() {
+    return title;
+  }
+  return <button onClick={() => {
+    notify();
+  }}>{inner()}</button>;
+}
+""")
+        args = ("panel.tsx", "--max-lines=5", "--rule=function-lines")
+        plain = json.loads(self.cli("metrics", *args, "--json"))
+        self.assertNotIn("line_ranges", plain["files"][0]["functions"][0])
+        self.assertNotIn("line_ranges", plain["findings"][0])
+        for cmd, code in (("metrics", 0), ("scan", 0), ("check", 1)):
+            report = json.loads(self.cli(cmd, *args, "--line-ranges", "--json", code=code))
+            self.assertEqual(report["summary"], plain["summary"])
+            functions = report["files"][0]["functions"]
+            expected = [[(1, 1), (3, 5), (9, 9), (11, 12)], [(6, 8)], [(9, 11)]]
+            self.assertEqual(len(functions), len(expected))
+            for f, spans in zip(functions, expected):
+                self.assertEqual([(r["line"], r["end_line"]) for r in f["line_ranges"]], spans)
+                self.assertEqual(sum(last - first + 1 for first, last in spans), f["lines"])
+            row, = report["findings"]
+            self.assertEqual(row["line_ranges"], functions[0]["line_ranges"])
+        for cmd in ("scan", "metrics"):
+            text = self.cli(cmd, "panel.tsx", "--max-lines=5", "--line-ranges")
+            self.assertIn("Counted lines   1, 3-5, 9, 11-12", text)
+        self.assertIn("Counted lines   9-11", self.cli("metrics", "panel.tsx", "--functions", "--line-ranges"))
+
     def test_metrics_follow_extraction_across_files(self):
         (self.root / "after/a.ts").write_text(
             "import { price } from './helper';\nexport function calculate(x) { return price(x); }\n")

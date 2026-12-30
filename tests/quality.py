@@ -54,6 +54,54 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(failures("function f(){let a; try{work()}catch{a=[]} return recover(a)}"))
         self.assertFalse(failures("function f(){try{work()}catch{log(); return []}}"))
 
+    def test_returned_failure_flag_cites_the_same_file_branch(self):
+        body = """function attempt() {
+  let failed = false;
+  try { load() }
+  catch { failed = true; }
+  return failed;
+}
+export function route() {
+  %s
+}
+"""
+        def read(statement, source=body):
+            self.write("src/worker.ts", source % statement)
+            row, = self.report("scan", "src", "--rule", "silent-failure")["findings"]
+            self.assertEqual((row["function"], row["location"]["line"]), ("attempt", 4))
+            return row
+
+        for statement, line in (("if (attempt()) queue();", 8),
+                                ("if ((attempt()) === true) queue();", 8),
+                                ("const failed = attempt();\n  if (!failed) finish();", 9),
+                                ("const failed: boolean = attempt();\n  log();\n  if (failed !== false) queue();", 10)):
+            row = read(statement)
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual(branch["role"], "caller branch")
+            self.assertEqual(branch["location"], {"path": "src/worker.ts", "line": line, "end_line": line})
+            self.assertIn("attempt", branch["detail"])
+            for flags in ([], ["--explain"]):
+                text = self.run_cmd(APP, "scan", "src", *flags).decode()
+                self.assertIn(f"src/worker.ts:{line}", text)
+                self.assertIn("caller branch", text)
+            task, = self.report("next", "src", "--rule", "silent-failure")["tasks"]
+            self.assertEqual(task["evidence"], [branch])
+        asynchronous = body.replace("function", "async function")
+        self.assertEqual(read("if (await attempt()) queue();", asynchronous)["confidence"], "low")
+        for statement, source in (("attempt();", body), ("if (obj.attempt()) queue();", body),
+                                  ("if (attempt()) queue();", body.replace("route()", "route(attempt)")),
+                                  ("if (attempt()) queue();", asynchronous),
+                                  ("const failed = attempt() && ready; if (failed) queue();", body),
+                                  ("const failed = attempt(); { const failed = true; if (failed) queue(); }", body),
+                                  ("let failed = attempt(); failed = true; if (failed) queue();", body)):
+            row = read(statement, source)
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
+        mixed = read("attempt(); if (attempt()) queue();")
+        self.assertIn("evidence", mixed)
+        self.assertNotIn("confidence", mixed)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)
@@ -122,6 +170,35 @@ read().catch(() => {});
         self.assertEqual(self.report("next",*flags)["tasks"],[])
         self.assertEqual(self.report("fix",*flags,"--preview")["results"],[])
         self.assertEqual(self.report("scan","cache/f.ts",code=2)["summary"]["files"],1)
+
+    def test_git_excludes_are_opt_in_and_keep_tracked_paths(self):
+        self.run_cmd("git", "init", "-q")
+        self.write("src/scratch/keep.ts", "export const tracked = 1")
+        self.commit()
+        self.write(".git/info/exclude", "/src/scratch/\n/src/cache/\n*.local.ts\n!keep.local.ts\n")
+        self.write("src/.gitignore", "temp.js\n")
+        self.write("src/keep.local.ts", "export const live = 1")
+        self.write("src/ordinary.ts", "export const ordinary = 1")
+        self.write(".jenyignore", "ordinary.ts\n")
+        for path in ("src/scratch/skip.ts", "src/cache/a.ts", "src/test file.local.ts", "src/temp.js"):
+            self.write(path, "export function read() { try { load() } catch { return null } }")
+        self.assertEqual(self.report("scan")["summary"]["files"], 6)
+        self.assertEqual(self.report("next")["available"], 4)
+        flag = "--respect-gitignore"
+        expected = ["src/keep.local.ts", "src/scratch/keep.ts"]
+        for cmd in ("scan", "metrics", "check", "improve", "next"):
+            data = self.report(cmd, flag, "--functions")
+            self.assertEqual([f["path"] for f in data["files"]], expected, cmd)
+            self.assertEqual(data["findings"], [])
+        data = self.report("scan", "src", flag, "--exclude", "ordinary.ts")
+        self.assertEqual([f["path"] for f in data["files"]], expected)
+        self.assertEqual(self.report("scan", "src/temp.js", flag)["summary"]["files"], 1)
+        self.assertEqual(self.report("scan", "src/cache", flag, code=2)["summary"]["files"], 0)
+        self.env["PATH"] = ""
+        self.assertEqual(self.report("scan")["summary"]["files"], 6)
+        missing = self.report("scan", flag, code=2)
+        self.assertIn("Git is required", missing["warnings"][0]["message"])
+        self.assertEqual(missing["summary"]["files"], 0)
 
     def test_config_rejected_before_scanning_or_sending_source(self):
         self.write("x.ts","export const value = 'hidden_from_agent'")
@@ -225,6 +302,33 @@ export const delimiter = 'a\x00b';""")
         self.assertIn("17",row["reason"])
         self.assertEqual(self.report("drift","--min-lines=2")["findings"],[])
         self.run_cmd(APP,"drift","--exact-only",code=2)
+
+    def test_drift_distinguishes_named_inverse_steps_and_unexpected_offsets(self):
+        def compare(left, right, a="- 1", b="+ 1"):
+            self.write("paired.ts", f"""export function controls() {{
+  const {left} = () => setPage((page) => page {a});
+  const {right} = () => setPage((page) => page {b});
+  return {{{left}, {right}}};
+}}""")
+            row, = self.report("drift")["findings"]
+            self.assertEqual([item["location"]["line"] for item in row["evidence"]], [2, 3])
+            return row
+
+        for names in (("previous", "next"), ("goPrevPage", "goNextPage"),
+                      ("decrement_count", "increment_count")):
+            row = compare(*names)
+            self.assertEqual(row["rule"], "likely-inverse")
+            self.assertEqual((row["before"], row["after"], row["similarity_percent"]), ("-", "+", 90))
+        self.assertEqual(compare("next", "previous", "+ 1", "- 1")["rule"], "likely-inverse")
+        for names in (("previousPage", "nextStep"), ("next", "previous"), ("tax", "fee")):
+            self.assertEqual(compare(*names)["rule"], "inconsistent-duplicate")
+        for a, b in (("- 2", "+ 2"), ("- 1 * 3", "+ 1 * 3"), ("- 1", "+ 2")):
+            row = compare("previous", "next", a, b)
+            self.assertEqual(row["rule"], "inconsistent-duplicate")
+        self.assertEqual((row["before"], row["after"], row["similarity_percent"]), ("- 1", "+ 2", 80))
+        self.write("paired.ts", """function previous(n) { return go(n - 1, true); }
+function next(n) { return go(n + 2, true); }""")
+        self.assertEqual(self.report("drift")["findings"][0]["rule"], "inconsistent-duplicate")
 
     def test_lost_input_and_redistribution(self):
         self.write("v1/calc.ts","export function f(x){ if(x) use(x); if(x) use(x); }")

@@ -97,9 +97,11 @@ priv fn brief_finding(mut out: str, row: Finding, pos: u64) {
         out.push("${line}  ${row.value} tokens, also at ${show_location(other)}\n")
     } else if metric_rule(row.rule) {
         brief_detail(mut out, line, "${printable(row.function)}  ${row.value} > ${row.threshold}")
+        show_line_ranges(mut out, row.line_ranges)
     } else {
         let name = if row.symbol.is_empty() { row.function.clone() } else { row.symbol.clone() }
         brief_detail(mut out, line, "${printable(name)}  ${printable(row.reason)}")
+        show_finding_evidence(mut out, row)
     }
 }
 
@@ -123,6 +125,7 @@ priv fn top_metrics(mut out: str, files: Vec<FileReport>, top: u64) {
         let f = file.functions[order[i].index]
         let stats = "CC ${f.complexity}  Cog ${f.cognitive}  lines ${f.lines}  depth ${f.depth}"
         brief_detail(mut out, "  ${i + 1}. ${stats}   ${printable(file.path)}:${f.line}", printable(f.name))
+        show_line_ranges(mut out, f.line_ranges)
     }
     more_rows(mut out, order.len(), top)
 }

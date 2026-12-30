@@ -483,6 +483,83 @@ async function read(job) { return await fetch(job).catch(() => true); }"""
             path.write_text(changed)
             self.assertTrue(self.review("--rule=boundary-change")["findings"])
 
+    def test_early_return_preserves_when_the_same_work_runs(self):
+        path = self.write("wait.ts", """export async function drain(remaining, job) {
+  if (remaining > 0) {
+    await Promise.race([job, delay(remaining)]);
+  }
+  finish();
+}""")
+        self.commit()
+        moved = """export async function drain(remaining, job) {
+  await wait(remaining, job);
+  finish();
+}
+async function wait(remaining, job) {
+  if (remaining <= 0) return;
+  await Promise.race([job, delay(remaining)]);
+}"""
+        args = ("--since", "main", "--rule=boundary-change", "--rule=threshold-change",
+                "--fail-on-findings")
+        for code in (moved, moved.replace("return;", "{ return; }"),
+                     moved.replace("return;", "return"), moved.replace("remaining <= 0", "0 >= remaining")):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for op in ("< 0", "> 0", "<= 1"):
+            path.write_text(moved.replace("<= 0", op))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "threshold-change" if op == "<= 1" else "boundary-change")
+            self.assertIn("1" if op == "<= 1" else "0", row["examples"])
+            self.assertIn("guarded", row["reason"])
+        for changed in (moved.replace("delay(", "timeout("), moved.replace("job, delay", "other, delay"),
+                        moved.replace("return;", "throw error;"), moved.replace("return;", "return retry();"),
+                        moved.replace("return;", "{ log(); return; }"), moved.replace("return;", "return; else")):
+            path.write_text(changed)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_early_continue_and_empty_update_retain_their_boundaries(self):
+        original = """export function parse(lines) {
+  for (const parts of lines) {
+    if (parts.length >= 2) { const key = parts[0]; store(key, parts[1]); }
+  }
+}
+export function lookup(index) {
+  if (index >= 0) return search(index);
+  return null;
+}
+export function refresh(missing) {
+  if (missing.length > 0) { changes.push(...missing); }
+}"""
+        path = self.write("parse.ts", original)
+        self.commit()
+        moved = """export function parse(lines) {
+  for (const parts of lines) {
+    if (parts.length < 2) continue;
+    const key = parts[0];
+    store(key, parts[1]);
+  }
+}
+export function lookup(index) {
+  if (index < 0) return null;
+  return search(index);
+}
+export function refresh(missing) {
+  if (missing.length === 0) return;
+  changes.push(...missing);
+}"""
+        args = ("--since", "main", "--rule=boundary-change", "--fail-on-findings")
+        for code in (moved, moved.replace("continue;", "{ continue; }")):
+            path.write_text(code)
+            self.assertFalse(self.review(*args)["findings"])
+        for source, replacement, value in (("< 2", "<= 2", 2), ("< 0", "<= 0", 0), ("=== 0", "< 0", 0)):
+            path.write_text(moved.replace(source, replacement))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertIn(f"= {value},", row["reason"])
+        for changed in (moved.replace("store(key", "log(); store(key"), moved.replace("null", "false"),
+                        moved.replace("continue;", "break;"), moved.replace("...missing", "missing")):
+            path.write_text(changed)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
     def test_extracted_list_renderer_preserves_the_guarded_output(self):
         path = self.write("display.ts", """export function display(rows, columns) {
   const lines = ["Page"];
@@ -524,6 +601,140 @@ function samples(rows, columns): string[] {
         path.write_text(moved.replace("rows.length === 0", "rows.length <= 1"))
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["symbol"]), ("threshold-change", "samples"))
+
+    def test_extracted_renderer_discloses_a_changed_empty_contribution(self):
+        original = """export function display(rows, fields) {
+  const lines = [];
+  if (rows.length && fields.length) {
+    lines.push(format(rows, fields));
+  }
+  lines.push("End");
+  return lines;
+}"""
+        path = self.write("display.ts", original)
+        self.commit()
+        moved = """export function display(rows, fields) {
+  const lines = [];
+  lines.push(...section(rows, fields));
+  lines.push("End");
+  return lines;
+}
+function section(rows, fields) {
+  if (!rows.length || !fields.length) return [];
+  return [format(rows, fields)];
+}"""
+        for code in (moved, moved.replace("!rows.length", "rows.length === 0"),
+                     moved.replace('const lines = [];\n  lines.push(...section(rows, fields));\n'
+                                   '  lines.push("End");\n  return lines;',
+                                   'return [...section(rows, fields), "End"];')):
+            path.write_text(code)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+            path.write_text(code.replace('return [];', 'return ["extra"];'))
+            rows = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual([r["rule"] for r in rows], ["boundary-change"] * 2)
+            self.assertIn("rows.length = 0", rows[0]["reason"])
+            self.assertIn("nonempty", rows[0]["reason"])
+            self.assertEqual(rows[0]["symbol"], "section")
+            self.assertIn("0", rows[0]["examples"])
+        path.write_text(moved.replace("return [];", "return unknown();"))
+        unmatched, = self.review("--fail-on-unmatched", code=1)["unmatched"]
+        self.assertEqual(unmatched["symbol"], "section")
+        path.write_text(moved)
+        self.commit()
+        path.write_text(moved.replace('return [];', 'return ["extra"];'))
+        report = self.review("--fail-on-findings", code=1)
+        self.assertEqual(report["summary"]["unmatched"], 0)
+        self.assertEqual([r["rule"] for r in report["findings"]], ["boundary-change"] * 2)
+
+    def test_single_length_renderer_checks_the_empty_result(self):
+        path = self.write("show.ts", """export function show(rows) {
+  const lines = [];
+  if (rows.length > 0) { lines.push(format(rows)); }
+  return lines;
+}""")
+        self.commit()
+        moved = """export function show(rows) { return section(rows); }
+function section(rows) {
+  if (!rows.length) return [];
+  return [format(rows)];
+}"""
+        for code in (moved, moved.replace("!rows.length", "rows.length === 0")):
+            path.write_text(code)
+            self.assertEqual(self.review()["findings"], [])
+            path.write_text(code.replace("return []", 'return ["extra"]'))
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "boundary-change")
+
+    def test_awaited_renderer_must_spread_an_empty_result_and_keep_the_output(self):
+        path = self.write("display.ts", """export async function display(rows, fields) {
+  const lines = ["Page"];
+  if (rows.length > 0 && fields.length > 0) {
+    lines.push(format(rows, fields));
+  }
+  lines.push("End");
+  return lines;
+}""")
+        self.commit()
+        moved = """export async function display(rows, fields) {
+  const lines = ["Page"];
+  lines.push(...(await section(rows, fields)));
+  lines.push("End");
+  return lines;
+}
+async function section(rows, fields) {
+  if (fields.length === 0 || rows.length === 0) return [];
+  return [format(rows, fields)];
+}"""
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        for spread in ("...(await section(rows, fields))", "...await section(rows, fields)",
+                       "...(await (section(rows, fields))),"):
+            path.write_text(moved.replace("...(await section(rows, fields))", spread))
+            self.assertEqual(self.review(*args)["findings"], [])
+        path.write_text(moved.replace('const lines = ["Page"];\n  lines.push(...(await section(rows, fields)));',
+                                      'const lines = ["Page", ...(await section(rows, fields))];'))
+        self.assertEqual(self.review(*args)["findings"], [])
+        saved = moved.replace("lines.push(...(await section(rows, fields)));",
+                              "const part = await section(rows, fields);\n  lines.push(...part);")
+        path.write_text(saved)
+        self.assertEqual(self.review(*args)["findings"], [])
+        for edit in (moved.replace("return []", 'return ["extra"]'),
+                     saved.replace("return []", 'return ["extra"]'), saved.replace("...part", "part"),
+                     saved.replace("lines.push(...part);", "part.push('extra'); lines.push(...part);"),
+                     moved.replace("...(await", "(await"), moved.replace("await ", ""),
+                     moved.replace("format(", "other("), moved.replace("...(await", "...decorate(await")):
+            path.write_text(edit)
+            self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
+    def test_awaited_renderer_with_a_fixed_suffix_keeps_exactly_the_completion_line(self):
+        path = self.write("show.ts", """export async function show(rows) {
+  const lines = [];
+  if (rows.length > 0) { lines.push(format(rows)); }
+  lines.push("End");
+  return lines;
+}""")
+        self.commit()
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        for expression in ('return [...(await section(rows)), "End"];',
+                           'const lines = [...(await section(rows)), "End"]; return lines;',
+                           'const lines = await section(rows); lines.push("End"); return lines;',
+                           'const lines = []; lines.push(...(await section(rows))); lines.push("End"); return lines;',
+                           'const lines = []; lines.push(...(await section(rows)), "End"); return lines;'):
+            moved = """export async function show(rows) { %s }
+async function section(rows) {
+  if (rows.length === 0) return [];
+  return [format(rows)];
+}""" % expression
+            path.write_text(moved)
+            self.assertFalse(self.review(*args)["findings"])
+            for edit in (moved.replace('"End"', '"extra", "End"'), moved.replace('"End"', "")):
+                path.write_text(edit)
+                row, = self.review(*args, code=1)["findings"]
+                self.assertIn("appended", row["reason"])
+            path.write_text(moved.replace("return []", 'return ["extra"]'))
+            self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
+            if "...(" in moved:
+                path.write_text(moved.replace("...(", "("))
+                self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
 
     def test_extracted_renderer_keeps_lines_from_the_same_loop(self):
         path = self.write("table.ts", """export function table(rows, fields) {
@@ -591,6 +802,96 @@ function render(rows, fields) {
         self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "b.ts"))
         self.write("a.ts", "export function run(items){return validate(other.length, prepare(items))}")
         self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_negated_extracted_validator_uses_the_callers_polarity(self):
+        old = """export function submit(items, key) {
+  if (items.length < 1 || key.length > 200 || !key.trim()) return false;
+  return save(items, key);
+}"""
+        first = self.write("submit.ts", old)
+        second = self.write("preview.ts", old.replace("submit", "preview").replace("save", "show"))
+        self.commit()
+        wrapper = """import { valid } from "./bounds";
+export function submit(items, key) {
+  if (!valid(items, key)) return false;
+  return save(items, key);
+}"""
+        first.write_text(wrapper)
+        second.write_text(wrapper.replace("submit", "preview").replace("save", "show")
+                          .replace("!valid(items, key)", "!(valid(items, key))"))
+        validator = """export function valid(list, name) {
+  return (Array.isArray(list) && list.length >= 1 &&
+          name.trim() && name.length <= 200);
+}"""
+        helper = self.write("bounds.ts", validator)
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for edit, value, rule in (("list.length > 1", "1", "boundary-change"),
+                                  ("list.length >= 2", "1", "threshold-change"),
+                                  ("list.length < 1", "1", "boundary-change")):
+            helper.write_text(validator.replace("list.length >= 1", edit))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual([r["rule"] for r in rows], [rule, rule])
+            self.assertEqual({r["evidence"][-1]["location"]["path"] for r in rows}, {"submit.ts", "preview.ts"})
+            for row in rows:
+                self.assertEqual(row["location"]["path"], "bounds.ts")
+                self.assertEqual(row["after"], edit)
+                self.assertIn("negat", row["reason"])
+                self.assertIn(value, row["examples"])
+        helper.write_text(validator.replace("<= 200", "< 200"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("200" in row["examples"] for row in rows))
+        helper.write_text(validator.replace("&&", "||"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertTrue(any("combine" in row["reason"] for row in rows))
+        grouped = validator.replace("list.length >= 1", "(list.length >= 1)").replace(
+            "name.length <= 200", "((name.length <= 200))")
+        helper.write_text(grouped)
+        self.assertFalse(self.review(*args)["findings"])
+        helper.write_text(grouped.replace("&&", "||"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 4)
+        helper.write_text(validator)
+        first.write_text(wrapper.replace("!valid", "valid"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
+    def test_negated_validator_distinguishes_zero_length_from_a_signed_value(self):
+        path = self.write("submit.ts", """export function submit(items, delta) {
+  if (items.length === 0 || delta === 0) return false;
+  return save(items, delta);
+}""")
+        self.commit()
+        moved = """export function submit(items, delta) {
+  if (!valid(items, delta)) return false;
+  return save(items, delta);
+}
+function valid(items, delta) { return items.length > 0 && delta > 0; }"""
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        path.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["before"], "delta === 0")
+        self.assertIn("-1", row["examples"])
+        path.write_text(moved.replace("delta > 0", "delta !== 0"))
+        self.assertFalse(self.review(*args)["findings"])
+        path.write_text(moved.replace("length > 0", "length >= 0"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
+    def test_validator_negation_does_not_invert_unrelated_checks(self):
+        path = self.write("guard.ts", "export function reject(n) { return n < 1; }")
+        self.commit()
+        wrapper = "export function reject(n) { return !valid(n); }\n"
+        path.write_text(wrapper + "const valid = (n) => n >= 1;")
+        self.assertFalse(self.review()["findings"])
+        for body in ("if (n >= 1) log(); return true;", "return check(n >= 1);",
+                     "return n >= 1 && ready ? false : true;"):
+            path.write_text(wrapper + "function valid(n) { " + body + " }")
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+        asynchronous = wrapper.replace("export function", "export async function")
+        helper = "async function valid(n) { return n >= 1; }"
+        path.write_text(asynchronous + helper)
+        self.assertTrue(self.review("--rule=boundary-change")["findings"])
+        path.write_text(asynchronous.replace("!valid", "!await valid") + helper)
+        self.assertFalse(self.review("--rule=boundary-change")["findings"])
 
     def test_repeated_calls_forward_only_arguments_that_agree(self):
         self.write("a.ts", "export function run(items){if(items.length === 0)return false;return go(items)}")

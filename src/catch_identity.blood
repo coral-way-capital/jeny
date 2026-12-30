@@ -30,10 +30,7 @@ priv fn direct_operation(t: Vec<Token>, s: Scope) -> Option<HandlerBody> {
 
 priv fn catch_identity(t: Vec<Token>, i: u64, kind: str, scopes: Vec<Scope>, locals: LocalFunctions) -> CatchIdentity {
     let body = attempted_operation(t, i)
-    let exact = std.hash.wyhash(kind, 0)
-    for k in body.start..body.end {
-        if !operation_separator(t, k) { exact = std.hash.wyhash(t[k].text, exact) }
-    }
+    let exact = exact_operation(t, body.start, body.end, kind)
     let inner = forwarded_operation(t, body, scopes, locals)
     let operation = std.hash.wyhash(kind, operation_digest(t, body.start, body.end))
     let forwarded = std.hash.wyhash(kind, operation_digest(t, inner.start, inner.end))

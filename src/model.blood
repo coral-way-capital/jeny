@@ -66,11 +66,13 @@ priv struct Options {
     all_files: bool = false,
     fail_on_findings: bool = false,
     fail_on_unmatched: bool = false,
+    fail_on_new_exceptions: bool = false,
     checks: Checks = Checks {},
     root: str = ".",
     limits: Limits = Limits {},
     json: bool = false,
     functions: bool = false,
+    line_ranges: bool = false,
     explain: bool = false,
     duplicates: bool = true,
     excludes: Vec<str> = [],
@@ -81,6 +83,12 @@ priv struct Decision {
     line: u64,
     token: str,
     points: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct LineRange {
+    line: u64,
+    end_line: u64,
 }
 
 @derive(std.Json)
@@ -94,6 +102,8 @@ priv struct Function {
     complexity: u64,
     cognitive: u64 = 0,
     lines: u64,
+    @std.Json(omit_empty: true)
+    line_ranges: Vec<LineRange> = [],
     depth: u64,
     parameters: u64,
     @std.Json(omit_empty: true)
@@ -127,6 +137,12 @@ priv struct Change {
 priv struct Finding {
     rule: str,
     location: Location,
+    @std.Json(omit_empty: true)
+    evidence: Vec<Evidence> = [],
+    @std.Json(omit_empty: true)
+    confidence: str = "",
+    @std.Json(omit_empty: true)
+    line_ranges: Vec<LineRange> = [],
     function: str = "",
     value: u64,
     threshold: u64,

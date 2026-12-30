@@ -27,13 +27,16 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --all-files                     Include indirect review findings outside changed hunks
   --function FILE:NAME            Compare a baseline function and new helpers in review
   --functions                     Show every function and its measurements
+  --line-ranges                   Show counted lines in scan, check and metrics
   --top N                         Text limit for scan, check, metrics, improve, prune and coupling (1–1000)
   --explain                       Explain the evidence behind each result
   --fail-on-findings              Return 1 for selected findings
   --fail-on-unmatched             Review only. Return 1 for unmatched functions in changed files
+  --fail-on-new-exceptions        Review only. Return 1 for new allowlist entries
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
+  --respect-gitignore             Skip Git-ignored untracked paths in directory scans
   --changed-since REV             Limit scan, check, improve or metrics to changed paths
   --rule NAME                     Show a rule (repeatable)
   --path PREFIX|GLOB              Limit displayed paths without hiding context (repeatable)
@@ -193,8 +196,7 @@ priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
     match arg {
         "--json" => opts.json = true,
         "--explain" => opts.explain = true,
-        "--fail-on-findings" => opts.fail_on_findings = true,
-        "--fail-on-unmatched" => opts.fail_on_unmatched = true,
+        "--line-ranges" if opts.command is .Scan | .Check => opts.line_ranges = true,
         "--functions" | "--all" => opts.functions = true,
         "--no-duplicates" => opts.duplicates = false,
         "--no-dead-code" => opts.checks.dead_code = false,
@@ -207,9 +209,20 @@ priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
 
 priv fn extra_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
     match arg {
+        "--fail-on-findings" => opts.fail_on_findings = true,
+        "--fail-on-unmatched" => opts.fail_on_unmatched = true,
+        "--fail-on-new-exceptions" if opts.command is .Review => opts.fail_on_new_exceptions = true,
         "--all-files" if opts.command is .Review => opts.all_files = true,
         "--preview" => opts.work.preview = true,
         "--patch" => opts.work.patch = true,
+        _ => return mode_option(mut opts, args, mut i, arg),
+    }
+    .None
+}
+
+priv fn mode_option(mut opts: Options, args: Vec<str>, mut i: u64, arg: str) -> Option<str> {
+    match arg {
+        "--respect-gitignore" if !(opts.command is .Review | .Verify) => opts.git.respect_ignores = true,
         "--exact-ref" => opts.git.exact = true,
         "--staged" => return git_choice(mut opts.git, .Staged),
         "--last" => return git_choice(mut opts.git, .Last),

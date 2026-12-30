@@ -42,14 +42,20 @@ priv fn git_ignores(mut child: std.sys.IoChild, root: str, tree: GitTree, mut pa
     }
 }
 
-// Use the union so neither snapshot can expose a file the other excludes.
-priv fn git_patterns(mut child: std.sys.IoChild, root: str, opts: Options, old: GitTree, new: GitTree) -> ProjectConfig needs { std.sys.Fs } fails { GitIssue } {
+priv struct GitPatterns {
+    before: ProjectConfig,
+    after: ProjectConfig,
+}
+
+// Share the path exclusions and dependency boundaries, but score each
+// revision with only the exceptions declared in that snapshot.
+priv fn git_patterns(mut child: std.sys.IoChild, root: str, opts: Options, old: GitTree, new: GitTree) -> GitPatterns needs { std.sys.Fs } fails { GitIssue } {
     let skip = ProjectConfig { ignore: opts.excludes.clone() }
     git_ignores(mut child, root, old, mut skip)?
-    // The target decides which exceptions still apply. Keep path exclusions from both.
-    skip.allowlist.clear()
+    let previous = std.mem.take(mut skip.allowlist)
     git_ignores(mut child, root, new, mut skip)?
-    skip
+    let prior = ProjectConfig { ignore: skip.ignore.clone(), boundaries: skip.boundaries.clone(), allowlist: move previous }
+    GitPatterns { before: move prior, after: move skip }
 }
 
 priv fn git_scan(repo: GitRepo, mut child: std.sys.IoChild, move tree: GitTree, opts: Options, skip: ProjectConfig) -> Analysis needs { std.sys.Fs } fails { GitIssue } {
@@ -125,11 +131,11 @@ priv fn read_comparison(opts: Options, target: GitTarget) -> GitPair needs { std
     defer std.sys.IoChild.abort(move child)
     let skip = git_patterns(mut child, repo.root, opts, old, new)?
     if opts.git.incremental {
-        let snapshot = git_scan(repo, mut child, move new, opts, skip)?
+        let snapshot = git_scan(repo, mut child, move new, opts, skip.after)?
         return incremental_pair(mut child, target, old, move snapshot, move info)?
     }
-    let a = git_scan(repo, mut child, move old, opts, skip)?
-    let b = git_scan(repo, mut child, move new, opts, skip)?
+    let a = git_scan(repo, mut child, move old, opts, skip.before)?
+    let b = git_scan(repo, mut child, move new, opts, skip.after)?
     finish_batch(mut child)?
     git_changes(mut info, a, b)
     GitPair { info: move info, before: move a, after: move b }

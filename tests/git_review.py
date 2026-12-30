@@ -78,6 +78,65 @@ class GitReview(unittest.TestCase):
         self.assertFalse(self.review(*args, "--path", "other.ts")["findings"])
         self.review("--since", "missing-ref", "--fail-on-findings", code=2)
 
+    def test_health_uses_each_snapshots_allowlist(self):
+        self.write("read.ts", "export function read() { try { load() } catch { return null } }")
+        self.commit()
+        scan = json.loads(subprocess.check_output([JENY, "scan", "--json"], cwd=self.repo, env=self.env))
+        self.assertEqual(scan["health"]["other"]["count"], 1)
+        entry = {"rule": "silent-failure", "path": "read.ts", "symbol": "read"}
+        policy = self.write("jeny.json", json.dumps({"allowlist": [entry]}))
+        for flags in ((), ("--since", "main"), ("--staged",), ("--last",)):
+            if flags == ("--staged",):
+                self.git("add", "jeny.json")
+            if flags == ("--last",):
+                self.commit()
+                policy.write_text("{}")
+            report = self.review(*flags)
+            self.assertEqual(report["before_health"], scan["health"], flags)
+            self.assertEqual(report["before_score"], scan["score"])
+            self.assertEqual(report["score"], 100)
+            self.assertEqual(self.changes(report), {})
+        restored = self.review()
+        self.assertEqual(restored["before_score"], 100)
+        self.assertEqual(restored["health"], scan["health"])
+
+    def test_new_allowlist_exceptions_are_separate_from_findings(self):
+        self.write("src/read.ts", "export function read() { try { load() } catch { return null } }")
+        original = {"rule": "unused-import", "path": "src/read.ts"}
+        policy = self.write("jeny.json", json.dumps({"allowlist": [original]}))
+        self.commit()
+        added = [
+            {"rule": "silent-failure", "path": "src/read.ts", "symbol": "read", "reason": "Cache miss"},
+            {"rule": "dead-code", "symbol": "reserved"},
+            {"rule": "complexity", "path": "src/**"},
+        ]
+        policy.write_text(json.dumps({"allowlist": [added[0], dict(original, reason="edited")]}))
+        self.write(".jeny.json", json.dumps({"allowlist": added[1:]}))
+        gate = "--fail-on-new-exceptions"
+        default = self.review("--fail-on-findings")
+        self.assertFalse(default["findings"])
+        self.assertEqual(default["summary"]["findings"], 0)
+        self.assertEqual(default["new_exceptions"],
+                         [{"path": "", "symbol": "", "reason": "", **entry} for entry in added])
+        self.assertEqual(self.review(gate, code=1), default)
+        self.assertNotIn("new_exceptions", self.review("--staged", gate))
+        self.git("add", "jeny.json")
+        staged = self.review("--staged", gate, code=1)
+        self.assertEqual(staged["new_exceptions"], [added[0]])
+        self.assertNotIn("new_exceptions", self.review("--path", "other.ts", gate))
+        self.assertNotIn("new_exceptions", self.review("--rule", "boundary-change", gate))
+        self.assertEqual(self.review("--rule", "silent-failure", gate, code=1)["new_exceptions"], [added[0]])
+        self.assertEqual(len(self.review("--path", "src/read.ts", gate, code=1)["new_exceptions"]), 3)
+        text = subprocess.check_output([JENY, "review"], cwd=self.repo, env=self.env, text=True)
+        for phrase in ("New allowlist exceptions", "silent-failure", "src/read.ts", "read", "Cache miss"):
+            self.assertIn(phrase, text)
+        self.commit()
+        self.assertEqual(self.review("--last", gate, code=1)["new_exceptions"], default["new_exceptions"])
+        policy.write_text(json.dumps({"allowlist": [original, dict(added[0], path="./src/read.ts")]}))
+        self.assertNotIn("new_exceptions", self.review(gate))
+        policy.write_text("{")
+        self.review(gate, code=2)
+
     def test_unmatched_gate_only_checks_selected_changed_files(self):
         self.write("stable.ts", "function f() {} function f() {}")
         self.write("main.ts", "export function run() { return 1; }")
@@ -115,6 +174,38 @@ class GitReview(unittest.TestCase):
             row, = self.review("--fail-on-unmatched", code=1)["unmatched"]
             self.assertEqual(row["symbol"], "run.<anonymous>")
             self.assertIn("4 before, 4 after", row["reason"])
+
+    def test_named_callback_properties_match_within_their_own_group(self):
+        first = "submit({try: async () => load(1), catch: e => recover(e)});"
+        second = "submit({try: async () => load(2), catch: e => recover(e)});"
+        body = "export function run() {\n%s\n%s\nreturn %d;\n}"
+        path = self.write("callbacks.ts", body % (first, second, 1))
+        self.commit()
+        gate = "--fail-on-unmatched"
+        path.write_text(body % (second, first.replace("async", "async /* same */"), 2))
+        self.assertEqual(self.review(gate)["summary"]["unmatched"], 0)
+        for changed, names in [(first.replace("load(1)", "load(2)"), ["run.try"]),
+                               (first.replace("e =>", "x =>"), ["run.catch"]),
+                               (first.replace("async ", ""), ["run.try"]),
+                               ("", ["run.try", "run.catch"])]:
+            path.write_text(body % (changed, second, 2))
+            rows = self.review(gate, code=1)["unmatched"]
+            self.assertCountEqual([row["symbol"] for row in rows], names)
+            self.assertTrue(all("Ambiguous name" in row["reason"] for row in rows))
+
+    def test_repeated_object_methods_are_callbacks_but_declarations_remain_ambiguous(self):
+        callback = "submit({ done() { save(1); }, async fail(e) { await recover(e); } });\n"
+        original = "export function run() {\n" + callback * 2 + "return 0;\n}"
+        path = self.write("callbacks.ts", original)
+        other = self.write("ordinary.js", "function same() {}\n" * 2 + "export const tag = 0;\n")
+        self.commit()
+        gate = "--fail-on-unmatched"
+        path.write_text(original.replace("return 0", "return 1"))
+        self.assertEqual(self.review(gate)["summary"]["unmatched"], 0)
+        path.write_text(original.replace("save(1)", "save(2)", 1))
+        other.write_text(other.read_text().replace("tag = 0", "tag = 1"))
+        rows = self.review(gate, code=1)["unmatched"]
+        self.assertCountEqual([row["symbol"] for row in rows], ["run.done", "same"])
 
     def test_initial_commit_and_clean_tree(self):
         self.assertFalse(self.changes(self.review("--fail-on-findings")))
