@@ -493,6 +493,7 @@ export function read(lines) {
         path.write_text(helper + caller)
         self.assertFalse(self.review(*gate)["findings"])
         for work in ("return transform(JSON.parse(text));",
+                     "return transform(JSON.parse(text) as Row | null);",
                      "const parsed = JSON.parse(text); return transform(parsed);"):
             path.write_text(helper.replace("return JSON.parse(text);", work).replace("decode(text)", "decode(text, transform)") +
                             caller.replace("decode(line)", "decode(line, transform)").replace("push(transform(value))", "push(value)"))
@@ -563,6 +564,11 @@ export function read(lines) {
             self.assertEqual(row["rule"], "valid-null-skipped")
             self.assertIn("valid JSON null", row["reason"])
             self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        for cast in ("Row | null", "Record<string, unknown>", "Row[]", "{ id: number }"):
+            self.write("after/list.ts", moved.replace("JSON.parse(input)", f"JSON.parse(input) as {cast}"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped", cast)
+        self.write("after/list.ts", moved)
         self.write("before/list.ts", loop % original.replace("items.push", "if (value === null) continue; items.push"))
         self.assertFalse(self.review(*args)["findings"])
         self.write("before/list.ts", (loop % original).replace("JSON.parse", "codec.parse"))

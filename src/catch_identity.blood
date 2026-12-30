@@ -215,9 +215,21 @@ priv fn parse_result_start(t: Vec<Token>, start: u64, first: u64) -> u64 {
     if before(t, name) == "let" || before(t, name) == "const" { name - 1 } else { name }
 }
 
+// Type assertions add no work to the catch. Stop before any runtime
+// operation, including an access or a call on the asserted value.
+priv fn parse_cast_end(t: Vec<Token>, end: u64) -> u64 {
+    if word(t, end) != "as" { return end }
+    let i = end + 1
+    if identifier_at(t, i) { i = after_generics(t, i + 1) }
+    else if word(t, i) == "{" { i = after_group(t, i) }
+    else { return end }
+    while word(t, i) == "[" && word(t, i + 1) == "]" { i += 2 }
+    if word(t, i) == "|" && word(t, i + 1) == "null" { i += 2 }
+    i
+}
+
 priv fn parse_expression(t: Vec<Token>, first: u64, end: u64) -> HandlerBody {
-    let value = HandlerBody { start: first, end: end }
-    if word(t, end) == "as" && identifier_at(t, end + 1) { value.end += 2 }
+    let value = HandlerBody { start: first, end: parse_cast_end(t, end) }
     if before(t, first) == "(" && before(t, first - 1) == "return" {
         enclosing_parentheses(t, mut value.start, mut value.end)
     }
