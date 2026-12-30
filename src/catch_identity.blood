@@ -62,54 +62,70 @@ priv fn catch_digest(site: CatchIdentity, by: CatchBy, after: bool) -> Option<u6
     }
 }
 
+@derive(Copy)
+priv struct CatchPass {
+    by: CatchBy,
+    owners: bool,
+}
+
+priv struct CatchPairs {
+    used: Set<u64> = Set.new(),
+    earlier: Map<u64, u64> = Map.new(),
+}
+
 // A moved function gets first claim on its own occurrences. Use the
 // declaration line only to recover the enclosing revision in its snapshot.
-priv fn catch_key(index: ReviewIndex, i: u64, by: CatchBy, owners: bool, matches: RevisionMatches, after: bool) -> Option<u64> {
+priv fn catch_key(index: ReviewIndex, i: u64, pass: CatchPass, matches: RevisionMatches, after: bool) -> Option<u64> {
     let .Some(site) = index.catches.get_view(i) else { return .None }
-    let .Some(digest) = catch_digest(site, by, after) else { return .None }
-    if !owners { return .Some(digest) }
+    let .Some(digest) = catch_digest(site, pass.by, after) else { return .None }
+    if !pass.owners { return .Some(digest) }
     let .Some(id) = index.identities.get_view(site.owner) else { return .None }
     if !after { return .Some(std.hash.wyhash(id, digest)) }
     let .Some(old) = matches.backward.get_view(id) else { return .None }
     .Some(std.hash.wyhash(old, digest))
 }
 
-priv fn prior_catches(a: ReviewIndex, used: Set<u64>, by: CatchBy, owners: bool, matches: RevisionMatches) -> Map<u64, Vec<u64>> {
+priv fn prior_catches(a: ReviewIndex, used: Set<u64>, pass: CatchPass, matches: RevisionMatches) -> Map<u64, Vec<u64>> {
     let available: Map<u64, Vec<u64>> = Map.new()
     for i in a.catches.keys_view() {
         if used.contains(i) { continue }
-        let .Some(key) = catch_key(a, i, by, owners, matches, false) else { continue }
+        let .Some(key) = catch_key(a, i, pass, matches, false) else { continue }
         available.push_entry(key, i)
     }
     available
 }
 
+priv fn reserve_catches(mut pairs: CatchPairs, a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, pass: CatchPass, matches: RevisionMatches) {
+    let available = prior_catches(a, pairs.used, pass, matches)
+    if available.is_empty() { return }
+    let counts: Map<u64, u64> = Map.new()
+    for i in order {
+        if pairs.earlier.contains(i) { continue }
+        let .Some(key) = catch_key(b, i, pass, matches, true) else { continue }
+        let .Some(ids) = available.get_view(key) else { continue }
+        let n = counts.get(key) ?? 0
+        if n >= ids.len() { continue }
+        counts.insert(key, n + 1)
+        let _ = pairs.used.insert(ids[n])
+        pairs.earlier.insert(i, ids[n])
+    }
+}
+
 // The scan records sites by finding index, even for multiple catches on
 // one line. Reserve unchanged occurrences before matching extractions.
 priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>, matches: RevisionMatches) -> ParseMatches {
-    let used: Set<u64> = Set.new()
-    let paired: Set<u64> = Set.new()
-    let skips = pair_parse_skips(a, b, mut used, mut paired)
-    if a.catches.is_empty() || b.catches.is_empty() { return skips }
+    let pairs = CatchPairs {}
+    let skips = pair_parse_skips(a, b, mut pairs)
     for owners in [true, false] {
         for by in [CatchBy.Exact, CatchBy.Operation, CatchBy.Forwarded, CatchBy.First] {
             if !owners && by is .First { continue }
-            if used.len() == a.catches.len() || paired.len() == b.catches.len() { return skips }
-            let available = prior_catches(a, used, by, owners, matches)
-            if available.is_empty() { continue }
-            let counts: Map<u64, u64> = Map.new()
-            for i in order {
-                if paired.contains(i) { continue }
-                let .Some(key) = catch_key(b, i, by, owners, matches, true) else { continue }
-                let .Some(ids) = available.get_view(key) else { continue }
-                let n = counts.get(key) ?? 0
-                if n >= ids.len() { continue }
-                counts.insert(key, n + 1)
-                let _ = used.insert(ids[n])
-                let _ = paired.insert(i)
-                new[i] = old[ids[n]].clone()
-            }
+            if pairs.used.len() == a.catches.len() || pairs.earlier.len() == b.catches.len() { break }
+            reserve_catches(mut pairs, a, b, order, CatchPass { by: by, owners: owners }, matches)
         }
+    }
+    for i in pairs.earlier.keys_view() {
+        let j = pairs.earlier.get(i) ?? std.u64.MAX
+        if j < old.len() { new[i] = old[j].clone() }
     }
     skips
 }
@@ -219,34 +235,45 @@ priv struct ParseBranch {
     skips_null: bool,
 }
 
-priv fn continue_on_fallback(t: Vec<Token>, value: HandlerBody, fallback: str) -> Option<ParseBranch> {
-    let first = value.start
-    let end = value.end
-    enclosing_parentheses(t, mut first, mut end)
-    let skips_null = true
-    if before(t, first) == "!" { first -= 1 }
-    else {
-        let op = end
-        let other = end + 1
-        if null_equality(t, end) { end += 2 }
-        else if first >= 2 && null_equality(t, first - 1) {
-            op = first - 1
-            other = first - 2
-            first -= 2
-        } else { return .None }
-        if word(t, other) != "null" && word(t, other) != "undefined" { return .None }
-        if t[other].previous != 0 { return .None }
-        if t[op].text == "===" {
-            if t[other].text != fallback { return .None }
-            skips_null = fallback == "null"
-        }
-    }
-    enclosing_parentheses(t, mut first, mut end)
-    if before(t, first) != "if" || !continues_iteration(t, end) { return .None }
-    .Some(ParseBranch { guard: first - 1, skips_null: skips_null })
+// A loose equality test accepts both null and undefined. Only a strict
+// match against undefined preserves all results of a plain JSON.parse.
+priv fn fallback_equality(t: Vec<Token>, mut value: HandlerBody, fallback: str) -> Option<bool> {
+    let op = value.end
+    let other = op + 1
+    if null_equality(t, op) { value.end += 2 }
+    else if value.start >= 2 && null_equality(t, value.start - 1) {
+        op = value.start - 1
+        other = value.start - 2
+        value.start -= 2
+    } else { return .None }
+    if !missing_literal(word(t, other)) || t[other].previous != 0 { return .None }
+    if t[op].text == "==" { return .Some(true) }
+    if t[other].text != fallback { return .None }
+    .Some(fallback == "null")
 }
 
-priv fn parse_caller(mut input: str, mut row: Finding, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, site: ParseSite, mut skips_null: bool) -> Option<u64> {
+priv fn continue_on_fallback(t: Vec<Token>, value: HandlerBody, fallback: str) -> Option<ParseBranch> {
+    let condition = value
+    enclosing_parentheses(t, mut condition.start, mut condition.end)
+    let skips_null = true
+    if before(t, condition.start) == "!" { condition.start -= 1 }
+    else {
+        let .Some(skips) = fallback_equality(t, mut condition, fallback) else { return .None }
+        skips_null = skips
+    }
+    enclosing_parentheses(t, mut condition.start, mut condition.end)
+    if before(t, condition.start) != "if" || !continues_iteration(t, condition.end) { return .None }
+    .Some(ParseBranch { guard: condition.start - 1, skips_null: skips_null })
+}
+
+priv struct ParseUse {
+    at: u64,
+    input: str,
+    skips_null: bool = false,
+    delivered: str = "",
+}
+
+priv fn parse_caller(mut row: Finding, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, site: ParseSite) -> Option<ParseUse> {
     let cursor: u64 = 0
     let scope = handler_scope(scopes, mut cursor, site.keyword)
     let .Some(call) = unique_call(calls, scope) else { return .None }
@@ -255,14 +282,18 @@ priv fn parse_caller(mut input: str, mut row: Finding, t: Vec<Token>, scopes: Ve
     let guard = branch.guard
     if guard > call && guard != after_statement(t, after_group(t, call + 1)) { return .None }
     let params = parameter_paths(t, scopes[scope])
-    let .Some(source) = projected_input(input, params, forwarded_arguments(t, call + 1)) else { return .None }
-    input = move source
-    skips_null = branch.skips_null
+    let .Some(source) = projected_input(site.input, params, forwarded_arguments(t, call + 1)) else { return .None }
     row.evidence.push(Evidence {
         role: "caller branch", location: at_line(row.location.path, t[guard].line),
         detail: "The caller continues on the ${site.fallback} fallback.",
     })
-    .Some(call)
+    let result = ParseUse { at: call, input: move source, skips_null: branch.skips_null }
+    if !branch.skips_null && value.end == value.start + 1 {
+        let body = after_group(t, guard + 1)
+        let next = if word(t, body) == "{" { after_group(t, body) } else { after_statement(t, body + 1) }
+        result.delivered = bound_delivery(t, next, t[value.start].text)
+    }
+    .Some(move result)
 }
 
 // Keep the loop and caller in the comparison so another stream's skip
@@ -328,14 +359,13 @@ priv fn protected_parse(t: Vec<Token>, site: ParseSite, first: u64, end: u64) ->
 }
 
 priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, site: ParseSite) {
-    let input = site.input.clone()
-    let at = site.keyword
-    let skips_null = false
+    let use_at = ParseUse { at: site.keyword, input: site.input.clone() }
     if !site.inline {
-        let .Some(call) = parse_caller(mut input, mut rows[site.finding], t, scopes, calls, site, mut skips_null) else { return }
-        at = call
+        let .Some(call) = parse_caller(mut rows[site.finding], t, scopes, calls, site) else { return }
+        use_at = move call
     }
     if !(facts.command is .Review) { return }
+    let at = use_at.at
     let cursor: u64 = 0
     let scope = handler_scope(scopes, mut cursor, at)
     let caller = handler_name(scopes, scope)
@@ -346,9 +376,10 @@ priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token
     let first = operation_start(t, end)
     let origin = operation_start(t, after_group(t, site.origin + 1))
     let parser = tokens_text(t, origin, site.origin + 1)
-    let key = "${path}\u{0}${caller}\u{0}${header}\u{0}${parser}\u{0}${input}"
+    let key = "${path}\u{0}${caller}\u{0}${header}\u{0}${parser}\u{0}${use_at.input}"
     let skip = protected_parse(t, site, first, end)
-    skip.skips_null = skips_null
+    skip.skips_null = use_at.skips_null
+    if !site.inline && skip.prefix == 0 && skip.suffix == 0 { skip.delivered = move use_at.delivered }
     skip.caller = caller.clone()
     for name in site.protected_calls { skip.inside.push(name.clone()) }
     let next = if site.inline { site.after } else { after_group(t, at + 1) }
@@ -356,24 +387,34 @@ priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token
     facts.review.parse_skips.push_entry(move key, move skip)
 }
 
+priv fn bound_delivery(t: Vec<Token>, start: u64, name: str) -> str {
+    let next = if word(t, start) == "await" { start + 1 } else { start }
+    let open = input_path_end(t, next, t.len())
+    if open == next || reserved_method(before(t, open)) || word(t, open) != "(" { return "" }
+    if word(t, open + 1) != name || word(t, open + 2) != ")" { return "" }
+    tokens_text(t, next, open)
+}
+
+priv fn direct_delivery(t: Vec<Token>, first: u64, end: u64) -> str {
+    if word(t, end) != ")" { return "" }
+    let start = operation_start(t, end + 1)
+    if start >= first - 1 || reserved_method(t[start].text) { return "" }
+    if input_path_end(t, start, first - 1) != first - 1 { return "" }
+    let statement = if before(t, start) == "await" { start - 1 } else { start }
+    if !unconditional(t, statement, .JavaScript) { return "" }
+    tokens_text(t, start, first - 1)
+}
+
 // A direct callback and a push both receive a successfully parsed null.
 // Stop at filters, transformations and writes to the result binding.
 priv fn json_delivery(t: Vec<Token>, site: ParseSite, first: u64, end: u64) -> str {
     if !site.inline || site.parser != first + 2 || !json_parser(t, site.parser) || first < 2 { return "" }
-    if before(t, first) == "(" && word(t, end) == ")" {
-        let start = operation_start(t, end + 1)
-        if start >= first - 1 || !unconditional(t, start, .JavaScript) { return "" }
-        return tokens_text(t, start, first - 1)
-    }
+    if before(t, first) == "(" { return direct_delivery(t, first, end) }
     if before(t, first) != "=" { return "" }
     let name = constant_function(t, first - 1) ?? first - 2
     let next = after_statement(t, end)
     if next == site.keyword - 1 { next = site.after }
-    if word(t, next) == "await" { next += 1 }
-    let open = input_path_end(t, next, t.len())
-    if open == next || reserved_method(before(t, open)) || word(t, open) != "(" { return "" }
-    if word(t, open + 1) != t[name].text || word(t, open + 2) != ")" { return "" }
-    tokens_text(t, next, open)
+    bound_delivery(t, next, t[name].text)
 }
 
 // Unlike normalized expression digests, call names distinguish two
@@ -459,7 +500,7 @@ priv fn parse_change(old: ParseSkip, new: ParseSkip) -> ParseChange {
     }
 }
 
-priv fn pair_parse_skips(a: ReviewIndex, b: ReviewIndex, mut used: Set<u64>, mut paired: Set<u64>) -> ParseMatches {
+priv fn pair_parse_skips(a: ReviewIndex, b: ReviewIndex, mut pairs: CatchPairs) -> ParseMatches {
     let matches = ParseMatches {}
     for key in b.parse_skips.keys_view() {
         let .Some(left) = a.parse_skips.get_view(key) else { continue }
@@ -468,12 +509,12 @@ priv fn pair_parse_skips(a: ReviewIndex, b: ReviewIndex, mut used: Set<u64>, mut
         let old = left[0]
         let new = right[0]
         let change = parse_change(old, new)
-        if old.finding != std.u64.MAX { let _ = used.insert(old.finding) }
+        if old.finding != std.u64.MAX { let _ = pairs.used.insert(old.finding) }
         if new.finding == std.u64.MAX {
             inline_parse_change(mut matches, new, change)
             continue
         }
-        let _ = paired.insert(new.finding)
+        pairs.earlier.insert(new.finding, old.finding)
         matches.changes.insert(new.finding, change)
     }
     matches

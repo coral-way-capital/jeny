@@ -607,6 +607,21 @@ export function read(lines) {
             self.assertFalse(self.review(*args)["findings"])
         before.write_text(loop % original.replace("deliver(item);", "deliver(convert(item));"))
         self.assertFalse(self.review(*args)["findings"])
+        before.write_text(loop % "try { deliver(JSON.parse(line)); } catch { continue; }")
+        self.assertEqual({row["rule"] for row in self.review(*args, code=1)["findings"]},
+                         {"valid-null-skipped", "catch-scope-narrowed"})
+        before.write_text(loop % "try { if (JSON.parse(line)) deliver(line); } catch { continue; }")
+        self.assertFalse(self.review(*args, "--rule=valid-null-skipped")["findings"])
+        before.write_text(loop.replace("function", "async function") %
+                          "try { await deliver(JSON.parse(line)); } catch { continue; }")
+        row, = self.review(*args, "--rule=valid-null-skipped", code=1)["findings"]
+        self.assertIn("deliver", row["reason"])
+        before.write_text(moved.replace("null", "undefined"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "valid-null-skipped")
+        self.assertIn("deliver", row["reason"])
+        before.write_text(moved.replace("null", "undefined").replace("deliver(item);", "if (item) deliver(item);"))
+        self.assertFalse(self.review(*args)["findings"])
 
     def test_parse_only_undefined_sentinel_keeps_valid_null(self):
         loop = """export function decodeAll(lines) {
