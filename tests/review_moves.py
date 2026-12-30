@@ -2006,6 +2006,26 @@ function separate(input, separator) {
         row, = self.review(*args, code=1)["findings"]
         self.assertEqual((row["rule"], row["location"]["line"]), ("guard-removed", 2))
 
+    def test_extracted_typeof_guard_tracks_the_discriminator(self):
+        before = self.write("before.ts", '''export function read(v: string | number) {
+  if (typeof v === "string") return v;
+  return undefined;
+}''')
+        moved = """export function read(v: string | number) { return pick(v); }
+function pick(value: string | number) {
+  if (typeof value === 'string') return value;
+  return undefined;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for test in ("typeof value === 'number'", "typeof value !== 'string'"):
+            after.write_text(moved.replace("typeof value === 'string'", test))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["location"]["line"]), ("boundary-change", 3))
+            self.assertEqual(row["before"], 'typeof v === "string"')
+            self.assertEqual(row["after"], test)
+
     def test_extracted_string_guard_distinguishes_the_empty_string(self):
         before = self.write("before.ts", """export function read(source: string) {
   const value = source.trim();

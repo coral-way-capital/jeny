@@ -341,6 +341,12 @@ priv fn list_arguments(mut call: ForwardedCall, t: Vec<Token>, spans: Vec<Bindin
     }
 }
 
+priv fn tested_operand(t: Vec<Token>, c: Condition) -> u64 {
+    if c.reversed { return operand_start(t, c.end) }
+    if word(t, c.start) == "!" || word(t, c.start) == "typeof" { return c.start + 1 }
+    c.start
+}
+
 priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
     if c.kind == .Lookup {
         let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
@@ -348,8 +354,7 @@ priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSp
         return
     }
     if c.source.is_some() { return }
-    let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
-    if word(t, pos) == "!" { pos += 1 }
+    let pos = tested_operand(t, c)
     let .Some(init) = constant_expression(t, spans, pos) else { return }
     let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
     if suffix == ".length" {
@@ -427,10 +432,36 @@ priv fn nullish_test(mut check: Condition, t: Vec<Token>, open: u64) -> bool {
     true
 }
 
+// Keep the operand separate from its type tag for projection through a call.
+priv fn typeof_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
+    let reversed = word(t, start) != "typeof"
+    let first = if reversed { start + 2 } else { start }
+    if word(t, first) != "typeof" || end < start + 4 { return .None }
+    let op = if reversed { start + 1 } else { end - 2 }
+    let stop = if reversed { end } else { op }
+    if input_path_end(t, first + 1, stop) != stop { return .None }
+    match word(t, op) {
+        "==" | "===" | "!=" | "!==" => {},
+        _ => return .None,
+    }
+    let tag = if reversed { start } else { end - 1 }
+    if quoted_text(t[tag].text).is_none() { return .None }
+    .Some(Condition {
+        kind: .TypeOf, operand: tokens_text(t, first + 1, stop), operator: t[op].text.clone(),
+        literal: t[tag].text.clone(), reversed: reversed, start: start, end: end,
+        value: 0, line: t[start].line,
+    })
+}
+
 // Record the tested path separately so a helper can rename it. The
 // operator describes whether the branch tests absence or presence.
 priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
     if start >= end { return .None }
+    if word(t, start) == "typeof" || word(t, start + 2) == "typeof" { return typeof_test(t, start, end) }
+    presence_value(t, start, end)
+}
+
+priv fn presence_value(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> {
     let negated = word(t, start) == "!"
     let first = if negated { start + 1 } else { start }
     let open = input_path_end(t, first, end)

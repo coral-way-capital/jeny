@@ -4,7 +4,7 @@ namespace jeny
 priv enum LogicalLink { Single, And, Or }
 
 @derive(Copy, Eq)
-priv enum GuardKind { Numeric, Lookup, Truth, Nullish }
+priv enum GuardKind { Numeric, Lookup, Truth, Nullish, TypeOf }
 
 // Keep the source spelling for evidence. Presence tests have their own
 // witnesses, separate from the integer comparisons.
@@ -459,6 +459,10 @@ priv fn returned_test(t: Vec<Token>, start: u64, limit: u64, c: Condition) -> bo
 }
 
 priv fn condition_text(c: Condition) -> str {
+    if c.kind == .TypeOf {
+        if c.reversed { return "${c.literal} ${c.operator} typeof ${c.operand}" }
+        return "typeof ${c.operand} ${c.operator} ${c.literal}"
+    }
     if c.kind == .Lookup { return c.operand.clone() }
     if value_test(c) { return c.literal.clone() }
     if c.implicit { return if c.operator == ">" { c.operand.clone() } else { "!${c.operand}" } }
@@ -558,14 +562,24 @@ priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
 @derive(Copy)
 priv enum GuardKey { Exact, Source, Receiver, Value, Direction, Operand }
 
+priv fn typeof_key(c: Condition, by: GuardKey) -> str {
+    let path = "typeof\u{0}${c.alias}"
+    if by is .Exact { return "${path}\u{0}${at(c.operator, 0)}\u{0}${quoted_text(c.literal) ?? ""}" }
+    if by is .Source && c.source.is_some() { return "typeof\u{0}${source_key(c.source)}" }
+    if by is .Operand { return path }
+    return ""
+}
+
+// Presence tests can share a binding with a separate numeric bound.
+priv fn value_key(c: Condition, by: GuardKey) -> str {
+    if by is .Source && c.source.is_some() { return "value\u{0}${source_key(c.source)}" }
+    if by is .Operand { return "value\u{0}${c.alias}" }
+    return ""
+}
+
 priv fn guard_key(c: Condition, by: GuardKey) -> str {
-    // A truth test and a comparison with undefined can refer to the same
-    // binding. Neither should consume a numeric bound on that binding.
-    if value_test(c) {
-        if by is .Source && c.source.is_some() { return "value\u{0}${source_key(c.source)}" }
-        if by is .Operand { return "value\u{0}${c.alias}" }
-        return ""
-    }
+    if c.kind == .TypeOf { return typeof_key(c, by) }
+    if value_test(c) { return value_key(c, by) }
     match by {
         .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
         .Source => guard_origin(c),
@@ -659,6 +673,8 @@ priv fn presence_change(old: Revision, new: Revision, a: Condition, b: Condition
     }
     if changed_loop_result(a.flow, b.flow) {
         row.reason = loop_result_detail(b.flow)
+    } else if a.kind == .TypeOf {
+        row.reason = "The typeof check selects a different branch. Check inputs of each tested type."
     } else if value_test(a) {
         row.reason = "An empty string is falsy and differs from null and undefined. Check which result the guard returns for it."
         row.examples = ["\"\""]
@@ -675,7 +691,14 @@ priv fn returns_present_value(c: Condition) -> bool {
 }
 
 priv fn changed_presence(a: Condition, b: Condition) -> bool {
+    if a.kind == .TypeOf {
+        return quoted_text(a.literal) != quoted_text(b.literal) || at(a.operator, 0) != at(b.operator, 0)
+    }
     if !value_test(a) { return !same_boundary(a, b) }
+    changed_value_test(a, b)
+}
+
+priv fn changed_value_test(a: Condition, b: Condition) -> bool {
     if a.source.is_some() && b.source.is_some() && a.source != b.source { return false }
     if changed_loop_result(a.flow, b.flow) { return true }
     if a.kind == b.kind || b.flow.result == .EmptyLoop { return false }
