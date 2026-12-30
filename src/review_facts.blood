@@ -70,6 +70,13 @@ priv fn argument_end(t: Vec<Token>, first: u64, stop: u64, mut signature: u64) -
     end
 }
 
+// A formatter can add a final comma to a multiline call or options
+// object. Keep commas between arguments and array holes significant.
+priv fn operation_separator(t: Vec<Token>, i: u64) -> bool {
+    if t[i].text == ";" { return true }
+    t[i].text == "," && (word(t, i + 1) == ")" || word(t, i + 1) == "}")
+}
+
 priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
     let signature: u64 = 0
     let j = start
@@ -78,7 +85,7 @@ priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
         if end > j { j = end; continue }
         let token = t[j]
         j += 1
-        if token.text == ";" || (token.text == "," && word(t, j) == ")") { continue }
+        if operation_separator(t, j - 1) { continue }
         if token.previous == 0 {
             signature = std.hash.wyhash(token.text, signature)
             continue

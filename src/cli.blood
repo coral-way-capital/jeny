@@ -29,7 +29,8 @@ PATH defaults to the current directory. Ordinary scans require only Jeny.
   --functions                     Show every function and its measurements
   --top N                         Text limit for scan, check, metrics, improve, prune and coupling (1–1000)
   --explain                       Explain the evidence behind each result
-  --fail-on-findings              Return 1 for findings, useful in CI
+  --fail-on-findings              Return 1 for selected findings
+  --fail-on-unmatched             Review only. Return 1 for unmatched functions in changed files
   --json                          Emit a machine-readable report
   --format text|json              Choose the report format
   --exclude PATTERN               Skip a name, path or * and ** glob (repeatable)
@@ -193,6 +194,7 @@ priv fn flag(mut opts: Options, args: Vec<str>, mut i: u64) -> Option<str> {
         "--json" => opts.json = true,
         "--explain" => opts.explain = true,
         "--fail-on-findings" => opts.fail_on_findings = true,
+        "--fail-on-unmatched" => opts.fail_on_unmatched = true,
         "--functions" | "--all" => opts.functions = true,
         "--no-duplicates" => opts.duplicates = false,
         "--no-dead-code" => opts.checks.dead_code = false,
@@ -275,6 +277,9 @@ priv fn parse_options(args: Vec<str>) -> Result<Options, str> {
 }
 
 priv fn report_flags(opts: Options) -> Option<str> {
+    if opts.fail_on_unmatched && !(opts.command is .Review) {
+        return .Some("--fail-on-unmatched requires review.")
+    }
     if opts.command is .Drift && (!opts.duplicates || !opts.checks.renamed) {
         return .Some("drift compares near-duplicates. Use scan for --exact-only or --no-duplicates.")
     }

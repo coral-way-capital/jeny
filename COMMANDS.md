@@ -1,4 +1,4 @@
-# Using Jeny 0.12.0
+# Using Jeny 0.13.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -379,10 +379,12 @@ component into several smaller cyclic groups. The reported count and its
 health penalty can then rise even as the number of imports falls.
 `coupling` labels each group as a value cycle, a mixed group with no
 value cycle, or a type-only group. Use `review` to compare the two graphs.
-When two or more remaining groups each belong entirely to the same
-earlier component, `effectiveness.cycle_splits` gives the representative
-path, size and value-cycle status before and after. A split alone does
-not add a review finding. Newly introduced dependencies still get checked.
+When members of an earlier component survive in two or more cyclic groups,
+`effectiveness.cycle_splits` gives the representative path, size and
+value-cycle status before and after. Each successor lists `retained_members`
+and `added_members` relative to that earlier component. Recognized file
+renames count as retained. A split alone does not add a review finding.
+Newly introduced dependencies still get checked.
 
 Version 0.9 displayed a loop through the
 first vertex visited. Since 0.10, the representative is a shortest loop,
@@ -543,12 +545,21 @@ whether its primary path changed, even with `--all-files`. `--rule` and
 
 Use `--explain` to list added, modified and deleted source paths. The final
 file count covers the entire analyzed newer snapshot. `--functions` includes
-its measurements. `--fail-on-findings` exits 1 for static findings. An added
-file, a deletion, an unmatched function or an AI note alone does not fail it.
+its measurements. A completed review exits 0 by default, even with findings.
+Add `--fail-on-findings` to exit 1 if any static findings remain after scope
+and filters, or 0 if none remain. An unmatched function alone does not fail
+this check. Command errors and incomplete comparisons return 2 either way.
+
+Use `--fail-on-unmatched` to exit 1 when a selected `unmatched` row has
+`changed_file: true`. This includes new helpers with no earlier counterpart.
+The flag respects `--path` and `--rule`. Even with `--all-files`, unmatched
+rows in unchanged files do not trigger it. Combine the two flags to fail
+on either condition. Both leave the report and finding counts unchanged.
 
 ```sh
 jeny review --since main --explain
 jeny review --last --fail-on-findings --json
+jeny review --since main --fail-on-findings --fail-on-unmatched --json
 jeny review --staged --json --ai-preview
 ```
 
@@ -618,9 +629,11 @@ helper alone need not fail CI.
 - Directory scans pair functions by relative path, language or Blood
   namespace, recognized enclosing scope and name. Two explicit files can
   have different filenames. Line movement and comments do not determine
-  identity. Review also checks unique file contents, function bodies,
-  structural matches, names and shared token sequences for moves and
-  renames. It checks newly called helpers for forwarded arguments, including
+  identity. Repeated anonymous callbacks in one scope match when their
+  token sequences and occurrence counts agree. Review also checks unique
+  file contents, function bodies, structural matches, names and shared token
+  sequences for moves and renames. It checks newly called helpers for
+  forwarded arguments, including
   simple property paths, flat object arguments and destructured parameters.
   A guard on `rows.length` can move to `input.items.length` when the caller
   passes `{items: rows}`. Spreads, computed keys and inconsistent values
@@ -628,8 +641,10 @@ helper alone need not fail CI.
   new wrappers that directly delegate and
   forward the checked input. For silent web handlers,
   review reserves matching attempts and fallbacks across files, then
-  checks normalized calls and direct local wrappers. It uses the last
-  outer call in a `try` block, so a setup call can move out of the block.
+  checks normalized calls and direct local wrappers. A trailing comma in
+  a multiline call or after a promise catch callback can change without
+  creating a new finding. Review uses the last outer call in a `try`
+  block, so a setup call can move out of the block.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust
@@ -640,6 +655,11 @@ helper alone need not fail CI.
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
   inverted guard returning `false` can also preserve a short-circuited call.
+  When a renderer is extracted, a pair of positive length checks can
+  become an early `return []` if either length is zero. Review checks the
+  inputs and the sequence of elements pushed or returned. Spreading an
+  empty list into `lines.push(...render(rows, fields))` adds no lines.
+  Passing the list as a single argument adds one element.
   Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
 - An explicitly public or exported function can produce a signature change,
@@ -871,7 +891,8 @@ machine-readable output. File locations are one-based and inclusive.
   also includes `estimated_lines_saved`. The array order is the ranking.
 - `unmatched`, `uncertain` and `kept` are separate from actionable findings.
   Empty optional lists are omitted. `prune --explain` includes the retained
-  paths in `kept`. These categories do not by themselves fail a CI check.
+  paths in `kept`. These categories do not trigger `--fail-on-findings`.
+  Review has a separate `--fail-on-unmatched` option for changed files.
 
 `improve`, `review` and `prune` exit with 0 for a complete report by default. Add
 `--fail-on-findings` to return 1 for any actionable finding. Warnings take

@@ -398,6 +398,26 @@ class Components(unittest.TestCase):
         self.assertNotIn("cycle_splits", data["effectiveness"])
         self.assertIn("new-dependency-cycle", {r["rule"] for r in data["findings"]})
 
+    def test_split_includes_a_successor_that_gained_a_member(self):
+        # Removing the return edge separates three groups. The last one
+        # renames f to m and adds h, while a fourth cycle is unrelated.
+        edges = {"a": "b", "b": "ac", "c": "d", "d": "ce", "e": "f", "f": "g", "g": "e"}
+        after = dict(edges, e="m", g="eh", h="e", z="z")
+        after["m"] = after.pop("f")
+        for side, graph in (("before", dict(edges, g="ea")), ("after", after)):
+            for name, targets in graph.items():
+                self.write(f"{side}/{name}.ts", "".join(f"import './{t}';" for t in targets))
+        args = ("review", "before", "after", "--rule", "new-dependency-cycle")
+        report = self.report(*args)
+        split, = report["effectiveness"]["cycle_splits"]
+        self.assertEqual(split["before"]["member_count"], 7)
+        self.assertEqual(len(split["after"]), 3)
+        self.assertEqual({r["representative"]: (r["member_count"], r["retained_members"], r["added_members"])
+                          for r in split["after"]},
+                         {"a.ts": (2, 2, 0), "c.ts": (2, 2, 0), "e.ts": (4, 3, 1)})
+        self.assertIn("e.ts   4 members   value cycle   3 retained, 1 added", self.run_jeny(*args))
+        self.assertEqual({row["location"]["path"] for row in report["findings"]}, {"g.ts", "z.ts"})
+
     def test_review_points_at_the_new_edge(self):
         self.write("before/a.ts", "export const x = 1;")
         self.write("after/a.ts", "export const x = 1;\nimport './b';")

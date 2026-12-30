@@ -9,6 +9,8 @@ priv struct Condition {
     value: i64,
     literal: str = "",
     line: u64,
+    start: u64 = 0,
+    end: u64 = 0,
     early: bool = false,
     flow: GuardFlow = GuardFlow {},
     reversed: bool = false,
@@ -108,7 +110,7 @@ priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
     if !right_boundary(word(t, end)) { return .None }
     .Some(Condition {
         operand: move name, operator: reverse_comparison(t[i].text), value: value,
-        flow: guard_flow(t, start, end),
+        start: start, end: end, flow: guard_flow(t, start, end),
         line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[i - 1].text.clone(),
     })
 }
@@ -120,9 +122,10 @@ priv fn simple_condition(t: Vec<Token>, i: u64) -> Option<Condition> {
     let k = if negative { i + 2 } else { i + 1 }
     let .Some(value) = threshold_number(t, k, negative) else { return .None }
     if !right_boundary(word(t, k + 1)) { return .None }
+    let start = operand_start(t, i)
     .Some(Condition {
         operand: name.clone(), operator: t[i].text.clone(), value: value,
-        flow: guard_flow(t, operand_start(t, i), k + 1),
+        start: start, end: k + 1, flow: guard_flow(t, start, k + 1),
         line: t[i].line, early: exits_early(t, k + 1), literal: t[k].text.clone(),
     })
 }

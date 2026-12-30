@@ -1,11 +1,12 @@
 namespace jeny
 
 // Only compare polarity when the successful branch still renders the same
-// tag or invokes the same action. Two unrelated comparisons can be logical
-// complements while changing the behavior of the program.
+// tag, invokes the same action or contributes the same list elements.
 priv struct GuardFlow {
     action: str = "",
     inverse: bool = false,
+    list: Option<ListGuard> = .None,
+    returns_list: bool = false,
 }
 
 priv fn complementary_operator(op: str) -> str {
@@ -76,11 +77,173 @@ priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64) -> GuardFlow {
 }
 
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
-    a.flow.inverse != b.flow.inverse && !a.flow.action.is_empty() && a.flow.action == b.flow.action
+    if a.flow.inverse == b.flow.inverse || a.flow.list != b.flow.list { return false }
+    if a.flow.returns_list && b.flow.returns_list { return true }
+    !a.flow.action.is_empty() && a.flow.action == b.flow.action
 }
 
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
     if a.value != b.value { return false }
-    if inverted_flow(a, b) { return a.operator == complementary_operator(b.operator) }
-    a.operator == b.operator
+    if !inverted_flow(a, b) { return a.operator == b.operator }
+    // A list length cannot be negative, so zero also covers length <= 0.
+    if a.flow.list.is_some() && a.value == 0 && a.operator == ">" {
+        return b.operator == "===" || b.operator == "==" || b.operator == "<="
+    }
+    a.operator == complementary_operator(b.operator)
+}
+
+// The companion check and the ordered output must both survive extraction.
+@derive(Eq)
+priv struct ListGuard {
+    peer: str,
+    digest: u64,
+}
+
+priv fn list_push(t: Vec<Token>, i: u64) -> bool {
+    if before(t, i) == "." || before(t, i) == "?." { return false }
+    identifier_at(t, i) && word(t, i + 1) == "." && word(t, i + 2) == "push" &&
+        word(t, i + 3) == "(" && paired(t, i + 3)
+}
+
+// Spreading a helper into push(...) or an array literal lets an empty
+// result contribute no elements. An ordinary argument adds the array itself.
+priv fn spread_destination(t: Vec<Token>, i: u64) -> str {
+    if before(t, i) != "..." { return "" }
+    let end = after_group(t, i + 1)
+    if word(t, end) == "," { end += 1 }
+    if i >= 5 && list_push(t, i - 5) && t[i - 2].mate == end { return t[i - 5].text.clone() }
+    if word(t, end) != "]" || before(t, t[end].mate) != "=" { return "" }
+    let .Some(name) = constant_function(t, t[end].mate - 1) else { return "" }
+    t[name].text.clone()
+}
+
+priv fn after_statement(t: Vec<Token>, end: u64) -> u64 {
+    if word(t, end) == ";" { end + 1 } else { end }
+}
+
+// A line break after return ends the statement in JavaScript.
+priv fn returns_value(t: Vec<Token>, i: u64) -> bool {
+    word(t, i) == "return" && i + 1 < t.len() && t[i].last == t[i + 1].line
+}
+
+// Flatten push(a); push(b) and [a, b] to the same sequence of tokens.
+// Keep literal values, spread operators and calls inside each element.
+priv fn element_tokens(t: Vec<Token>, start: u64, end: u64, seed: u64) -> u64 {
+    if start == end { return seed }
+    let digest = seed
+    for i in start..end { digest = std.hash.wyhash(t[i].text, digest) }
+    if before(t, end) == "," { digest } else { std.hash.wyhash(",", digest) }
+}
+
+priv fn list_elements(t: Vec<Token>, open: u64, seed: u64) -> u64 {
+    element_tokens(t, open + 1, t[open].mate, seed)
+}
+
+priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: u64) -> Option<u64> {
+    let i = start
+    let digest = seed
+    let pushed = seed != 0
+    while i < limit {
+        if t[i].text == name && list_push(t, i) {
+            digest = list_elements(t, i + 3, digest)
+            pushed = true
+            i = after_statement(t, after_group(t, i + 3))
+        } else {
+            // Preserve surrounding control flow separately from list elements.
+            digest = std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", digest))
+            i += 1
+        }
+    }
+    if i == limit && pushed { .Some(digest) } else { .None }
+}
+
+priv fn push_receiver(t: Vec<Token>, start: u64) -> Option<str> {
+    if word(t, start) != "{" || !paired(t, start) { return .None }
+    if word(t, after_group(t, start)) == "else" { return .None }
+    for i in start + 1..t[start].mate {
+        if list_push(t, i) { return .Some(t[i].text.clone()) }
+    }
+    .None
+}
+
+// A caller may delegate its entire result when the guarded block was the
+// only contribution to a freshly initialized list.
+priv fn whole_list(t: Vec<Token>, guard: u64, next: u64, limit: u64, receiver: str) -> bool {
+    let end = if before(t, guard) == ";" { guard - 1 } else { guard }
+    if end < 3 || t[end - 3].text != "=" || t[end - 2].text != "[" || t[end - 1].text != "]" { return false }
+    let .Some(name) = constant_function(t, end - 3) else { return false }
+    if t[name].text != receiver || !returns_value(t, next) { return false }
+    word(t, next + 1) == receiver && after_statement(t, next + 2) == limit
+}
+
+priv fn list_initializer(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+    if word(t, start) != "const" && word(t, start) != "let" { return .None }
+    let i = start + 2
+    if word(t, i) == ":" {
+        while i < end && t[i].text != "=" && t[i].text != ";" { i = after_group(t, i) }
+    }
+    if word(t, i) != "=" || word(t, i + 1) != "[" || !paired(t, i + 1) { return .None }
+    .Some(i + 1)
+}
+
+priv fn list_expression(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+    if t[start].text == "[" && after_group(t, start) == end {
+        return .Some(list_elements(t, start, 0))
+    }
+    if expression_end(t, start) != end { return .None }
+    .Some(element_tokens(t, start, end, std.hash.wyhash("...", 0)))
+}
+
+priv fn returned_elements(t: Vec<Token>, start: u64, limit: u64) -> Option<u64> {
+    let end = if before(t, limit) == ";" { limit - 1 } else { limit }
+    if start + 1 >= end { return .None }
+    if returns_value(t, start) { return list_expression(t, start + 1, end) }
+    let .Some(open) = list_initializer(t, start, end) else { return .None }
+    let name = t[start + 1].text
+    if !returns_value(t, end - 2) || t[end - 1].text != name { return .None }
+    let next = after_statement(t, after_group(t, open))
+    pushed_elements(t, next, end - 2, name, list_elements(t, open, 0))
+}
+
+priv fn after_empty_return(t: Vec<Token>, start: u64) -> Option<u64> {
+    let first = if word(t, start) == "{" { start + 1 } else { start }
+    if !returns_value(t, first) || word(t, first + 1) != "[" || word(t, first + 2) != "]" { return .None }
+    let next = after_statement(t, first + 3)
+    if first == start { return .Some(next) }
+    if word(t, next) == "}" { .Some(next + 1) } else { .None }
+}
+
+priv fn list_pair(t: Vec<Token>, a: Condition, b: Condition) -> bool {
+    if a.start < 2 || a.end + 1 != b.start || word(t, b.end) != ")" { return false }
+    if before(t, a.start - 1) != "if" || t[b.end].mate != a.start - 1 { return false }
+    a.operand.ends_with(".length") && b.operand.ends_with(".length")
+}
+
+priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, limit: u64) {
+    if rows.len() < 2 { return }
+    let i = rows.len() - 2
+    if !list_pair(t, rows[i], rows[i + 1]) { return }
+    let start = rows[i + 1].end + 1
+    let inverse = t[rows[i].end].text == "||"
+    let name = ""
+    let digest: u64 = 0
+    let whole = false
+    if inverse {
+        let .Some(next) = after_empty_return(t, start) else { return }
+        let .Some(value) = returned_elements(t, next, limit) else { return }
+        digest = value
+    } else {
+        if t[rows[i].end].text != "&&" { return }
+        let .Some(receiver) = push_receiver(t, start) else { return }
+        name = receiver.clone()
+        whole = whole_list(t, rows[i].start - 2, after_group(t, start), limit, name)
+        let .Some(value) = pushed_elements(t, start + 1, t[start].mate, name, 0) else { return }
+        digest = value
+    }
+    for offset in 0..2 {
+        let list = ListGuard { peer: rows[i + 1 - offset].operand.clone(), digest: digest }
+        rows[i + offset].flow = GuardFlow {
+            action: name.clone(), inverse: inverse, list: .Some(move list), returns_list: whole,
+        }
+    }
 }

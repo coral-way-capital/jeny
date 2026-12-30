@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.12.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.13.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.12.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.12.0)
+Download the executable and checksum list from the [v0.13.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.13.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.12.0
-name=jeny-0.12.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.13.0
+name=jeny-0.13.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -338,13 +338,21 @@ and has no import check.
 | Exit | Meaning |
 | --- | --- |
 | `0` | Report completed, or a check completed with no findings |
-| `1` | Findings in `check` or with `--fail-on-findings`, rejected check or no patch available with `--patch` |
+| `1` | Findings in `check` or with `--fail-on-findings`, unmatched functions in changed files with `--fail-on-unmatched`, rejected check or no patch available with `--patch` |
 | `2` | Invalid usage, missing inputs, empty explicit scans, stale task, provider failure or incomplete coverage |
 
 For CI, use `jeny review --since <base-commit> --fail-on-findings --json`
 with a local base commit, or `jeny review before after --fail-on-findings --json`.
-Existing issues that stay unchanged do not fail this comparison. A changed
-condition can still require review even when every metric stays the same.
+Review exits 0 by default on a complete comparison. With `--fail-on-findings`,
+it exits 1 for selected findings and 0 when clean. Command errors such as
+a missing revision return 2. Existing issues that stay unchanged do not fail
+this comparison. A changed condition can still require review even when
+every metric stays the same.
+
+Use `jeny review --fail-on-unmatched` to exit 1 when a selected function or
+group in a changed file has no unambiguous match. Combine both flags to
+check findings and unmatched functions together. Use `--explain` to see
+which functions Jeny could not compare.
 
 The terminal shows scan coverage separately from the quality verdict.
 `Analysis complete` means Jeny reported no scanner warnings for the selected

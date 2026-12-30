@@ -65,6 +65,57 @@ class GitReview(unittest.TestCase):
     def changes(data):
         return {entry["path"]: entry["status"] for entry in data["git"]["changes"]}
 
+    def test_fail_on_findings_uses_selected_results_and_preserves_errors(self):
+        path = self.write("fee.ts", "export function fee(n) { return n > 25; }")
+        self.commit()
+        args = ("--since", "main", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        path.write_text("export function fee(n) { return n >= 25; }")
+        default = self.review("--since", "main")
+        self.assertEqual([r["rule"] for r in default["findings"]], ["boundary-change"])
+        self.assertEqual(self.review(*args, code=1), default)
+        self.assertFalse(self.review(*args, "--rule", "threshold-change")["findings"])
+        self.assertFalse(self.review(*args, "--path", "other.ts")["findings"])
+        self.review("--since", "missing-ref", "--fail-on-findings", code=2)
+
+    def test_unmatched_gate_only_checks_selected_changed_files(self):
+        self.write("stable.ts", "function f() {} function f() {}")
+        self.write("main.ts", "export function run() { return 1; }")
+        self.commit()
+        gate = "--fail-on-unmatched"
+        stable = self.review("--all-files", gate)
+        self.assertFalse(stable["unmatched"][0]["changed_file"])
+        self.write("main.ts", "export function run() { return helper(); }\nfunction helper() { return 1; }")
+        args = ("--since", "main")
+        default = self.review(*args)
+        self.assertEqual(default["summary"]["unmatched"], 1)
+        self.assertEqual(default["unmatched"][0]["symbol"], "helper")
+        self.assertEqual(self.review(*args, "--fail-on-findings"), default)
+        for flags in ((gate,), (gate, "--fail-on-findings")):
+            self.assertEqual(self.review(*args, *flags, code=1), default)
+        self.assertEqual(self.review(gate, "--path", "stable.ts")["summary"]["unmatched"], 0)
+        self.assertEqual(self.review(gate, "--rule", "boundary-change")["summary"]["unmatched"], 0)
+        self.review("--since", "missing-ref", gate, "--fail-on-findings", code=2)
+
+    def test_unchanged_anonymous_callbacks_do_not_fail_review(self):
+        body = """export function run(rows) {
+  rows.map(x => x.a);
+  rows.map(x => x.b);
+  rows.map(x => x.a);
+  rows.filter(x => x.count > 0);
+  return 1;
+}"""
+        path = self.write("rows.ts", body)
+        self.commit()
+        changed = body.replace("return 1", "return 2").replace("x =>", "x /* item */ =>")
+        path.write_text(changed)
+        self.assertEqual(self.review("--fail-on-unmatched")["summary"]["unmatched"], 0)
+        for edit in (changed.replace("x.a", "x.b", 1), changed.replace("> 0", ">= 0")):
+            path.write_text(edit)
+            row, = self.review("--fail-on-unmatched", code=1)["unmatched"]
+            self.assertEqual(row["symbol"], "run.<anonymous>")
+            self.assertIn("4 before, 4 after", row["reason"])
+
     def test_initial_commit_and_clean_tree(self):
         self.assertFalse(self.changes(self.review("--fail-on-findings")))
         self.review("--last", code=2)
