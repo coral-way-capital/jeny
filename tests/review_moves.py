@@ -1946,6 +1946,12 @@ function separate(input, separator) {
         after.write_text(moved.replace("input", "text").replace("separator", "marker")
                          .replace("return separate(text, marker)", "return separate(text, other)"))
         self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "guard-removed")
+        saved = moved.replace("return separate(text, marker);", "const parts = separate(text, marker);\n  return parts;")
+        after.write_text(saved)
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(saved.replace("if (!input.includes(separator)) return undefined;", ""))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["line"]), ("guard-removed", 2))
 
     def test_extracted_string_guard_distinguishes_the_empty_string(self):
         before = self.write("before.ts", """export function read(source: string) {
@@ -2011,6 +2017,29 @@ function tokens(rows) {
                 self.assertIn("nonempty", row["reason"])
                 self.assertIn("loop", row["reason"])
 
+    def test_missing_label_fallback_follows_the_lookup_into_the_iteration(self):
+        body = 'for (const item of %s) if (item) return item;'
+        for lookup in ('rows[0]', 'rows.find(row => row.startsWith("tag"))'):
+            before = self.write("before.ts", f"""export function read(rows) {{
+  const label = {lookup};
+  if (!label) return undefined;
+  {body % 'label.split(",")'}
+}}""")
+            fallback = f'{lookup}?.split(",") ?? []'
+            for source in (body % fallback, f'const items = {fallback};\n  ' + body % "items",
+                           body % "parts(rows)" + "\n}\nfunction parts(lines) {\n  return "
+                           + fallback.replace("rows", "lines") + ";"):
+                moved = f"export function read(rows) {{\n  {source}\n}}"
+                after = self.write("after.ts", moved)
+                args = (before, after, "--fail-on-findings")
+                self.assertFalse(self.review(*args)["findings"])
+                after.write_text(moved.replace("[]", '["extra"]'))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual(row["rule"], "boundary-change")
+                self.assertIn("nonempty", row["reason"])
+                after.write_text(moved.replace("[]", '["extra"].slice(1)'))
+                self.assertFalse(self.review(*args)["findings"])
+
     def test_missing_marker_includes_guard_preserves_zero_iterations(self):
         before = self.write("before.ts", """export function first(text, marker) {
   if (!text.includes(marker)) return undefined;
@@ -2033,6 +2062,34 @@ function parts(line, key) {
             after.write_text(version.replace("[]", '["extra"]'))
             row, = self.review(*args, code=1)["findings"]
             self.assertIn("nonempty", row["reason"])
+
+    def test_missing_label_when_the_caller_prepares_shared_items(self):
+        before = self.write("before.ts", """export function summary(data) {
+  return [first(data), count(data)];
+}
+function first(rows) {
+  const label = rows[0];
+  if (!label) return undefined;
+  for (const item of label.split(",")) if (item) return item;
+}""")
+        moved = """export function summary(data) {
+  const items = parts(data);
+  return [first(items), count(items)];
+}
+function parts(input) {
+  const tag = input[0];
+  return tag?.split(",") ?? [];
+}
+function first(rows) {
+  for (const item of rows) if (item) return item;
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        after.write_text(moved.replace("[]", '["unexpected"]'))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "boundary-change")
+        self.assertIn("nonempty", row["reason"])
 
     def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
         path = self.write("window.ts", """export function read(lines) {

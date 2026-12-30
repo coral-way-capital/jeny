@@ -119,6 +119,9 @@ priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> ForwardedCall {
 // A helper result often has a small early-return guard. Only include
 // a direct check and return of that binding, never another operation.
 priv fn result_guard_end(t: Vec<Token>, i: u64, name: str) -> u64 {
+    if returns_value(t, i) && word(t, i + 1) == name && initializer_ends(t, i + 1, i + 2) {
+        return after_statement(t, i + 2)
+    }
     if word(t, i) != "if" || !paired(t, i + 1) { return i }
     let first = if word(t, i + 2) == "!" { i + 3 } else { i + 2 }
     let end = t[i + 1].mate

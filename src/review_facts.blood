@@ -206,6 +206,22 @@ priv fn work_path(t: Vec<Token>, i: u64, end: u64) -> u64 {
 
 // Keep the inner boundary separate. Its own comparison accounts for a
 // changed index, while the enclosing branch still checks the entire body.
+priv fn work_token(mut work: GuardWork, t: Vec<Token>, i: u64, branch: LoopBranch, slot: u64, mut next: u64) -> str {
+    if slot > 0 { return "\u{0}${slot}" }
+    next = work_path(t, i, branch.end)
+    if next > i {
+        work.body.inputs.push(tokens_text(t, i, next))
+        return "\u{0}input"
+    }
+    if i != branch.op { return t[i].text.clone() }
+    let token = if branch.inverted { complementary_operator(t[i].text) } else { t[i].text.clone() }
+    if !identifier_at(t, i - 1) { return token }
+    work.inner_at = operand_start(t, i)
+    next = branch.start - 1
+    work.inner_bound = "${token}${source_path(t, i + 1, next)}"
+    "\u{0}bound"
+}
+
 priv fn work_digest(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardWork {
     let slots: Map<u64, u64> = Map.new()
     let work = GuardWork { body: GuardSource { expression: 0 } }
@@ -215,21 +231,8 @@ priv fn work_digest(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> Gua
         if i == branch.start && branch.next > i { i = branch.next; continue }
         if operation_separator(t, i) { i += 1; continue }
         let slot = work_binding(mut slots, t, i)
-        let next = if slot == 0 { work_path(t, i, branch.end) } else { i }
-        let token = t[i].text.clone()
-        if slot > 0 { token = "\u{0}${slot}" }
-        else if next > i {
-            work.body.inputs.push(tokens_text(t, i, next))
-            token = "\u{0}input"
-        } else if i == branch.op {
-            if branch.inverted { token = complementary_operator(token) }
-            if identifier_at(t, i - 1) {
-                work.inner_at = operand_start(t, i)
-                next = branch.start - 1
-                work.inner_bound = "${token}${source_path(t, i + 1, next)}"
-                token = "\u{0}bound"
-            }
-        }
+        let next = i
+        let token = work_token(mut work, t, i, branch, slot, mut next)
         work.body.expression = std.hash.wyhash(token, work.body.expression)
         i = std.num.max(i + 1, next)
     }

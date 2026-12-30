@@ -163,18 +163,20 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
     name
 }
 
+priv fn inspect_web_guard(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64) {
+    if t[i].text == "if" {
+        list_guard(mut rev.conditions, t, i, limit)
+        presence_guard(mut rev.conditions, t, i, limit)
+    } else if i == rev.result_shape.start && result_expression(t, i) {
+        fallback_guard(mut rev.conditions, t, i, limit)
+    }
+}
+
 priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool, numbers: Map<u64, GuardNumber>) {
     if !global { body_token(mut rev, t, i) }
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
-    if !global && is_web(rev.family) {
-        if t[i].text == "if" {
-            list_guard(mut rev.conditions, t, i, limit)
-            presence_guard(mut rev.conditions, t, i, limit)
-        } else if i == rev.result_shape.start && result_expression(t, i) {
-            fallback_guard(mut rev.conditions, t, i, limit)
-        }
-    }
+    if !global && is_web(rev.family) { inspect_web_guard(mut rev, t, i, limit) }
     if !comparison(t[i].text) { return }
     let .Some(c) = simple_condition(t, i, numbers) else { return }
     let row = c.clone()
@@ -226,7 +228,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         if is_web(lang) {
             let scope = scopes[k]
             rev.guard_body = guard_body(t, scope, rev, returned)
-            final_loop_input(mut rev, t, scope)
+            final_loop_input(mut rev, t, scope, spans)
             for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
         }
         save_revision(mut index, move key, move rev)
@@ -326,6 +328,7 @@ priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSp
         c.receiver = lookup_receiver(t, spans, first, after_group(t, first + 3))
         return
     }
+    if c.source.is_some() { return }
     let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
     if word(t, pos) == "!" { pos += 1 }
     let .Some(init) = constant_expression(t, spans, pos) else { return }
@@ -350,6 +353,11 @@ priv fn single_needle(t: Vec<Token>, open: u64, end: u64) -> bool {
     !argument_path(t, open + 1, end - 1).is_empty()
 }
 
+priv fn index_presence(t: Vec<Token>, stop: u64, end: u64) -> bool {
+    if stop + 2 != end || word(t, stop + 1) != "0" { return false }
+    word(t, stop) == "<" || word(t, stop) == ">="
+}
+
 // The same zero boundary applies to a direct indexOf comparison or its
 // includes equivalent. A start offset would change the lookup.
 priv fn lookup_test(mut check: Condition, t: Vec<Token>, first: u64, open: u64) -> bool {
@@ -358,13 +366,36 @@ priv fn lookup_test(mut check: Condition, t: Vec<Token>, first: u64, open: u64) 
     if !single_needle(t, open, stop) { return false }
     if before(t, open) == "includes" && stop == check.end {
         check.operand = source_path(t, check.start, stop)
-    } else if before(t, open) == "indexOf" && first == check.start && stop + 2 == check.end {
-        if word(t, stop + 1) != "0" || (word(t, stop) != "<" && word(t, stop) != ">=") { return false }
+    } else if before(t, open) == "indexOf" && first == check.start && index_presence(t, stop, check.end) {
         check.operand = tokens_text(t, first, check.end)
         check.operator = t[stop].text.clone()
     } else { return false }
     check.kind = .Lookup
     check.source = .Some(guard_source(t, first, stop, "", open - 1))
+    true
+}
+
+priv fn missing_literal(text: str) -> bool {
+    text == "undefined" || text == "null"
+}
+
+priv fn nullish_test(mut check: Condition, t: Vec<Token>, open: u64) -> bool {
+    let end = check.end
+    if end - check.start < 3 { return false }
+    let reversed = missing_literal(t[check.start].text)
+    let op = if reversed { check.start + 1 } else { open }
+    if reversed {
+        if input_path_end(t, op + 1, end) != end { return false }
+        check.operand = tokens_text(t, op + 1, end)
+    } else if op + 2 != end || !missing_literal(word(t, op + 1)) { return false }
+    check.operator = match word(t, op) {
+        "===" | "==" => "<",
+        "!==" | "!=" => ">=",
+        _ => return false,
+    }
+    check.kind = .Nullish
+    check.literal = tokens_text(t, check.start, end)
+    check.reversed = reversed
     true
 }
 
@@ -383,23 +414,7 @@ priv fn presence_test(t: Vec<Token>, start: u64, end: u64) -> Option<Condition> 
     if open > first && open == end {
         if check.operand.ends_with(".length") { return .None }
         check.literal = source_path(t, start, end)
-    } else {
-        if negated || end - start < 3 { return .None }
-        let reversed = word(t, first) == "undefined" || word(t, first) == "null"
-        let op = if reversed { first + 1 } else { open }
-        if reversed {
-            if input_path_end(t, op + 1, end) != end { return .None }
-            check.operand = tokens_text(t, op + 1, end)
-        } else if op + 2 != end || (word(t, op + 1) != "undefined" && word(t, op + 1) != "null") { return .None }
-        check.operator = match word(t, op) {
-            "===" | "==" => "<",
-            "!==" | "!=" => ">=",
-            _ => return .None,
-        }
-        check.kind = .Nullish
-        check.literal = tokens_text(t, start, end)
-        check.reversed = reversed
-    }
+    } else if negated || !nullish_test(mut check, t, open) { return .None }
     .Some(move check)
 }
 
