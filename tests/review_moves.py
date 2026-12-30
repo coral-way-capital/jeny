@@ -1475,6 +1475,52 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
             row, = self.review("--rule=guard-removed", *args, code=1)["findings"]
             self.assertEqual(row["before"], "chunk.length > 8192")
 
+    def test_directly_imported_guard_limit_is_resolved_in_each_snapshot(self):
+        original = """export function accept(text) {
+  if (text.length > 500) return false;
+  return store(text);
+}"""
+        path = self.write("src/accept.ts", original)
+        self.commit()
+        moved = "import { MAX as LIMIT } from './limits';\n" + original.replace("500", "LIMIT")
+        args = ("--rule=threshold-change", "--rule=guard-removed", "--fail-on-findings")
+        limits = self.write("src/limits.ts", "export const MAX: number = 500 as const;")
+        for source in (moved, moved.replace("MAX as LIMIT", "MAX").replace("> LIMIT", "> MAX"),
+                       moved.replace("text.length > LIMIT", "LIMIT < text.length"),
+                       moved.replace("./limits", "@/limits"), moved.replace("./limits", "./limits.js")):
+            path.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        path.write_text(moved)
+        limits.write_text("const CAP = 500; export { CAP as MAX };")
+        self.assertFalse(self.review(*args)["findings"])
+        limits.write_text("export const MAX = 501;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["after"]), ("threshold-change", "text.length > 501"))
+        self.assertIn("501", row["examples"])
+        self.assertIn("src/limits.ts", {e["location"]["path"] for e in row["evidence"]})
+        for definition in ("const MAX = 500;", "export let MAX = 500;", "export const MAX = 250 * 2;",
+                           "export const MAX = 500; MAX = get();", "export const MAX = 500; export const MAX = 502;"):
+            limits.write_text(definition)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "guard-removed", definition)
+        limits.write_text("export const MAX = 500;")
+        for source in (moved.replace("if (", "const LIMIT = get(); if ("),
+                       moved.replace("if (", "const { LIMIT } = opts; if ("),
+                       moved.replace("import {", "import type {"), moved.replace("{ MAX", "{ type MAX")):
+            path.write_text(source)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "guard-removed", source)
+        path.write_text(moved)
+        other = self.write("src/limits.js", "export const MAX = 500;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "guard-removed")
+        other.unlink()
+        self.commit()
+        limits.write_text("export const MAX = 501;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("threshold-change", "src/limits.ts"))
+        self.assertEqual((row["before"], row["after"]), ("text.length > 500", "text.length > 501"))
+
     def test_range_guards_match_each_limit_once_and_report_either_removed_bound(self):
         template = """import { Input } from './types';
 export function read(input: Input) {

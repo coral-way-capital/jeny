@@ -703,7 +703,10 @@ helper alone need not fail CI.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. In JavaScript and TypeScript,
-  the integer can also come from an unambiguous file-level `const`.
+  the integer can also come from an unambiguous file-level `const`
+  or a named import of such a constant from another scanned file.
+  A change to the exported value can appear at its declaration with
+  the comparison included as evidence.
   Review follows simple destructured names back to their input fields.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
