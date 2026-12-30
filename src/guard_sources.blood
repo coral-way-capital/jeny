@@ -3,6 +3,7 @@ namespace jeny
 // A renamed local can still be traced to the same initializer. Keep
 // operators, field names, methods and literals, then map each free input
 // through the call that supplies the helper's arguments.
+@derive(Eq)
 priv struct GuardSource {
     expression: u64,
     inputs: Vec<str> = [],
@@ -98,10 +99,16 @@ priv fn source_key(origin: Option<GuardSource>) -> str {
 priv fn map_source(mut c: Condition, rev: Revision, call: ForwardedCall) {
     c.source = project_source(c.source, rev, call)
     c.receiver = project_source(c.receiver, rev, call)
+    c.flow.work = project_work(c.flow.work, rev, call)
+    c.flow.after_exit = project_work(c.flow.after_exit, rev, call)
 }
 
 priv fn project_source(origin: Option<GuardSource>, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
     let .Some(source) = origin else { return .None }
+    mapped_source(source, rev, call)
+}
+
+priv fn mapped_source(source: GuardSource, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
     let result = source.clone()
     for i in 0..source.inputs.len() {
         let .Some(path) = forwarded_path(source.inputs[i], rev, call, true) else { return .None }

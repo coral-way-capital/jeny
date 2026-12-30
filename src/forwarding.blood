@@ -3,6 +3,7 @@ namespace jeny
 priv struct ForwardedCall {
     spread_into: str = "",
     provider: str = "",
+    resume: str = "",
     return_tail: Option<u64> = .None,
     awaited: bool = false,
     negated: bool = false,
@@ -176,6 +177,7 @@ priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
     call.provider = input_provider(t, i + 2, field_end(t, i + 2, t[i + 1].mate))
     call.negated = negated_call(t, start, end)
     call.returned = returned_invocation(t, start, end)
+    call.resume = resumed_result(t, start, end)
     if saved_spread(t, start, end) is .Some(use_at) {
         start = use_at
         end = start + 1
@@ -266,7 +268,7 @@ priv fn guard_delegate(r: Revision, names: Map<str, str>) -> str {
 priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: u64 = 4) -> Vec<Condition> {
     let .Some(group) = right.revisions.get_view(id) else { return [] }
     let r = group[0]
-    let rows = r.conditions.clone()
+    let rows = delegated_conditions(r, right, names)
     for row in mut rows {
         row.helper = id.clone()
         row.alias = row.operand.clone()
@@ -325,20 +327,19 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
 
 // Resolve unpacked locals on both sides to the original input path.
 // Keep the operand as written for the evidence.
-priv fn mapped_conditions(rev: Revision, inputs: ForwardedCall) -> Vec<Condition> {
-    let rows = rev.conditions.clone()
+priv fn map_conditions(mut rows: Vec<Condition>, rev: Revision, inputs: ForwardedCall) {
     for row in mut rows {
         map_source(mut row, rev, inputs)
         let name = forwarded_operand(row.operand, rev, inputs)
         row.alias = move name
     }
-    rows
 }
 
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) -> Vec<Condition> {
     let helpers = matches.helpers.get_str(key) ?? []
     let inputs = prior_inputs(old, new)
-    let targets = mapped_conditions(new, inputs)
+    let targets = delegated_conditions(new, right, matches.helper_names)
+    map_conditions(mut targets, new, inputs)
     let extra = matches.loop_guards.get_str(key) ?? []
     for row in move extra {
         map_source(mut row, new, inputs)
@@ -359,6 +360,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matc
                 name = mapped.clone()
                 forward_list(mut target, helper, call, new.result_shape, callee)
                 forward_predicate(mut target, helper, call)
+                resume_after_call(mut target.flow, call)
                 project_loop(mut target, new, helper, callee, right, matches.helper_names)
             }
             map_source(mut target, new, inputs)

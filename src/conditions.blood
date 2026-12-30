@@ -377,7 +377,7 @@ priv fn comparison_subject(mut left: Condition, mut right: Condition) -> str {
         return "the caller's condition after negating the validator"
     }
     if !inverted_flow(left, right) { return "the comparison" }
-    if follows_exit(left.flow, right.flow) || !right.flow.inverse {
+    if follows_exit(left, right) || !right.flow.inverse {
         left.operator = complementary_operator(left.operator)
     } else { right.operator = complementary_operator(right.operator) }
     "the condition for the guarded result"
@@ -489,7 +489,8 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
 
 priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
-    let sources = mapped_conditions(old, prior_inputs(old, old))
+    let sources = old.conditions.clone()
+    map_conditions(mut sources, old, prior_inputs(old, old))
     let targets = condition_targets(old, new, right, matches, key)
     let pairs = pair_guards(sources, targets)
     for k in 0..sources.len() {

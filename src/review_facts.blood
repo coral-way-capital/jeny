@@ -141,47 +141,6 @@ priv fn work_argument(t: Vec<Token>, i: u64, end: u64, path: str) -> u64 {
     if name == path { next } else { i }
 }
 
-priv fn work_digest(t: Vec<Token>, start: u64, end: u64, operand: str, kind: str) -> u64 {
-    let slots: Map<u64, u64> = Map.new()
-    let path = operand.strip_suffix(".length") ?? operand.clone()
-    let digest = std.hash.wyhash(kind, 0)
-    let i = start
-    while i < end {
-        if operation_separator(t, i) { i += 1; continue }
-        if binding_start(t, i) && word(t, i + 1) == ":" {
-            digest = std.hash.wyhash(t[i].text, digest)
-            i += 1
-            continue
-        }
-        let slot = work_binding(mut slots, t, i)
-        let next = if slot == 0 { work_argument(t, i, end, path) } else { i }
-        if slot > 0 { digest = std.hash.wyhash("\u{0}${slot}", digest) }
-        else if next > i { digest = std.hash.wyhash("\u{0}input", digest) }
-        else { digest = std.hash.wyhash(t[i].text, digest) }
-        i = std.num.max(i + 1, next)
-    }
-    digest
-}
-
-// Compare both the skipped result and the complete path through the work.
-// A fallthrough branch still executes the shared trailing return.
-priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand: str) -> Option<u64> {
-    if start >= end { return .None }
-    let result = fallback
-    if word(t, fallback) == "else" {
-        if simple_return_digest(t, fallback + 1).is_none() { return .None }
-        result = if word(t, fallback + 1) == "{" { fallback + 2 } else { fallback + 1 }
-    }
-    if !returns_value(t, result) { return .Some(work_digest(t, start, end, operand, "")) }
-    let stop = guard_statement_end(t, result)
-    if !exit_only(t, result, stop) { return .Some(work_digest(t, start, end, operand, "")) }
-    let digest = work_digest(t, start, end, operand, tokens_text(t, result + 1, stop))
-    if result == fallback && fallback >= end && !terminal_return(t, start, end) {
-        digest = operation_tokens(t, fallback, stop, digest)
-    }
-    .Some(digest)
-}
-
 priv fn exit_only(t: Vec<Token>, first: u64, end: u64) -> bool {
     if end == first + 1 {
         return word(t, first) == "return" || word(t, first) == "continue"
@@ -236,7 +195,7 @@ priv fn exit_at_tail(t: Vec<Token>, start: u64, limit: u64, continuing: bool) ->
     i == limit && !continuing
 }
 
-priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64, operand: str) {
+priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64) {
     let braced = t[start].text == "{"
     let first = if braced { start + 1 } else { start }
     let end = guard_statement_end(t, start)
@@ -244,12 +203,13 @@ priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64,
     if next > limit { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
     flow.result = guard_return(t, first, stop)
-    flow.work = work_tokens(t, first, stop, next, operand)
+    flow.work = work_tokens(t, first, stop, next, exit_at_tail(t, next, limit, true))
     if word(t, next) == "else" || !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.
     let last = next_block(t, next, std.num.min(limit, next + 1024))
     if !exit_at_tail(t, last, limit, t[first].text == "continue") { return }
-    flow.after_exit = work_tokens(t, next, last, first, operand)
+    flow.after_exit = work_tokens(t, next, last, first, t[first].text == "continue")
+    if returns_value(t, next) { flow.returned_at = next + 1 }
     flow.inverse = true
 }
 

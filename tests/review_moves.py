@@ -944,6 +944,107 @@ function lookup(position) {
             path.write_text(moved.replace(source, replacement))
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_nested_parser_continues_preserve_all_work_at_two(self):
+        path = self.write("table.ts", """export function parse(rows) {
+  for (const parts of rows) {
+    if (parts.length >= 2) {
+      const amount = read(parts[1]);
+      if (amount > 0) { save(parts[0], amount); }
+    }
+  }
+}""")
+        self.commit()
+        moved = """export function parse(rows) {
+  for (const parts of rows) {
+    if (parts.length < 2) continue;
+    const value = read(parts[1]);
+    if (value <= 0) continue;
+    save(parts[0], value);
+  }
+}"""
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--rule=guard-removed",
+                "--fail-on-findings")
+        for after in (moved, moved.replace("continue;", "{ continue; }")):
+            path.write_text(after)
+            self.assertFalse(self.review(*args)["findings"])
+        for op, rule in (("<= 2", "boundary-change"), ("< 3", "threshold-change")):
+            path.write_text(moved.replace("< 2", op))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], rule)
+            self.assertIn("parts.length = 2", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        for edit in (moved.replace("save(", "discard("), moved.replace("parts[0]", "parts[1]"),
+                     moved.replace("<= 0", "< 0"), moved.replace("<= 0) continue;", "<= 0) break;")):
+            path.write_text(edit)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_zero_index_still_reaches_the_extracted_search(self):
+        path = self.write("search.ts", """export function find(lines, index) {
+  if (index >= 0) {
+    for (const line of lines.slice(index)) {
+      if (valid(line)) return read(line);
+    }
+  }
+  return undefined;
+}""")
+        self.commit()
+        moved = """export function find(lines, index) {
+  if (index < 0) return undefined;
+  return nearby(lines, index);
+}
+function nearby(rows, start) {
+  for (const row of rows.slice(start)) {
+    if (valid(row)) return read(row);
+  }
+  return undefined;
+}"""
+        for source in (moved, moved.replace("return undefined;", "return;"),
+                       moved.replace("return undefined;\n}", "}")):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("< 0", "<= 0"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertIn("index = 0", row["reason"])
+        self.assertIn("guarded", row["reason"])
+        for change in (moved.replace("read(row)", "other(row)"), moved.replace(".slice(start)", ".slice(start + 1)"),
+                       moved.replace("return undefined", "return null", 1),
+                       moved.replace("nearby(lines, index)", "nearby(lines, other)")):
+            path.write_text(change)
+            self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+        caller, helper = moved.split("function nearby")
+        path.write_text("import { nearby } from './nearby';\n" + caller)
+        self.write("nearby.ts", "export function nearby" + helper)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+
+    def test_renamed_polling_inputs_keep_the_update_and_shared_return(self):
+        path = self.write("state.ts", """export function poll(result, store) {
+  if (result.missing.length > 0) {
+    const stale = new Set(result.missing);
+    store.update(current => current.filter(row => !stale.has(row.id)));
+  }
+  return result;
+}""")
+        self.commit()
+        moved = """export function poll(result, store) {
+  update(result.missing, store);
+  return result;
+}
+function update(ids, target) {
+  if (ids.length === 0) return;
+  const gone = new Set(ids);
+  target.update(current => current.filter(row => !gone.has(row.id)));
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("=== 0", "< 0"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertIn("result.missing.length = 0", row["reason"])
+        for edit in (moved.replace("missing, store", "missing, other"),
+                     moved.replace("target.update", "target.clear"),
+                     moved.replace("!gone", "gone"), moved.replace("return result", "return null")):
+            path.write_text(edit)
+            self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+
     def test_empty_collection_skips_the_same_extracted_mutation(self):
         path = self.write("sync.ts", """export function sync(result) {
   if (result.missing.length > 0) {
@@ -1499,7 +1600,12 @@ function amount(row) {
 }"""
         path.write_text(moved)
         self.assertFalse(self.review("--fail-on-findings")["findings"])
+        inverted = moved.replace("if (value > 0) return value;\n  return 0;",
+                                 "if (value <= 0) return 0;\n  return value;")
+        path.write_text(inverted)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
         for edit, rule in ((moved.replace("> 0", ">= 0"), "boundary-change"),
+                           (inverted.replace("<= 0", "< 0"), "boundary-change"),
                            (moved.replace("> 0", "> 1"), "threshold-change"),
                            (moved.replace("row[1]", "row[0]"), "guard-removed"),
                            (moved.replace("amount(line)", "amount(other)"), "guard-removed")):

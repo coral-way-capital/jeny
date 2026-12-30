@@ -726,7 +726,10 @@ helper alone need not fail CI.
   In JavaScript and TypeScript, a positive `if` can become an early
   `return` or `continue` followed by the same statements. Review compares
   when that work runs, including after a shared `Number.isFinite` check,
-  inside a loop or in an extracted helper.
+  inside a loop or in an extracted helper. A nested branch at the end
+  of an iteration can become another `continue`. Review follows a direct
+  return into a unique helper and checks renamed inputs and shared
+  trailing results when an update moves behind an early exit.
   For a negated validator such as `if (!valid(items))`, review follows
   comparisons returned directly or in a boolean expression. It applies
   the caller's negation and cites that call when a boundary changes.

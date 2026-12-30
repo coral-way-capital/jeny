@@ -6,8 +6,9 @@ priv struct GuardFlow {
     result: GuardReturn = .Other,
     action: str = "",
     inverse: bool = false,
-    work: Option<u64> = .None,
-    after_exit: Option<u64> = .None,
+    work: Option<GuardWork> = .None,
+    after_exit: Option<GuardWork> = .None,
+    returned_at: u64 = 0,
     finite_exit: Option<u64> = .None,
     combined: bool = false,
     list: Option<ListGuard> = .None,
@@ -125,7 +126,7 @@ priv fn guard_flow(t: Vec<Token>, c: Condition, body_end: u64) -> GuardFlow {
         let flow = early_action(t, end)
         flow.combined = joined
         flow.finite_exit = if joined { simple_return_digest(t, end) } else { prior_finite_exit(t, first - 1, c.operand) }
-        if end < body_end { guarded_work(mut flow, t, end, body_end, c.operand) }
+        if end < body_end { guarded_work(mut flow, t, end, body_end) }
         return flow
     }
     expression_flow(t, first, end)
@@ -140,10 +141,6 @@ priv fn expression_flow(t: Vec<Token>, first: u64, end: u64) -> GuardFlow {
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
 
-priv fn follows_exit(a: GuardFlow, b: GuardFlow) -> bool {
-    a.after_exit.is_some() && a.after_exit == b.work && a.work != b.work
-}
-
 priv fn same_finite_exit(a: GuardFlow, b: GuardFlow) -> bool {
     if a.finite_exit != b.finite_exit { return false }
     a.finite_exit.is_some() || (!a.combined && !b.combined)
@@ -151,7 +148,7 @@ priv fn same_finite_exit(a: GuardFlow, b: GuardFlow) -> bool {
 
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
     if !same_finite_exit(a.flow, b.flow) { return false }
-    if follows_exit(a.flow, b.flow) || follows_exit(b.flow, a.flow) { return true }
+    if follows_exit(a, b) || follows_exit(b, a) { return true }
     if a.flow.inverse == b.flow.inverse { return false }
     if !same_list_output(a.flow, b.flow) { return false }
     if a.flow.return_tail.is_some() && b.flow.return_tail.is_some() {
@@ -536,7 +533,7 @@ priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u6
     let .Some(name) = push_receiver(t, first, end) else { return .None }
     flow.action = name.clone()
     flow.return_tail = list_tail(t, guard, next, limit, name)
-    if tests.len() == 1 { flow.work = work_tokens(t, first, end, next, tests[0].operand) }
+    if tests.len() == 1 { flow.work = work_tokens(t, first, end, next) }
     pushed_elements(t, first, if braced { end } else { next }, name, 0, mut inputs)
 }
 
