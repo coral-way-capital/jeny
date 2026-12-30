@@ -243,6 +243,7 @@ priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64,
     let next = if braced { end + 1 } else { after_statement(t, end) }
     if next > limit { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
+    flow.result = guard_return(t, first, stop)
     flow.work = work_tokens(t, first, stop, next, operand)
     if word(t, next) == "else" || !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.

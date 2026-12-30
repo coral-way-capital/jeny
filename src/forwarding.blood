@@ -2,6 +2,7 @@ namespace jeny
 
 priv struct ForwardedCall {
     spread_into: str = "",
+    provider: str = "",
     return_tail: Option<u64> = .None,
     awaited: bool = false,
     negated: bool = false,
@@ -172,6 +173,7 @@ priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
             end += 1
         } else { break }
     }
+    call.provider = input_provider(t, i + 2, field_end(t, i + 2, t[i + 1].mate))
     call.negated = negated_call(t, start, end)
     call.returned = returned_invocation(t, start, end)
     if saved_spread(t, start, end) is .Some(use_at) {
@@ -333,14 +335,21 @@ priv fn mapped_conditions(rev: Revision, inputs: ForwardedCall) -> Vec<Condition
     rows
 }
 
-priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
+priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) -> Vec<Condition> {
+    let helpers = matches.helpers.get_str(key) ?? []
     let inputs = prior_inputs(old, new)
     let targets = mapped_conditions(new, inputs)
+    let extra = matches.loop_guards.get_str(key) ?? []
+    for row in move extra {
+        map_source(mut row, new, inputs)
+        row.alias = forwarded_operand(row.alias, new, inputs)
+        targets.push(move row)
+    }
     for id in helpers {
         let .Some(group) = right.revisions.get_view(id) else { continue }
         let helper = group[0]
         let callee = helper.name.strip_prefix("${new.name}.") ?? helper.name.clone()
-        let guards = helper_guards(id, right, by_name)
+        let guards = helper_guards(id, right, matches.helper_names)
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
@@ -350,6 +359,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
                 name = mapped.clone()
                 forward_list(mut target, helper, call, new.result_shape, callee)
                 forward_predicate(mut target, helper, call)
+                project_loop(mut target, new, helper, callee, right, matches.helper_names)
             }
             map_source(mut target, new, inputs)
             target.alias = forwarded_operand(name, new, inputs)

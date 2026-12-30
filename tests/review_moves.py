@@ -1547,6 +1547,78 @@ function valueAt(text, name, pos) {
         row, = self.review("--fail-on-findings", code=1)["findings"]
         self.assertEqual(row["rule"], "boundary-change")
 
+    def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
+        path = self.write("window.ts", """export function read(lines) {
+  const pos = lastIndex(lines);
+  if (pos < 0) return undefined;
+  for (const line of lines.slice(pos + 1, pos + 5)) {
+    if (valid(line)) return valueOf(line);
+  }
+  return undefined;
+}""")
+        self.commit()
+        moved = """export function read(lines) {
+  const section = block(lines);
+  for (const line of section) {
+    if (valid(line)) return valueOf(line);
+  }
+  return undefined;
+}
+function block(rows) {
+  const index = lastIndex(rows);
+  if (index < 0) return [];
+  return rows.slice(index + 1, index + 5);
+}"""
+        inline = moved.replace("  const section = block(lines);\n", "").replace("of section", "of block(lines)")
+        ternary = moved.replace("if (index < 0) return [];\n  return", "return index < 0 ? [] :")
+        for source in (moved, inline, ternary, moved.replace("return undefined;", "")):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+            path.write_text(source.replace("[]", "['default']"))
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertIn("nonempty", row["reason"])
+        for source in (moved.replace("index < 0", "index <= 0"),
+                       moved.replace("return undefined", "return null"),
+                       moved.replace("for (", "section.push('x'); for ("),
+                       inline.replace("of block(lines)", "of [block(lines)]")):
+            path.write_text(source)
+            self.assertTrue(self.review("--fail-on-findings", code=1)["findings"])
+
+    def test_missing_index_can_move_to_the_callers_shared_input(self):
+        path = self.write("shared.ts", """export function summary(rows) {
+  return [find(rows), count(rows)];
+}
+function find(lines) {
+  const pos = lastIndex(lines);
+  if (pos < 0) return undefined;
+  for (const line of lines.slice(pos + 1, pos + 5)) {
+    if (valid(line)) return valueOf(line);
+  }
+}""")
+        self.commit()
+        moved = """export function summary(rows) {
+  const window = section(rows);
+  return [find(window), count(window)];
+}
+function section(input) {
+  const index = lastIndex(input);
+  if (index < 0) return [];
+  return input.slice(index + 1, index + 5);
+}
+function find(lines) {
+  for (const line of lines) {
+    if (valid(line)) return valueOf(line);
+  }
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for source in (moved.replace("[]", "['default']"),
+                       moved.replace("section(rows)", "section(other)"),
+                       moved.replace("of lines", "of other"),
+                       moved.replace("find(window)", "find(rows)")):
+            path.write_text(source)
+            self.assertTrue(self.review("--fail-on-findings", code=1)["findings"])
+
     def test_guard_limit_can_move_to_a_module_constant(self):
         original = """export function accept(chunk) {
   if (chunk.length > 8192) return false;

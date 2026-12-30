@@ -3,6 +3,7 @@ namespace jeny
 // Only compare polarity when the successful branch still renders the same
 // tag, invokes the same action or contributes the same list elements.
 priv struct GuardFlow {
+    result: GuardReturn = .Other,
     action: str = "",
     inverse: bool = false,
     work: Option<u64> = .None,
@@ -127,6 +128,14 @@ priv fn guard_flow(t: Vec<Token>, c: Condition, body_end: u64) -> GuardFlow {
         if end < body_end { guarded_work(mut flow, t, end, body_end, c.operand) }
         return flow
     }
+    expression_flow(t, first, end)
+}
+
+priv fn expression_flow(t: Vec<Token>, first: u64, end: u64) -> GuardFlow {
+    if before(t, first) == "return" && word(t, end) == "?" {
+        let stop = after_group(t, end + 1)
+        if word(t, stop) == ":" { return GuardFlow { result: list_result(t, end + 1, stop) } }
+    }
     if word(t, end) != "&&" { return GuardFlow {} }
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
@@ -170,6 +179,7 @@ priv fn changed_list_tail(a: GuardFlow, b: GuardFlow) -> bool {
 
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
     if a.value != b.value || changed_empty_output(a, b) || changed_list_tail(a.flow, b.flow) { return false }
+    if changed_loop_result(a.flow, b.flow) { return false }
     if b.negated_at != 0 { return !changed_combination(a, b) && same_inverted_boundary(a, b) }
     if !inverted_flow(a, b) { return a.operator == b.operator }
     same_inverted_boundary(a, b)

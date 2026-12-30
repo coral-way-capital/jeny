@@ -711,6 +711,9 @@ helper alone need not fail CI.
   For a renamed local in an extracted helper, review can match a unique
   constant initializer and its inputs. An `indexOf(label) < 0` test can
   become `!text.includes(label)` on the same text and label.
+  An early `return undefined` can also move to a helper that supplies
+  `[]` to a final `for...of` loop. Review checks that zero iterations
+  still lead to `undefined`. A nonempty fallback can trigger a warning.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
   show a changed threshold or a missing early exit. In a range check,

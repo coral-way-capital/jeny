@@ -34,6 +34,8 @@ priv struct Revision {
     projections: Vec<ParameterPath> = [],
     fields: Vec<ParameterPath> = [],
     input_count: u64 = 0,
+    loop_call: str = "",
+    loops_over_input: bool = false,
     result_shape: ReturnShape = ReturnShape {},
 }
 
@@ -216,6 +218,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         if is_web(lang) { collect_object_fields(mut rev, t, scopes[k], spans) }
         inspect_range(mut rev, t, scopes, k, lang, numbers)
         if is_web(lang) {
+            final_loop_input(mut rev, t, scopes[k])
             for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
         }
         save_revision(mut index, move key, move rev)

@@ -398,7 +398,10 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     } else if changed_combination(a, b) {
         detail = "Negating the validator changes how these checks combine. Try an input that fails only one check."
     }
-    if changed_empty_output(a, b) {
+    if changed_loop_result(a.flow, b.flow) {
+        detail = loop_result_detail(b.flow)
+        examples = witnesses(a, b)
+    } else if changed_empty_output(a, b) {
         detail = "At ${a.operand} = 0, the original branch contributed no elements. The renderer now returns a nonempty list."
         examples = ["0", "1"]
     } else if changed_list_tail(a.flow, b.flow) {
@@ -484,10 +487,10 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
-priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, names: Map<str, str>) {
+priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
     let sources = mapped_conditions(old, prior_inputs(old, old))
-    let targets = condition_targets(old, new, right, helpers, names)
+    let targets = condition_targets(old, new, right, matches, key)
     let pairs = pair_guards(sources, targets)
     for k in 0..sources.len() {
         let a = sources[k]
