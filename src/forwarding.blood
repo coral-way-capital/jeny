@@ -273,13 +273,20 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
     if result.direct && result.call == callee { target.flow.return_tail = .Some(0) }
 }
 
+// Resolve unpacked locals on both sides to the original input path.
+// Keep the operand as written for the evidence.
+priv fn mapped_conditions(rev: Revision, inputs: ForwardedCall) -> Vec<Condition> {
+    let rows = rev.conditions.clone()
+    for row in mut rows {
+        let name = forwarded_operand(row.operand, rev, inputs)
+        row.alias = move name
+    }
+    rows
+}
+
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
     let inputs = prior_inputs(old, new)
-    let targets = new.conditions.clone()
-    for i in 0..targets.len() {
-        let name = forwarded_operand(targets[i].operand, new, inputs)
-        targets[i].alias = move name
-    }
+    let targets = mapped_conditions(new, inputs)
     for id in helpers {
         let .Some(group) = right.revisions.get_view(id) else { continue }
         let helper = group[0]

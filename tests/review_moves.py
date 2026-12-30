@@ -964,6 +964,29 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         path.write_text(wrapper.replace("x.rows", "x.other", 1))
         self.assertTrue(self.review("--rule=guard-removed")["findings"])
 
+    def test_import_edit_preserves_integer_guards_on_unpacked_fields(self):
+        original = """import { Packet } from "./types";
+export function read(packet: Packet) {
+  const { size, index: offset } = packet;
+  if (!Number.isInteger(size) || size < 1) return false;
+  if (!Number.isSafeInteger(offset) || offset < 0) return false;
+  return true;
+}"""
+        path = self.write("input.ts", original)
+        self.commit()
+        edited = original.replace("import {", "import type {")
+        args = ("--rule=guard-removed", "--rule=threshold-change", "--rule=boundary-change",
+                "--fail-on-findings")
+        path.write_text(edited)
+        self.assertEqual(self.review(*args)["findings"], [])
+        for change, rule in ((" || offset < 1", "threshold-change"), (" || offset <= 0", "boundary-change"),
+                             ("", "guard-removed")):
+            path.write_text(edited.replace(" || offset < 0", change))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"]), (rule, "offset < 0"))
+        path.write_text(edited.replace("index: offset", "count: offset"))
+        self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "guard-removed")
+
     def test_guard_in_a_flat_destructured_parameter_keeps_its_input_path(self):
         self.write("a.ts", """export function run(items) {
   if (items.limit === 0) return false;
