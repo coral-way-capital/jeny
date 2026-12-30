@@ -782,6 +782,38 @@ export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""
             row, = self.review(*args, code=1)["findings"]
             self.assertEqual(row["symbol"], "apply")
 
+    def test_protected_updates_extracted_after_an_unchanged_request(self):
+        updates = """setItems(items => items.filter(item => item.id !== id));
+      setCount(count => count + 1);"""
+        handler = """export function actions(setItems, setCount) {
+  const save = async (id: string) => {
+    try {
+      await fetch("/items/" + id, { method: "PUT" });
+      %s
+    } catch { /* ignore */ }
+  };
+  const reset = async () => { try { await clear(); } finally { finish(); } };
+  return { save, reset };
+}"""
+        before = self.write("before/actions.ts", handler % updates)
+        moved = ("import { applySaved } from './updates';\n"
+                 + handler % "applySaved(id, setItems, setCount);")
+        after = self.write("after/actions.ts", moved)
+        self.write("after/updates.ts", "export function applySaved(id, setItems, setCount) { " + updates + " }")
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for change, symbol in ((moved.replace("PUT", "DELETE"), "save"),
+                               (moved.replace("/* ignore */", "return false;"), "save"),
+                               (moved.replace("finally", "catch {} finally"), "actions.reset"),
+                               (moved.replace("applySaved(id, setItems, setCount)", "archive(id)"), "save")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], symbol)
+        before.write_text((handler % updates).replace("catch { /* ignore */ }", "catch (err) { throw err; }"))
+        after.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["symbol"], "save")
+
     def test_moved_named_handler_can_leave_a_followup_outside_its_catch(self):
         before = """export function actions() {
   const commit = async (entry) => {
