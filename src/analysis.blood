@@ -17,6 +17,7 @@ priv struct Facts {
     command: Command = .Scan,
     capture: bool = false,
     rank_edits: bool = false,
+    line_ranges: bool = false,
     token_digests: Map<str, [u8; 32]> = Map.new(),
     normalized: Map<str, [u8; 32]> = Map.new(),
     snapshots: Map<str, [u8; 32]> = Map.new(),

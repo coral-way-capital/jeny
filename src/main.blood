@@ -33,6 +33,18 @@ priv fn show_heading(mut out: str, file: FileReport) {
     out.push("    Line    CC   Cog   Lines   Depth   Params   Function\n")
 }
 
+priv fn show_line_ranges(mut out: str, ranges: Vec<LineRange>) {
+    if ranges.is_empty() { return }
+    out.push("          Counted lines   ")
+    for i in 0..ranges.len() {
+        let span = ranges[i]
+        if i > 0 { out.push(", ") }
+        out.push("${span.line}")
+        if span.end_line > span.line { out.push("-${span.end_line}") }
+    }
+    out.push("\n")
+}
+
 priv fn show_function(mut out: str, f: Function, top: u64) {
     std.text.push_u64_pad_start(mut out, f.line, 8, std.text.Char(' '))
     std.text.push_u64_pad_start(mut out, f.complexity, 6, std.text.Char(' '))
@@ -41,6 +53,7 @@ priv fn show_function(mut out: str, f: Function, top: u64) {
     std.text.push_u64_pad_start(mut out, f.depth, 8, std.text.Char(' '))
     std.text.push_u64_pad_start(mut out, f.parameters, 9, std.text.Char(' '))
     out.push("   ${printable(f.name)}\n")
+    show_line_ranges(mut out, f.line_ranges)
     show_breakdown(mut out, f.breakdown)
     show_profile(mut out, f)
     show_points(mut out, "CC    1 entry", f.decisions, top)
@@ -118,6 +131,7 @@ priv fn show_finding(mut out: str, f: Finding, top: u64) {
         out.push("                        ${printable(f.reason)}\n")
     } else {
         out.push("${show_location(f.location)}  ${printable(f.function)}  ${f.value} > ${f.threshold}\n")
+        show_line_ranges(mut out, f.line_ranges)
     }
 }
 

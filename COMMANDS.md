@@ -289,7 +289,10 @@ the following measurements.
 - `lines` measures a function’s own code lines for `function-lines`.
   Recognized nested functions and callbacks are measured separately.
   Shared lines count once per function. The source range and file-wide
-  code line count still cover the entire function.
+  code line count still cover the entire function. Add `--line-ranges`
+  to `scan`, `check` or `metrics` to see the counted lines. With `--json`,
+  each function and each `function-lines` finding then has a `line_ranges`
+  array of one-based inclusive spans such as `{"line":3,"end_line":5}`.
 - `breakdown` partitions cyclomatic increments into branches, early guards,
   loops, logical operators, nullish defaults and error paths. Sum those six
   counts and add one for entry. `nested` overlaps those categories.

@@ -167,7 +167,8 @@ priv fn analyze(mut report: Report, mut corpus: Corpus, path: str, lang: Languag
     let scopes = find_scopes(x.tokens, lang)
     if !x.incomplete { inspect_names(mut report, mut corpus, path, lang, mut x.tokens, scopes) }
     let spans = extra_facts(mut corpus.facts, path, x, scopes, lang, report.limits)
-    let functions = score_scopes(mut report, path, x, scopes, lang, spans)
+    let details = MetricOptions { lang: lang, explain: report.explain, ranges: corpus.facts.line_ranges }
+    let functions = score_scopes(mut report, path, x, scopes, details, spans)
     if report.duplicates_enabled { add_unit(mut corpus, path, lang, x, report.limits) }
     report.summary.files += 1
     report.summary.code_lines += x.lines
@@ -231,7 +232,8 @@ priv fn empty_report(opts: Options) -> Report {
 priv fn start_corpus(report: Report, opts: Options) -> Corpus {
     let capture = wants_ai(opts.ai) || opts.command is .Review || planning(opts.command) || !(opts.git.mode is .Off)
     let rank = opts.command is .Review && wants_ai(opts.ai)
-    Corpus { renamed: report.checks.renamed, facts: Facts { command: opts.command, capture: capture, rank_edits: rank } }
+    let facts = Facts { command: opts.command, capture: capture, rank_edits: rank, line_ranges: opts.line_ranges }
+    Corpus { renamed: report.checks.renamed, facts: move facts }
 }
 
 priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
