@@ -740,6 +740,33 @@ export function read(lines) {
         row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
         self.assertIn("fallback null", row["reason"])
 
+    def test_undefined_parse_skip_only_reports_the_callback_leaving_the_catch(self):
+        loop = """export function events(rows: string[], onEvent: (ev: unknown) => void) {
+  for (const row of rows) {
+    %s
+  }
+}"""
+        before = self.write("before.ts", loop % "try { onEvent(JSON.parse(row)); } catch { continue; }")
+        moved = """function parseEvent(raw: string) {
+  try { return JSON.parse(raw); } catch { return undefined; }
+}
+""" + loop % """const ev = parseEvent(row);
+    if (ev === undefined) continue;
+    onEvent(ev);"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "catch-scope-narrowed")
+        self.assertIn("onEvent", row["reason"])
+        self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        after.write_text(moved.replace("return JSON.parse(raw)", "return transform(JSON.parse(raw))"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual({r["rule"] for r in rows}, {"catch-scope-narrowed", "new-silent-failure"})
+        before.write_text(loop % "onEvent(JSON.parse(row));")
+        after.write_text(moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "new-silent-failure")
+
     def test_moved_parse_keeps_or_narrows_the_protected_operations(self):
         path = self.write("process.ts", """export async function process(lines) {
   for (const line of lines) {
