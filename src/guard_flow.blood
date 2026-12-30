@@ -65,13 +65,17 @@ priv fn early_action(t: Vec<Token>, start: u64) -> GuardFlow {
     GuardFlow { action: branch_action(t, next + 1, value), inverse: true }
 }
 
-priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> GuardFlow {
-    let first = start
-    let end = limit
+priv fn enclosing_parentheses(t: Vec<Token>, mut first: u64, mut end: u64) {
     while first > 0 && word(t, end) == ")" && t[end].mate == first - 1 {
         first -= 1
         end += 1
     }
+}
+
+priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> GuardFlow {
+    let first = start
+    let end = limit
+    enclosing_parentheses(t, mut first, mut end)
     if before(t, first) == "if" {
         let flow = early_action(t, end)
         if end < body_end { guarded_work(mut flow, t, end, body_end) }

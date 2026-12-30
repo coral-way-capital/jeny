@@ -808,6 +808,12 @@ export function submit(items, key) {
         helper.write_text(validator.replace("&&", "||"))
         rows = self.review(*args, code=1)["findings"]
         self.assertTrue(any("combine" in row["reason"] for row in rows))
+        grouped = validator.replace("list.length >= 1", "(list.length >= 1)").replace(
+            "name.length <= 200", "((name.length <= 200))")
+        helper.write_text(grouped)
+        self.assertFalse(self.review(*args)["findings"])
+        helper.write_text(grouped.replace("&&", "||"))
+        self.assertEqual(len(self.review(*args, code=1)["findings"]), 4)
         helper.write_text(validator)
         first.write_text(wrapper.replace("!valid", "valid"))
         self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)

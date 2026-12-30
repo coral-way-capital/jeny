@@ -4,8 +4,11 @@ namespace jeny
 priv enum LogicalLink { Single, And, Or }
 
 priv fn logical_link(t: Vec<Token>, c: Condition) -> LogicalLink {
-    let left = before(t, c.start)
-    let right = word(t, c.end)
+    let first = c.start
+    let end = c.end
+    enclosing_parentheses(t, mut first, mut end)
+    let left = before(t, first)
+    let right = word(t, end)
     if left == "&&" || right == "&&" { return .And }
     if left == "||" || right == "||" { return .Or }
     .Single
