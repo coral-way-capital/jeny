@@ -141,8 +141,15 @@ priv fn expression_flow(t: Vec<Token>, first: u64, end: u64) -> GuardFlow {
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
 
+priv fn same_work(left: Option<GuardWork>, right: Option<GuardWork>) -> bool {
+    let .Some(a) = left else { return right.is_none() }
+    let .Some(b) = right else { return false }
+    if a.body != b.body || a.skipped != b.skipped || a.result != b.result { return false }
+    a.inner_bound == b.inner_bound || (a.inner_at != 0 && a.inner_at == b.inner_at)
+}
+
 priv fn follows_exit(a: GuardFlow, b: GuardFlow) -> bool {
-    a.after_exit.is_some() && a.after_exit == b.work && a.work != b.work
+    a.after_exit.is_some() && same_work(a.after_exit, b.work) && !same_work(a.work, b.work)
 }
 
 priv fn same_finite_exit(a: GuardFlow, b: GuardFlow) -> bool {

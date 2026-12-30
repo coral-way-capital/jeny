@@ -141,18 +141,20 @@ priv fn work_argument(t: Vec<Token>, i: u64, end: u64, path: str) -> u64 {
     if name == path { next } else { i }
 }
 
-@derive(Eq)
 priv struct GuardWork {
     body: GuardSource,
     skipped: str = "",
     result: str = "",
+    inner_at: u64 = 0,
+    inner_bound: str = "",
 }
 
 // Match the work in the last nested branch of an iteration. Only a
 // continue can move this work past the test without leaving the loop.
 @derive(Copy)
 priv struct LoopBranch {
-    invert: u64 = std.u64.MAX,
+    op: u64 = std.u64.MAX,
+    inverted: bool = false,
     start: u64 = std.u64.MAX,
     next: u64 = 0,
     end: u64,
@@ -187,10 +189,10 @@ priv fn iteration_work(t: Vec<Token>, open: u64, end: u64) -> Option<LoopBranch>
     let next = if first == body { after_statement(t, stop) } else { stop + 1 }
     let last = if before(t, stop) == ";" { stop - 1 } else { stop }
     if word(t, first) == "continue" && last == first + 1 && next < end {
-        return .Some(LoopBranch { invert: op, start: body, next: next, end: end })
+        return .Some(LoopBranch { op: op, inverted: true, start: body, next: next, end: end })
     }
-    if first == body || next != end { return .None }
-    .Some(LoopBranch { start: body, next: first, end: stop })
+    if next != end && (first != body || stop != end) { return .None }
+    .Some(LoopBranch { op: op, start: body, next: first, end: stop })
 }
 
 // Keep full free paths for projection through a later call. A method
@@ -202,26 +204,36 @@ priv fn work_path(t: Vec<Token>, i: u64, end: u64) -> u64 {
     next
 }
 
-priv fn work_digest(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardSource {
+// Keep the inner boundary separate. Its own comparison accounts for a
+// changed index, while the enclosing branch still checks the entire body.
+priv fn work_digest(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardWork {
     let slots: Map<u64, u64> = Map.new()
-    let shape = GuardSource { expression: 0 }
+    let work = GuardWork { body: GuardSource { expression: 0 } }
     let branch = if iteration { loop_branch(t, start, end) } else { LoopBranch { end: end } }
     let i = start
     while i < branch.end {
-        if i == branch.start { i = branch.next; continue }
+        if i == branch.start && branch.next > i { i = branch.next; continue }
         if operation_separator(t, i) { i += 1; continue }
         let slot = work_binding(mut slots, t, i)
         let next = if slot == 0 { work_path(t, i, branch.end) } else { i }
         let token = t[i].text.clone()
         if slot > 0 { token = "\u{0}${slot}" }
         else if next > i {
-            shape.inputs.push(tokens_text(t, i, next))
+            work.body.inputs.push(tokens_text(t, i, next))
             token = "\u{0}input"
-        } else if i == branch.invert { token = complementary_operator(token) }
-        shape.expression = std.hash.wyhash(token, shape.expression)
+        } else if i == branch.op {
+            if branch.inverted { token = complementary_operator(token) }
+            if identifier_at(t, i - 1) {
+                work.inner_at = operand_start(t, i)
+                next = branch.start - 1
+                work.inner_bound = "${token}${source_path(t, i + 1, next)}"
+                token = "\u{0}bound"
+            }
+        }
+        work.body.expression = std.hash.wyhash(token, work.body.expression)
         i = std.num.max(i + 1, next)
     }
-    shape
+    work
 }
 
 priv fn return_value(t: Vec<Token>, first: u64, end: u64) -> str {
@@ -242,7 +254,7 @@ priv fn trailing_result(t: Vec<Token>, start: u64, stop: u64) -> u64 {
 priv fn work_body(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardWork {
     let last = if before(t, end) == ";" { end - 1 } else { end }
     let tail = if iteration { last } else { trailing_result(t, start, last) }
-    let work = GuardWork { body: work_digest(t, start, tail, iteration) }
+    let work = work_digest(t, start, tail, iteration)
     if tail < last { work.result = return_value(t, tail, last) }
     work
 }
@@ -285,12 +297,19 @@ priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand:
     .Some(move work)
 }
 
+priv fn alias_work(item: Option<GuardWork>, path: str) -> Option<GuardWork> {
+    let .Some(work) = item else { return .None }
+    let active = work.clone()
+    mark_operand(mut active, path)
+    .Some(move active)
+}
+
 priv fn project_work(item: Option<GuardWork>, rev: Revision, call: ForwardedCall) -> Option<GuardWork> {
     let .Some(work) = item else { return .None }
     let .Some(body) = mapped_source(work.body, rev, call) else { return .None }
     .Some(GuardWork {
         body: body.clone(), skipped: forwarded_operand(work.skipped, rev, call),
-        result: forwarded_operand(work.result, rev, call),
+        result: forwarded_operand(work.result, rev, call), inner_at: work.inner_at, inner_bound: work.inner_bound.clone(),
     })
 }
 

@@ -291,7 +291,7 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     let rows = delegated_conditions(r, right, names)
     for row in mut rows {
         row.helper = id.clone()
-        row.alias = row.operand.clone()
+        if row.alias.is_empty() { row.alias = row.operand.clone() }
     }
     if depth == 0 { return rows }
     let delegate = guard_delegate(r, names)
@@ -350,7 +350,7 @@ priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCal
 priv fn map_conditions(mut rows: Vec<Condition>, rev: Revision, inputs: ForwardedCall) {
     for row in mut rows {
         map_source(mut row, rev, inputs)
-        let name = forwarded_operand(row.operand, rev, inputs)
+        let name = forwarded_operand(if row.alias.is_empty() { row.operand } else { row.alias }, rev, inputs)
         row.alias = move name
     }
 }

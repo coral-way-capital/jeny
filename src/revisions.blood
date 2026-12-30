@@ -307,6 +307,19 @@ priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end:
     .Some(move lookup)
 }
 
+// Project a list alias only while neither name has been used since the
+// assignment. Even a const binding can refer to a mutated array.
+priv fn list_alias(t: Vec<Token>, spans: Vec<BindingSpan>, init: HandlerBody, pos: u64) -> str {
+    if pos - init.start > 128 || t[init.start].previous == 0 { return "" }
+    if spans[spans[init.start].declaration].assigned { return "" }
+    let path = argument_path(t, init.start, init.end)
+    if path.is_empty() { return "" }
+    for i in init.end..pos {
+        if t[i].text == t[pos].text || t[i].text == t[init.start].text { return "" }
+    }
+    "${path}.length"
+}
+
 priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
     if c.kind == .Lookup {
         let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
@@ -317,6 +330,14 @@ priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSp
     if word(t, pos) == "!" { pos += 1 }
     let .Some(init) = constant_expression(t, spans, pos) else { return }
     let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
+    if suffix == ".length" {
+        c.alias = list_alias(t, spans, init, pos)
+        if !c.alias.is_empty() {
+            c.flow.work = alias_work(c.flow.work, c.alias)
+            c.flow.after_exit = alias_work(c.flow.after_exit, c.alias)
+            return
+        }
+    }
     c.source = .Some(guard_source(t, init.start, init.end, suffix))
     if suffix.is_empty() && word(t, init.start + 2) == "indexOf" {
         c.receiver = lookup_receiver(t, spans, init.start, init.end)

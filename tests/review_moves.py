@@ -1027,6 +1027,47 @@ function lookup(position) {
             path.write_text(edit)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_inner_index_change_does_not_duplicate_the_outer_continue(self):
+        before = self.write("before.ts", """export function parse(lines) {
+  for (const line of lines) {
+    const parts = line.split(",");
+    if (parts.length >= 2) {
+      const index = parts[0].indexOf(":");
+      if (index >= 0) { save(parts[1], index); }
+    }
+  }
+}""")
+        moved = """export function parse(lines) {
+  for (const line of lines) {
+    const parts = line.split(",");
+    if (parts.length < 2) continue;
+    const offset = parts[0].indexOf(":");
+    if (offset < 0) continue;
+    save(parts[1], offset);
+  }
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for edit, rule in (("<= 0", "boundary-change"), ("< 1", "threshold-change")):
+            changed = moved.replace("< 0", edit)
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"]), (rule, "index >= 0"))
+            self.assertIn("index = 0", row["reason"])
+            after.write_text(changed.replace("< 2", "< 3"))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual({r["before"] for r in rows}, {"parts.length >= 2", "index >= 0"})
+        for change in (moved.replace("< 2", "<= 2"), moved.replace("save(", "erase("),
+                       moved.replace("parts[1]", "parts[0]"), moved.replace("< 0) continue", "< 0) break")):
+            after.write_text(change)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("parts.length >= 2", {r["before"] for r in rows})
+        before.write_text(before.read_text().replace("{ save(parts[1], index); }", "save(parts[1], index);"))
+        after.write_text(moved.replace("< 0", "<= 0"))
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["before"], "index >= 0")
+
     def test_zero_index_still_reaches_the_extracted_search(self):
         path = self.write("search.ts", """export function find(lines, index) {
   if (index >= 0) {
@@ -1093,6 +1134,37 @@ function update(ids, target) {
                      moved.replace("!gone", "gone"), moved.replace("return result", "return null")):
             path.write_text(edit)
             self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+
+    def test_extracted_update_follows_the_unmodified_list_alias(self):
+        before = self.write("before.ts", """export function poll(result) {
+  if (result.pending.length > 0) { save(result.pending); }
+  return result;
+}""")
+        moved = """export function poll(result) {
+  update(result.pending);
+  return result;
+}
+function update(rows) {
+  const items = rows;
+  if (items.length === 0) return;
+  save(items);
+}"""
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for version in (moved, moved.replace("save(items)", "save(rows)")):
+            after.write_text(version)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(version.replace("=== 0", "<= 1"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual((row["rule"], row["after"]), ("threshold-change", "items.length <= 1"))
+            self.assertIn("result.pending.length = 1", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        after.write_text(moved.replace("save(items)", "save(other)"))
+        self.assertEqual(self.review(*args, code=1)["findings"][0]["rule"], "boundary-change")
+        for alias in ("let items = rows; items = other;", "const items = other;",
+                      "const items = rows; items.pop();", "const items = rows; rows.length = 0;"):
+            after.write_text(moved.replace("const items = rows;", alias).replace("=== 0", "<= 1"))
+            self.assertFalse(self.review(before, after, "--rule=threshold-change")["findings"])
 
     def test_empty_collection_skips_the_same_extracted_mutation(self):
         path = self.write("sync.ts", """export function sync(result) {

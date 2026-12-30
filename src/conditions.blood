@@ -622,6 +622,35 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
+// Translate inner test positions through the same one-to-one pairs used
+// for reporting. An unmatched branch still requires its original bound.
+priv fn align_inner_work(mut item: Option<GuardWork>, helper: str, paired: Map<str, u64>) {
+    let .Some(work) = item else { return }
+    if work.inner_at == 0 { return }
+    let aligned = work.clone()
+    aligned.inner_at = paired.get_str("${helper}\u{0}${work.inner_at}") ?? std.u64.MAX
+    item = .Some(move aligned)
+}
+
+priv fn align_inner_guards(sources: Vec<Condition>, mut targets: Vec<Condition>, pairs: GuardPairs) {
+    let nested = for row in targets {
+        if row.flow.work is .Some(work) && work.inner_at != 0 { break true }
+        if row.flow.after_exit is .Some(work) && work.inner_at != 0 { break true }
+    } else { false }
+    if !nested { return }
+    let paired: Map<str, u64> = Map.new()
+    for i in 0..sources.len() {
+        let .Ok(k) = try pairs.old.get(i) else { continue }
+        let b = targets[k]
+        paired.insert("${b.helper}\u{0}${b.start}", sources[i].start)
+    }
+    for row in mut targets {
+        let helper = row.helper.clone()
+        align_inner_work(mut row.flow.work, helper, paired)
+        align_inner_work(mut row.flow.after_exit, helper, paired)
+    }
+}
+
 priv fn presence_change(old: Revision, new: Revision, a: Condition, b: Condition) -> Insight {
     let row = Insight {
         rule: "boundary-change", symbol: new.name.clone(), location: at_line(new.location.path, b.line),
@@ -696,6 +725,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     let targets = condition_targets(old, new, right, matches, key)
     let pairs = pair_guards(sources, targets)
     align_fetched_rows(sources, mut targets, pairs)
+    align_inner_guards(sources, mut targets, pairs)
     for k in 0..sources.len() {
         let a = sources[k]
         if (try pairs.old.get(k)) is .Ok(i) {
