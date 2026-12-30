@@ -425,6 +425,20 @@ function next(n) { return go(n + 2, true); }""")
         self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
 
+    def test_inverse_steps_in_object_properties_and_clamped_click_handlers(self):
+        for template in (
+            "export const actions = {\n  back: () => %s,\n  next: () => %s\n};",
+            "export const buttons = [\n  { onClick: () => %s },\n  { onClick: () => %s }\n];",
+            "export const View = () => <>\n  <a onClick={() => %s}/>\n  <a onClick={() => %s}/>\n</>;",
+        ):
+            for body in ("setPage(state.page %s)", "setPage(Math.max(0, page %s))"):
+                for right, rule in (("+ 1", "likely-inverse"), ("+ 2", "inconsistent-duplicate")):
+                    source = template % (body % "- 1", body % right)
+                    self.write("controls.tsx", source)
+                    row, = self.report("drift")["findings"]
+                    self.assertEqual(row["rule"], rule, source)
+                    self.assertEqual([e["location"]["line"] for e in row["evidence"]], [2, 3])
+
     def test_drift_groups_the_same_tokens_in_parent_and_callback(self):
         source = """export function first() { return run(() => reply({ code: 410, ok: false })); }
 export function second() { return run(() => reply({ code: 409, ok: false })); }"""

@@ -380,8 +380,9 @@ such as `item: import('./feature').Item` adds a type-only edge. Calling
 can remain unknown.
 `type_only` means every edge is a type import. `runtime_cycle` means a
 cycle survives if all type imports are removed. Both can be false in a
-mixed group. `cycle_summary` counts groups and type-only groups and
-includes up to five shortest representative cycles.
+mixed group. `cycle_summary` counts all selected groups (`cycles`), groups
+with only type imports (`type_only`) and groups with a surviving value
+cycle (`runtime`). It includes up to five shortest representative cycles.
 
 For value components of at least three files, `coupling --explain` can
 suggest up to three alternative cuts. Each `cut_candidates` entry in JSON
@@ -434,8 +435,9 @@ tokens. At 104 × 0.16, `round` gives 17 and `floor` gives 16. This example
 isolates a subexpression. It cannot determine which policy is correct.
 Paired names such as `previousPage` and `nextPage` with opposite unit
 steps get the `likely-inverse` label and keep both locations. So do
-adjacent anonymous handlers that update the same property at the same
-destination. They still appear in findings. A different offset, including
+adjacent handlers in JSX or object properties that update the same
+destination, including steps clamped with `Math.max` or `Math.min`.
+They still appear in findings. A different offset, including
 `- 1` paired with `+ 2`, stays an `inconsistent-duplicate`. When a function
 and its nested callback show the same two differing tokens, one finding
 includes evidence from both contexts.

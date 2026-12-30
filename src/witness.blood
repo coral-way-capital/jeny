@@ -59,6 +59,15 @@ priv fn assigned_step(f: Formula, first: u64, op: u64, step: u64, symbols: Map<s
     true
 }
 
+priv fn step_after_comma(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
+    if quoted_text(formula_word(f, i - 3, symbols)).is_some() { return true }
+    if i < 7 || formula_word(f, i - 7, symbols) != "Math" { return false }
+    let method = formula_word(f, i - 5, symbols)
+    if method != "max" && method != "min" { return false }
+    formula_word(f, i - 6, symbols) == "." && formula_word(f, i - 4, symbols) == "(" &&
+        std.text.is_ascii_digit(at(formula_word(f, i - 3, symbols), 0))
+}
+
 // The formulas already agree outside the sign and offset. Require a named
 // destination and a property update, member read or setter callback.
 priv fn handler_step(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
@@ -72,13 +81,13 @@ priv fn handler_step(f: Formula, i: u64, symbols: Map<str, u8>) -> bool {
     match formula_word(f, i - 2, symbols) {
         "." | ":" => true,
         "=>" => ui_setter(target),
-        "," => quoted_text(formula_word(f, i - 3, symbols)).is_some(),
+        "," => step_after_comma(f, i, symbols),
         _ => false,
     }
 }
 
 priv fn adjacent_handlers(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> bool {
-    if a.label != "<anonymous>" || b.label != "<anonymous>" || a.path != b.path { return false }
+    if !a.handler || !b.handler || a.path != b.path { return false }
     if b.start < a.start + a.tokens.len() { return false }
     if b.tokens[0].line > a.tokens[a.tokens.len() - 1].line + 1 { return false }
     handler_step(a, i, symbols)

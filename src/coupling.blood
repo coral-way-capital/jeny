@@ -161,7 +161,7 @@ priv fn compact_cycle(cycle: Vec<str>) -> str {
 
 priv fn show_cycle_summary(mut text: str, result: Outcome, top: u64) {
     let .Some(summary) = result.cycle_summary else { return }
-    text.push("\n${counted(summary.cycles, "cycle")}   ${summary.type_only} type-only")
+    text.push("\n${counted(summary.cycles, "cycle")}   ${summary.type_only} type-only   ${summary.runtime} runtime")
     let paths: Vec<str> = []
     for i in 0..std.num.min(top, summary.shortest.len()) {
         paths.push(compact_cycle(summary.shortest[i]))
