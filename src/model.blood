@@ -157,6 +157,12 @@ priv struct Finding {
     threshold: u64,
     original: Option<Location> = .None,
     @std.Json(omit_empty: true)
+    duplicate_id: str = "",
+    @std.Json(omit_empty: true)
+    location_id: str = "",
+    @std.Json(omit_empty: true)
+    original_id: str = "",
+    @std.Json(omit_empty: true)
     symbol: str = "",
     @std.Json(omit_empty: true)
     reason: str = "",

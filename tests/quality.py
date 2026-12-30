@@ -35,6 +35,42 @@ class QualityTests(unittest.TestCase):
         self.run_cmd("git", "add", "-A")
         self.run_cmd("git", "-c", "user.name=Quality", "-c", "user.email=q@example.org", "commit", "-qm", text)
 
+    def test_duplicate_ids_survive_counterpart_rematching(self):
+        def block(name, amount=4):
+            return (f"export function count({name}) {{\n"
+                    f"  record({name});\n"
+                    f"  return {name} + {amount};\n"
+                    "}\n")
+
+        self.write("b.ts", block("value"))
+        self.write("c.ts", block("value"))
+        args = ("scan", "--min-lines=3", "--min-tokens=14")
+        first, = self.report(*args)["findings"]
+        self.assertEqual(first["original"]["path"], "b.ts")
+        self.write("a.ts", block("value"))
+        self.write("c.ts", "// moved down\n" + block("value"))
+        rows = self.report(*args)["findings"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["duplicate_id"] for r in rows}, {first["duplicate_id"]})
+        self.assertEqual(len({r["location_id"] for r in rows}), 2)
+        second = next(r for r in rows if r["location"]["path"] == "c.ts")
+        self.assertEqual(second["original"]["path"], "a.ts")
+        self.assertEqual(second["location_id"], first["location_id"])
+        self.assertNotEqual(second["original_id"], first["original_id"])
+        reverse = self.report(*args, "--path=a.ts")["findings"]
+        self.assertEqual({r["original_id"] for r in reverse}, {r["location_id"] for r in rows})
+        self.assertEqual({r["location_id"] for r in reverse}, {second["original_id"]})
+        self.write("a.ts", block("item"))
+        self.write("b.ts", block("thing"))
+        renamed = self.report(*args)["findings"]
+        self.assertEqual({r["rule"] for r in renamed}, {"renamed-duplicate"})
+        self.assertEqual({r["duplicate_id"] for r in renamed}, {first["duplicate_id"]})
+        self.write("b.ts", block("value", 9))
+        self.write("c.ts", block("value", 9))
+        (self.dir / "a.ts").unlink()
+        changed, = self.report(*args)["findings"]
+        self.assertNotEqual(changed["duplicate_id"], first["duplicate_id"])
+
     def test_duplicate_fragments_stop_before_the_next_test_title(self):
         body = """describe('%s', () => {
   it('first %s', () => {

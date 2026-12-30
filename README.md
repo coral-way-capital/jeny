@@ -290,6 +290,13 @@ match `a + a` but cannot match `a + b`. Literal values, ordinary member
 names and unbound calls stay significant. Destructuring, complex patterns,
 unusual scopes and shorthand fields can limit precision.
 
+In scan JSON, `duplicate_id` groups copies with the same normalized tokens
+across changes in line numbers, local names and counterpart selection.
+`location_id` and `original_id` distinguish individual occurrences using
+the group, scan-relative path and starting token offset. If a copy is
+paired with another occurrence, its own ID stays the same. Changes to
+the matched token range can change the group ID.
+
 The earlier location follows sorted file order. It makes no claim about
 authorship. The later copy is reported once per covered region. The index
 keeps up to 16 earlier locations per fingerprint. Highly repetitive source

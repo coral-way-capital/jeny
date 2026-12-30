@@ -50,6 +50,9 @@ priv fn reverse_copy(mut row: Finding) {
     let .Some(other) = row.original.clone() else { return }
     row.original = .Some(row.location.clone())
     row.location = other.clone()
+    let id = row.location_id.clone()
+    row.location_id = row.original_id.clone()
+    row.original_id = move id
     for r in mut row.renames {
         let name = r.original.clone()
         r.original = r.replacement.clone()
