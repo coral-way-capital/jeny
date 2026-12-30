@@ -249,9 +249,7 @@ priv fn continue_on_fallback(t: Vec<Token>, value: HandlerBody, fallback: str) -
 priv fn parse_caller(mut input: str, mut row: Finding, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, site: ParseSite, mut skips_null: bool) -> Option<u64> {
     let cursor: u64 = 0
     let scope = handler_scope(scopes, mut cursor, site.keyword)
-    let .Some(sites) = calls.sites.get_view(scope) else { return .None }
-    if sites.len() != 1 || calls.escaped.contains(scope) { return .None }
-    let call = sites[0]
+    let .Some(call) = unique_call(calls, scope) else { return .None }
     let .Some(value) = result_use(t, call, scopes[scope], calls) else { return .None }
     let .Some(branch) = continue_on_fallback(t, value, site.fallback) else { return .None }
     let guard = branch.guard

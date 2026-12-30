@@ -223,6 +223,7 @@ priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
 priv struct LocalCalls {
     reads: Map<u64, u64> = Map.new(),
     sites: Map<u64, Vec<u64>> = Map.new(),
+    targets: Map<u64, u64> = Map.new(),
     escaped: Set<u64> = Set.new(),
 }
 
@@ -232,7 +233,10 @@ priv fn local_calls(t: Vec<Token>, locals: LocalFunctions) -> LocalCalls {
         let gap = t[i].previous.to_u64()
         if gap > 0 && gap <= i { calls.reads.insert(i - gap, i) }
         let .Some(entry) = local_scope(locals, t, i) else { continue }
-        if free_call(t, i) { calls.sites.push_entry(entry.scope, i) }
+        if free_call(t, i) {
+            calls.sites.push_entry(entry.scope, i)
+            calls.targets.insert(i, entry.scope)
+        }
         else if before(t, i) != "function" && !constant_at(t, i) {
             let _ = calls.escaped.insert(entry.scope)
         }
@@ -354,31 +358,126 @@ priv fn checked_flag(t: Vec<Token>, value: HandlerBody, positive: bool) -> Optio
     signal_branch(t, value.start, value.end)
 }
 
-priv fn flag_path(via: str, owner: str, field: str) -> str {
+priv fn flag_step(via: str, step: str) -> str {
     let prefix = if via.is_empty() { " through" } else { "${via} and" }
-    "${prefix} ${owner}().${field}"
+    "${prefix} ${step}"
+}
+
+priv fn unique_call(calls: LocalCalls, scope: u64) -> Option<u64> {
+    let .Some(sites) = calls.sites.get_view(scope) else { return .None }
+    if sites.len() != 1 || calls.escaped.contains(scope) { return .None }
+    .Some(sites[0])
+}
+
+// The entire body must return this exact call. An earlier exit, a
+// conversion or a newline after return can change what reaches the caller.
+priv fn returning_scope(t: Vec<Token>, scopes: Vec<Scope>, call: u64) -> Option<u64> {
+    match before(t, call) {
+        "return" | "=>" | "(" | "await" => {},
+        _ => return .None,
+    }
+    let cursor: u64 = 0
+    let owner = handler_scope(scopes, mut cursor, call)
+    if owner == scopes.len() { return .None }
+    let s = scopes[owner]
+    if !returns_value(t, s.first) && before(t, s.first) != "=>" { return .None }
+    let body = handler_body(t, s.first, s.limit)
+    let start = if word(t, body.start) == "await" { body.start + 1 } else { body.start }
+    if start != call || body.end != after_group(t, call + 1) { return .None }
+    .Some(owner)
+}
+
+// A synchronous wrapper may pass a promise straight through. Require an
+// await before inspecting its result, including across direct returns.
+priv fn signal_use(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, scope: u64, site: u64, mut via: str) -> Option<HandlerBody> {
+    let call = site
+    let pending = before(t, scopes[scope].head) == "async"
+    for _ in 0..5 {
+        let awaited = before(t, call) == "await"
+        let .Some(owner) = returning_scope(t, scopes, call) else {
+            if pending && !awaited { return .None }
+            let first = if awaited { call - 1 } else { call }
+            return value_use(t, first, after_group(t, call + 1), calls)
+        }
+        let .Some(next) = unique_call(calls, owner) else { return .None }
+        pending = (pending && !awaited) || before(t, scopes[owner].head) == "async"
+        via = flag_step(via, "${scopes[owner].name}()")
+        call = next
+    }
+    .None
+}
+
+priv fn sole_use(calls: LocalCalls, obj: HandlerBody) -> bool {
+    obj.end != obj.start + 1 || !calls.reads.contains(obj.start)
+}
+
+// Match the complete argument to a simple positional parameter. A spread
+// or default could supply a different value to the decision function.
+priv fn consumer_parameter(t: Vec<Token>, s: Scope, open: u64, obj: HandlerBody) -> Option<u64> {
+    if s.parameters != count_params(t, open) { return .None }
+    let arg = open + 1
+    let param = s.params_at
+    let end = param + 1
+    if paired(t, param) { end = t[param].mate; param += 1 }
+    while arg < t[open].mate && param < end {
+        if t[arg].text == "..." || !identifier_at(t, param) { return .None }
+        let stop = field_end(t, arg, t[open].mate)
+        let next = typed_param_end(t, param, end)
+        if next > end { return .None }
+        if arg == obj.start && stop == obj.end && t[param].previous == std.u32.MAX { return .Some(param) }
+        param = next + 1
+        arg = stop + 1
+    }
+    .None
+}
+
+// Follow one local consumer only. Check every use of its parameter with
+// the same write and escape checks as an object read in the caller.
+priv fn consumer_values(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, obj: HandlerBody, field: str, mut via: str) -> Vec<HandlerBody> {
+    if !sole_use(calls, obj) { return [] }
+    let close = spread_close(t, obj.end)
+    if word(t, close) != ")" || t[close].mate == 0 || t[close].mate >= obj.start { return [] }
+    let open = t[close].mate
+    let .Ok(owner) = try calls.targets.get(open - 1) else { return [] }
+    if unique_call(calls, owner) != .Some(open - 1) { return [] }
+    let s = scopes[owner]
+    let .Some(param) = consumer_parameter(t, s, open, obj) else { return [] }
+    let .Ok(read) = try calls.reads.get(param) else { return [] }
+    if read < s.first || read >= s.limit { return [] }
+    let values = property_values(t, HandlerBody { start: read, end: read + 1 }, field, calls)
+    if values.is_empty() { return [] }
+    let cursor: u64 = 0
+    for value in values {
+        if handler_scope(scopes, mut cursor, value.start) != owner { return [] }
+    }
+    for i in s.first..values[0].start {
+        if t[i].text == "throw" || (t[i].text == "return" && expression_end(t, i) <= values[0].start) { return [] }
+    }
+    via = flag_step(via, "${s.name}()")
+    values
 }
 
 // Only follow a second transfer when this exact value is returned in a
 // plain object. Bound the walk even if wrappers call one another.
-priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, via: str = "") {
+priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, via: str, depth: u64 = 0) {
     let cursor: u64 = 0
     let owner = handler_scope(scopes, mut cursor, value.start)
     let .Some(sites) = calls.sites.get_view(owner) else { branch.unchecked = true; return }
     let field = returned_property(t, scopes[owner], value)
     if field.is_empty() { branch.unchecked = true; return }
     if calls.escaped.contains(owner) { branch.unchecked = true }
-    let path = flag_path(via, scopes[owner].name, field)
     for i in sites {
-        let .Some(obj) = result_use(t, i, scopes[owner], calls) else { branch.unchecked = true; continue }
+        let path = flag_step(via, "${scopes[owner].name}().${field}")
+        let .Some(obj) = signal_use(t, scopes, calls, owner, i, mut path) else { branch.unchecked = true; continue }
         let values = property_values(t, obj, field, calls)
+        if values.is_empty() { values = consumer_values(t, scopes, calls, obj, field, mut path) }
         if values.is_empty() { branch.unchecked = true }
         for use_at in values {
             if checked_flag(t, use_at, branch.positive) is .Some(line) {
                 branch.line = line
                 branch.via = path.clone()
-            } else if via.is_empty() {
-                check_property(mut branch, t, scopes, calls, use_at, path)
+            } else if depth == 0 {
+                check_property(mut branch, t, scopes, calls, use_at, path, depth + 1)
             } else { branch.unchecked = true }
         }
     }
@@ -388,11 +487,13 @@ priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, sc
     let branch = FlagBranch { positive: positive, unchecked: calls.escaped.contains(scope) }
     let .Some(sites) = calls.sites.get_view(scope) else { return branch }
     for i in sites {
-        let .Some(value) = result_use(t, i, scopes[scope], calls) else { branch.unchecked = true; continue }
+        let via = ""
+        let .Some(value) = signal_use(t, scopes, calls, scope, i, mut via) else { branch.unchecked = true; continue }
+        if !via.is_empty() && !sole_use(calls, value) { branch.unchecked = true; continue }
         if signal_branch(t, value.start, value.end) is .Some(line) {
             branch.line = line
-            branch.via = ""
-        } else { check_property(mut branch, t, scopes, calls, value) }
+            branch.via = move via
+        } else { check_property(mut branch, t, scopes, calls, value, via) }
     }
     branch
 }

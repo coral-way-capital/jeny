@@ -215,6 +215,84 @@ export async function route() {
             self.assertNotIn("confidence", row)
             self.assertIn("Other calls", row["evidence"][0]["detail"])
 
+    def test_failure_flag_caller_through_a_unique_direct_return(self):
+        source = """function read() { return { failed: attempt() }; }
+async function packageResult() {
+  const item = read();
+  return { blocked: item.failed };
+}
+function forward() { return packageResult(); }
+export async function route(busy) {
+  const result = await forward();
+  if (result.blocked || busy) retry();
+}
+"""
+        for code in (source, source.replace("function forward() { return packageResult(); }",
+                                           "const forward = () => packageResult();"),
+                     source.replace("function forward() { return", "async function forward() { return await"),
+                     source.replace("return packageResult();", "return (packageResult());")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual((evidence["role"], evidence["location"]["line"]), ("caller branch", 14))
+            for name in ("attempt", "read", "packageResult", "forward"):
+                self.assertIn(name, evidence["detail"])
+        for code in (source.replace("await forward()", "forward()"),
+                     source.replace("return packageResult();", "log(); return packageResult();"),
+                     source.replace("return packageResult();", "return convert(packageResult());"),
+                     source.replace("return packageResult();", "return\npackageResult();"),
+                     source.replace("if (result", "result.blocked = false; if (result"),
+                     source.replace("retry();", "retry(); consume(result);"),
+                     source + "forward();", source + "register(forward);"):
+            self.assertNotIn("confidence", self.signal_report(code))
+        direct = "function forward() { return attempt(); }\nexport function run() { if (forward()) retry(); }"
+        self.assertEqual(self.signal_report(direct)["confidence"], "low")
+        copied = direct.replace("if (forward())", "const flag = forward(); if (flag)")
+        self.assertNotIn("confidence", self.signal_report(copied.replace("retry();", "retry(); audit(flag);")))
+
+    def test_failure_flag_caller_in_a_unique_local_consumer(self):
+        source = """function read() { return { failed: attempt() }; }
+function relay() { return { blocked: read().failed }; }
+export function route(busy) {
+  const result = relay();
+  return decide(result, busy);
+}
+function decide(status: Status, pending: boolean) {
+  if (status.blocked || pending) return retry();
+  return done();
+}
+"""
+        for code in (source, source.replace("const result = relay();", "").replace("decide(result,", "decide(relay(),"),
+                     source.replace("result, busy", "busy, result").replace("status: Status, pending: boolean",
+                                                                           "pending: boolean, status: Status"),
+                     source.replace("status.blocked || pending", "status.blocked")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual((evidence["role"], evidence["location"]["line"]), ("caller branch", 13))
+            self.assertIn("decide", evidence["detail"])
+        arrow = source.split("function decide")[0].replace("decide(result, busy)", "decide(result)")
+        arrow += "const decide = state => state.blocked ? retry() : done();"
+        combined = arrow.replace("const result = relay();", "const result = forward();")
+        combined += "\nfunction forward() { return relay(); }"
+        for code in (arrow, combined):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 12)
+        for work in ("status.blocked = false;", "const alias = status; alias.blocked = false;",
+                     "audit(status);", "status = cached;", "if (cached) return done();"):
+            row = self.signal_report(source.replace("if (status", work + " if (status"))
+            self.assertNotIn("confidence", row)
+        for code in (source.replace("return decide", "use(result); return decide"),
+                     source.replace("return decide", "result.blocked = false; return decide"),
+                     source.replace("return decide", "return service.decide"),
+                     source.replace("return decide", "return unresolved"),
+                     source.replace("route(busy)", "route(busy, decide)"),
+                     source.replace("status.blocked", "status.other"),
+                     source.replace("return done();", "status.blocked = false; return done();"),
+                     source + "decide(other, false);", source + "register(decide);"):
+            self.assertNotIn("confidence", self.signal_report(code))
+
     def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
         source = """async function run() { return { failed: attempt(), id: 1 }; }
 export async function route() {
