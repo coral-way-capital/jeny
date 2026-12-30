@@ -759,6 +759,10 @@ priv fn missing_presence(mut out: Outcome, old: Revision, new: Revision, a: Cond
     }
 }
 
+priv fn unmatched_exit(old: Revision, new: Revision, c: Condition, pairs: GuardPairs) -> bool {
+    c.early && !pairs.remaining.contains(c.alias) && !redundant_loop_exit(old, new, c)
+}
+
 priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
     let sources = old.conditions.clone()
@@ -775,7 +779,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
             } else { compare_guard(mut out, old, new, right, a, targets[i]) }
             continue
         }
-        if !a.early || pairs.remaining.contains(a.alias) { continue }
+        if !unmatched_exit(old, new, a, pairs) { continue }
         match a.kind {
             .Lookup => missing_presence(mut out, old, new, a, matches, key),
             .Numeric => out.findings.push(removed_guard(old, new, a)),

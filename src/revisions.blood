@@ -38,6 +38,7 @@ priv struct Revision {
     loop_call: str = "",
     loops_over_input: bool = false,
     skips_blanks: bool = false,
+    empty_loop: Option<EmptyLoop> = .None,
     result_shape: ReturnShape = ReturnShape {},
 }
 
@@ -230,6 +231,7 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
             let scope = scopes[k]
             rev.guard_body = guard_body(t, scope, rev, returned)
             final_loop_input(mut rev, t, scope, spans)
+            record_empty_loop(mut rev, t, scope, spans)
             for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
             let calls = rev.arguments.values_view_mut()
             for call in mut calls { list_arguments(mut call, t, spans) }

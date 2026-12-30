@@ -2340,6 +2340,70 @@ function first(rows) {
         self.assertEqual(row["rule"], "boundary-change")
         self.assertIn("nonempty", row["reason"])
 
+    def test_empty_guard_replaced_by_an_empty_loop_input(self):
+        original = """export function find(labels?: string[]) {
+  if (!labels || labels.length === 0) return undefined;
+  for (const label of labels) {
+    if (label.length > 0) return label;
+  }
+  return undefined;
+}"""
+        moved = original.replace("if (!labels || labels.length === 0) return undefined;",
+                                 "const list = labels ?? [];").replace("of labels", "of list")
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--fail-on-findings")
+        for source in (moved, moved.replace("  return undefined;\n}", "}"),
+                       moved.replace("const list = labels ?? [];\n  ", "").replace("of list", "of labels ?? []")):
+            after.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        for check in ("labels == null || labels.length === 0", "labels === undefined || labels.length === 0",
+                      "!labels?.length", "!labels || !labels.length"):
+            before.write_text(original.replace("!labels || labels.length === 0", check))
+            after.write_text(moved)
+            self.assertFalse(self.review(*args)["findings"])
+            after.write_text(moved.replace("?? []", '?? ["extra"]'))
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("guard-removed", {r["rule"] for r in rows})
+        before.write_text(original.replace("!labels ||", "!other ||"))
+        after.write_text(moved)
+        self.assertTrue(self.review(*args, "--rule=guard-removed", code=1)["findings"])
+        before.write_text(original)
+        for changed in (moved.replace("?? []", '?? ["extra"]'), moved.replace("of list", "of other"),
+                        moved.replace("return undefined;", "return 1;"),
+                        moved.replace("for (", "record(); for ("), moved.replace("?? []", "?? build()")):
+            after.write_text(changed)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertIn("guard-removed", {r["rule"] for r in rows})
+
+    def test_redundant_zero_return_on_a_renamed_loop_input(self):
+        original = """export function count(items: string[]) {
+  if (items.length === 0) return 0;
+  let total = 0;
+  for (const item of items) total += item.length;
+  return total;
+}"""
+        moved = original.replace("  if (items.length === 0) return 0;\n", "").replace("items", "batch")
+        before = self.write("before.ts", original)
+        after = self.write("after.ts", moved)
+        args = (before, after, "--rule=guard-removed", "--fail-on-findings")
+        for source in (moved, moved.replace("total += item.length;", "{ total += item.length; }")):
+            after.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        before.write_text(original.replace("return total;", "return 0;"))
+        after.write_text(moved.replace("return total;", "return 0;"))
+        self.assertFalse(self.review(*args)["findings"])
+        before.write_text(original)
+        for changed in (moved.replace("total = 0", "total = 1"), moved.replace("return total", "return 2"),
+                        moved.replace("return total", "return 0"), moved.replace("+=", "-="),
+                        moved.replace("of batch", "of other"), moved.replace("for (", "save(); for (")):
+            after.write_text(changed)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["before"], "items.length === 0")
+        before.write_text(original.replace("=== 0", "<= 1"))
+        after.write_text(moved)
+        self.assertTrue(self.review(*args, code=1)["findings"])
+
     def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
         path = self.write("window.ts", """export function read(lines) {
   const pos = lastIndex(lines);
