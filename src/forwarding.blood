@@ -263,13 +263,24 @@ priv fn forward_predicate(mut target: Condition, helper: Revision, call: Forward
     if call.negated && target.predicate { target.negated_at = call.line }
 }
 
+priv fn forward_rows(mut flow: GuardFlow, helper: Revision, call: ForwardedCall) -> bool {
+    let .Some(source) = flow.fetched else { return true }
+    let rows = source.clone()
+    for i in 0..rows.inputs.len() {
+        let .Some(path) = forwarded_path(rows.inputs[i], helper, call, true) else { return false }
+        rows.inputs[i] = path.clone()
+    }
+    flow.fetched = .Some(move rows)
+    true
+}
+
 // The output tokens retain their names. Check both arguments before
 // attaching that output to a call, including when one input was replaced.
 priv fn forward_list(mut target: Condition, helper: Revision, call: ForwardedCall, mapped: str, result: ReturnShape, callee: str) {
     if !target.flow.inverse || mapped != target.operand { return }
     let .Some(list) = target.flow.list else { return }
     let .Some(peer) = forwarded_path(list.peer, helper, call, true) else { return }
-    if peer != list.peer { return }
+    if peer != list.peer || !forward_rows(mut target.flow, helper, call) { return }
     if !helper.asynchronous || call.awaited {
         target.flow.action = call.spread_into.clone()
         target.flow.return_tail = call.return_tail

@@ -965,12 +965,14 @@ async function section(rows, fields) {
     const heading = title(rows);
     lines.push(heading, ...rows.map(format));
   }
+  lines.push("End");
   return lines;
 }""")
         self.commit()
         moved = """export async function report(key) {
   const lines = ["Summary"];
   lines.push("Details", ...(await render(key)));
+  lines.push("End");
   return lines;
 }
 async function render(key): Promise<string[]> {
@@ -981,7 +983,10 @@ async function render(key): Promise<string[]> {
 }"""
         args = ("--rule=boundary-change", "--rule=threshold-change", "--fail-on-findings")
         separate = moved.replace('"Details", ...', '"Details"); lines.push(...')
-        for code in (moved, separate, moved.replace("return [];", "{ return []; }")):
+        combined = moved.replace(')));\n  lines.push("End");', ')), "End");')
+        renamed = moved.replace("function render(key)", "function render(id)").replace("readRows(key)", "readRows(id)")
+        for code in (moved, separate, combined, renamed, moved.replace("return [];", "{ return []; }"),
+                     moved.replace("title(rows);", "title(rows)")):
             path.write_text(code)
             self.assertFalse(self.review(*args)["findings"])
             path.write_text(code.replace("return [];", 'return ["None"];'))
@@ -990,6 +995,8 @@ async function render(key): Promise<string[]> {
             self.assertEqual(row["symbol"], "render")
         for code in (moved.replace("...(await", "(await"), moved.replace("await render", "render"),
                      moved.replace("readRows(", "readOther("), moved.replace("=== 0", "<= 1"),
+                     renamed.replace("await render(key)", "await render(other)"),
+                     moved.replace("readRows(key)", "readRows(other)"),
                      moved.replace("title(rows)", "other(rows)"), moved.replace("map(format)", "map(hide)")):
             path.write_text(code)
             self.assertTrue(self.review(*args, code=1)["findings"])

@@ -10,7 +10,7 @@ priv struct GuardFlow {
     finite_exit: Option<u64> = .None,
     combined: bool = false,
     list: Option<ListGuard> = .None,
-    fetched: Option<u64> = .None,
+    fetched: Option<RowSource> = .None,
     return_tail: Option<u64> = .None,
 }
 
@@ -201,12 +201,21 @@ priv fn list_push(t: Vec<Token>, i: u64) -> bool {
         word(t, i + 3) == "(" && paired(t, i + 3)
 }
 
+// A spread may have other arguments on either side. Skip complete groups
+// in the suffix so a nested call cannot become the destination.
+priv fn spread_close(t: Vec<Token>, limit: u64) -> u64 {
+    let end = limit
+    if word(t, end) == "," {
+        while end < t.len() && end - limit < 1024 && !closer(t[end].text) { end = after_group(t, end) }
+    }
+    end
+}
+
 // Spreading a helper into push(...) or an array literal lets an empty
 // result contribute no elements. An ordinary argument adds the array itself.
 priv fn spread_destination(t: Vec<Token>, i: u64, limit: u64) -> str {
     if before(t, i) != "..." { return "" }
-    let end = limit
-    if word(t, end) == "," { end += 1 }
+    let end = spread_close(t, limit)
     if word(t, end) != ")" && word(t, end) != "]" { return "" }
     let open = t[end].mate
     if open >= i - 1 { return "" }
@@ -295,6 +304,11 @@ priv fn list_elements(t: Vec<Token>, open: u64, seed: u64) -> u64 {
     element_tokens(t, open + 1, t[open].mate, seed)
 }
 
+priv fn list_setup_token(t: Vec<Token>, i: u64, seed: u64) -> u64 {
+    if operation_separator(t, i) { return seed }
+    std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", seed))
+}
+
 priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: u64) -> Option<u64> {
     let i = start
     let digest = seed
@@ -306,7 +320,7 @@ priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: 
             i = after_statement(t, after_group(t, i + 3))
         } else {
             // Preserve surrounding control flow separately from list elements.
-            digest = std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", digest))
+            digest = list_setup_token(t, i, digest)
             i += 1
         }
     }
@@ -347,9 +361,23 @@ priv fn initializer_value(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
     .Some(i + 1)
 }
 
+@derive(Eq)
+priv struct RowSource {
+    operation: u64,
+    inputs: Vec<str> = [],
+}
+
+priv fn row_source(t: Vec<Token>, first: u64, open: u64) -> RowSource {
+    let args = forwarded_arguments(t, open)
+    if args.names.is_empty() || args.names.contains("") {
+        return RowSource { operation: exact_operation(t, first, after_group(t, open), "") }
+    }
+    RowSource { operation: exact_operation(t, first, open, ""), inputs: move args.names }
+}
+
 // A renderer may fetch the rows itself. Check the source call on both
 // sides when the length test is the first use of the awaited binding.
-priv fn fetched_rows(t: Vec<Token>, c: Condition) -> Option<u64> {
+priv fn fetched_rows(t: Vec<Token>, c: Condition) -> Option<RowSource> {
     let pos = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
     let gap = t[pos].previous.to_u64()
     if gap == 0 || gap >= pos { return .None }
@@ -361,7 +389,7 @@ priv fn fetched_rows(t: Vec<Token>, c: Condition) -> Option<u64> {
     if word(t, open) != "(" || !paired(t, open) { return .None }
     let end = after_group(t, open)
     if !initializer_ends(t, value, end) { return .None }
-    .Some(exact_operation(t, value, end, ""))
+    .Some(row_source(t, value, open))
 }
 
 priv fn list_expression(t: Vec<Token>, start: u64, end: u64, seed: u64) -> Option<u64> {
@@ -381,7 +409,7 @@ priv fn list_setup(t: Vec<Token>, mut i: u64, end: u64) -> u64 {
         if returns_value(t, end - 2) && t[end - 1].text == t[i + 1].text { break }
         let next = after_statement(t, expression_end(t, value))
         if next >= end { break }
-        for k in i..next { seed = std.hash.wyhash(t[k].text, std.hash.wyhash("\u{0}", seed)) }
+        for k in i..next { seed = list_setup_token(t, k, seed) }
         i = next
     }
     seed
