@@ -343,8 +343,11 @@ and has no import check.
 
 For CI, use `jeny review --since <base-commit> --fail-on-findings --json`
 with a local base commit, or `jeny review before after --fail-on-findings --json`.
-Existing issues that stay unchanged do not fail this comparison. A changed
-condition can still require review even when every metric stays the same.
+Review exits 0 by default on a complete comparison. With `--fail-on-findings`,
+it exits 1 for selected findings and 0 when clean. Command errors such as
+a missing revision return 2. Existing issues that stay unchanged do not fail
+this comparison. A changed condition can still require review even when
+every metric stays the same.
 
 The terminal shows scan coverage separately from the quality verdict.
 `Analysis complete` means Jeny reported no scanner warnings for the selected

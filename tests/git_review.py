@@ -65,6 +65,19 @@ class GitReview(unittest.TestCase):
     def changes(data):
         return {entry["path"]: entry["status"] for entry in data["git"]["changes"]}
 
+    def test_fail_on_findings_uses_selected_results_and_preserves_errors(self):
+        path = self.write("fee.ts", "export function fee(n) { return n > 25; }")
+        self.commit()
+        args = ("--since", "main", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        path.write_text("export function fee(n) { return n >= 25; }")
+        default = self.review("--since", "main")
+        self.assertEqual([r["rule"] for r in default["findings"]], ["boundary-change"])
+        self.assertEqual(self.review(*args, code=1), default)
+        self.assertFalse(self.review(*args, "--rule", "threshold-change")["findings"])
+        self.assertFalse(self.review(*args, "--path", "other.ts")["findings"])
+        self.review("--since", "missing-ref", "--fail-on-findings", code=2)
+
     def test_initial_commit_and_clean_tree(self):
         self.assertFalse(self.changes(self.review("--fail-on-findings")))
         self.review("--last", code=2)

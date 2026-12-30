@@ -543,8 +543,10 @@ whether its primary path changed, even with `--all-files`. `--rule` and
 
 Use `--explain` to list added, modified and deleted source paths. The final
 file count covers the entire analyzed newer snapshot. `--functions` includes
-its measurements. `--fail-on-findings` exits 1 for static findings. An added
-file, a deletion, an unmatched function or an AI note alone does not fail it.
+its measurements. A completed review exits 0 by default, even with findings.
+Add `--fail-on-findings` to exit 1 if any static findings remain after scope
+and filters, or 0 if none remain. An unmatched function alone does not fail
+this check. Command errors and incomplete comparisons return 2 either way.
 
 ```sh
 jeny review --since main --explain
