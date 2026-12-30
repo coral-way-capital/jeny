@@ -155,9 +155,13 @@ priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
             end += 1
         } else { break }
     }
+    call.negated = negated_call(t, start, end)
+    if saved_spread(t, start, end) is .Some(use_at) {
+        start = use_at
+        end = start + 1
+    }
     call.spread_into = spread_destination(t, start, end)
     call.return_tail = spread_tail(t, start, end)
-    call.negated = negated_call(t, start, end)
 }
 
 // On repeated calls only positions with the same value path are

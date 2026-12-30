@@ -693,11 +693,48 @@ async function section(rows, fields) {
         path.write_text(moved.replace('const lines = ["Page"];\n  lines.push(...(await section(rows, fields)));',
                                       'const lines = ["Page", ...(await section(rows, fields))];'))
         self.assertEqual(self.review(*args)["findings"], [])
+        saved = moved.replace("lines.push(...(await section(rows, fields)));",
+                              "const part = await section(rows, fields);\n  lines.push(...part);")
+        path.write_text(saved)
+        self.assertEqual(self.review(*args)["findings"], [])
         for edit in (moved.replace("return []", 'return ["extra"]'),
+                     saved.replace("return []", 'return ["extra"]'), saved.replace("...part", "part"),
+                     saved.replace("lines.push(...part);", "part.push('extra'); lines.push(...part);"),
                      moved.replace("...(await", "(await"), moved.replace("await ", ""),
                      moved.replace("format(", "other("), moved.replace("...(await", "...decorate(await")):
             path.write_text(edit)
             self.assertEqual(len(self.review(*args, code=1)["findings"]), 2)
+
+    def test_awaited_renderer_with_a_fixed_suffix_keeps_exactly_the_completion_line(self):
+        path = self.write("show.ts", """export async function show(rows) {
+  const lines = [];
+  if (rows.length > 0) { lines.push(format(rows)); }
+  lines.push("End");
+  return lines;
+}""")
+        self.commit()
+        args = ("--rule=boundary-change", "--fail-on-findings")
+        for expression in ('return [...(await section(rows)), "End"];',
+                           'const lines = [...(await section(rows)), "End"]; return lines;',
+                           'const lines = await section(rows); lines.push("End"); return lines;',
+                           'const lines = []; lines.push(...(await section(rows))); lines.push("End"); return lines;',
+                           'const lines = []; lines.push(...(await section(rows)), "End"); return lines;'):
+            moved = """export async function show(rows) { %s }
+async function section(rows) {
+  if (rows.length === 0) return [];
+  return [format(rows)];
+}""" % expression
+            path.write_text(moved)
+            self.assertFalse(self.review(*args)["findings"])
+            for edit in (moved.replace('"End"', '"extra", "End"'), moved.replace('"End"', "")):
+                path.write_text(edit)
+                row, = self.review(*args, code=1)["findings"]
+                self.assertIn("appended", row["reason"])
+            path.write_text(moved.replace("return []", 'return ["extra"]'))
+            self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
+            if "...(" in moved:
+                path.write_text(moved.replace("...(", "("))
+                self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
 
     def test_extracted_renderer_keeps_lines_from_the_same_loop(self):
         path = self.write("table.ts", """export function table(rows, fields) {

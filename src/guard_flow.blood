@@ -89,7 +89,9 @@ priv fn inverted_flow(a: Condition, b: Condition) -> bool {
     if a.flow.inverse == b.flow.inverse { return false }
     if a.flow.work.is_some() && a.flow.work == b.flow.work { return true }
     if a.flow.list != b.flow.list { return false }
-    if a.flow.return_tail.is_some() && a.flow.return_tail == b.flow.return_tail { return true }
+    if a.flow.return_tail.is_some() && b.flow.return_tail.is_some() {
+        return a.flow.return_tail == b.flow.return_tail
+    }
     !a.flow.action.is_empty() && a.flow.action == b.flow.action
 }
 
@@ -100,8 +102,13 @@ priv fn changed_empty_output(a: Condition, b: Condition) -> bool {
     holds(a, 0) == a.flow.inverse && holds(b, 0)
 }
 
+priv fn changed_list_tail(a: GuardFlow, b: GuardFlow) -> bool {
+    a.inverse != b.inverse && a.list.is_some() && a.list == b.list &&
+        a.return_tail.is_some() && b.return_tail.is_some() && a.return_tail != b.return_tail
+}
+
 priv fn same_boundary(a: Condition, b: Condition) -> bool {
-    if a.value != b.value || changed_empty_output(a, b) { return false }
+    if a.value != b.value || changed_empty_output(a, b) || changed_list_tail(a.flow, b.flow) { return false }
     if b.negated_at != 0 { return !changed_combination(a, b) && a.operator == complementary_operator(b.operator) }
     if !inverted_flow(a, b) { return a.operator == b.operator }
     same_inverted_boundary(a, b)
@@ -145,14 +152,61 @@ priv fn spread_destination(t: Vec<Token>, i: u64, limit: u64) -> str {
     t[name].text.clone()
 }
 
+// A temporary list is safe to follow when the next statement immediately
+// spreads the binding. A mutation, intervening call or conversion stops it.
+priv fn saved_spread(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+    if before(t, start) != "=" { return .None }
+    let next = after_statement(t, end)
+    let use_at = next + 3
+    if list_push(t, next) { use_at = next + 5 }
+    else if !returns_value(t, next) || word(t, next + 1) != "[" { return .None }
+    if use_at >= t.len() || before(t, use_at) != "..." { return .None }
+    let .Some(name) = constant_function(t, start - 1) else { return .None }
+    if t[use_at].previous.to_u64() != use_at - name { return .None }
+    .Some(use_at)
+}
+
+// Follow only consecutive pushes and a direct return of the fresh list.
+priv fn appended_tail(t: Vec<Token>, start: u64, name: str, seed: u64) -> Option<u64> {
+    let next = start
+    let digest = seed
+    while word(t, next) == name && list_push(t, next) {
+        digest = list_elements(t, next + 3, digest)
+        next = after_statement(t, after_group(t, next + 3))
+    }
+    if !returns_value(t, next) || t[next + 1].text != name { return .None }
+    if word(t, next + 2) != ";" && word(t, next + 2) != "}" { return .None }
+    .Some(digest)
+}
+
+priv fn returned_spread(t: Vec<Token>, open: u64, suffix: u64) -> Option<u64> {
+    let end = after_group(t, open)
+    if t[open].text == "[" {
+        if before(t, open) == "=" {
+            let .Some(id) = constant_function(t, open - 1) else { return .None }
+            return appended_tail(t, after_statement(t, end), t[id].text, suffix)
+        }
+        if !returns_value(t, open - 1) { return .None }
+        if word(t, end) != ";" && word(t, end) != "}" { return .None }
+        return .Some(suffix)
+    }
+    if open < 3 || !list_push(t, open - 3) { return .None }
+    let name = t[open - 3].text
+    if !empty_receiver(t, open - 3, name) { return .None }
+    appended_tail(t, after_statement(t, end), name, suffix)
+}
+
 // A returned array can append a fixed suffix after the extracted list.
 priv fn spread_tail(t: Vec<Token>, i: u64, end: u64) -> Option<u64> {
-    if i < 3 || before(t, i) != "..." || t[i - 2].text != "[" { return .None }
-    if !returns_value(t, i - 3) { return .None }
+    if before(t, i) == "=" {
+        let .Some(name) = constant_function(t, i - 1) else { return .None }
+        return appended_tail(t, after_statement(t, end), t[name].text, 0)
+    }
+    if i < 3 || before(t, i) != "..." || !paired(t, i - 2) { return .None }
     let close = t[i - 2].mate
-    if end == close { return .Some(0) }
+    if end == close { return returned_spread(t, i - 2, 0) }
     if word(t, end) != "," || end >= close { return .None }
-    .Some(element_tokens(t, end + 1, close, 0))
+    returned_spread(t, i - 2, element_tokens(t, end + 1, close, 0))
 }
 
 priv fn after_statement(t: Vec<Token>, end: u64) -> u64 {
