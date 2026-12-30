@@ -341,6 +341,68 @@ function decide(status: Status, pending: boolean) {
                      source + "decide(other, false);", source + "register(decide);"):
             self.assertNotIn("confidence", self.signal_report(code))
 
+    def test_failure_flag_after_earlier_consumer_exits(self):
+        source = """function read() { return { failed: attempt() }; }
+export function route(blocked) { return decide(read(), blocked); }
+function decide(status, blocked) {
+  if (blocked) return "review";
+  if (status.failed) return "review";
+  return "verified";
+}
+"""
+        for code in (source, source.replace('return "review";', '{ return "review"; }'),
+                     source.replace('if (blocked)', 'if (paused) return "review"; if (blocked)'),
+                     source.replace('if (status.failed) return "review";\n  return',
+                                    'return status.failed ? "review" :')):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 10)
+            self.assertIn("decide", evidence["detail"])
+        for code in (source.replace('"review"', '"verified"', 1),
+                     source.replace('if (blocked)', 'if (paused) return "verified"; if (blocked)'),
+                     source.replace("status.failed)", "!status.failed)"),
+                     source.replace("if (blocked)", "if (blocked) throw err; if (blocked)"),
+                     source + "read();"):
+            self.assertNotIn("confidence", self.signal_report(code))
+
+        direct = """function read() { return { failed: attempt() }; }
+export function route(blocked) {
+  const status = read();
+  if (blocked) return "review";
+  if (status.failed) return "review";
+  return "verified";
+}"""
+        self.assertEqual(self.signal_report(direct)["confidence"], "low")
+        self.assertNotIn("confidence", self.signal_report(direct.replace('"review"', '"verified"', 1)))
+
+    def test_failure_flag_through_one_conditional_forwarding_path(self):
+        source = """function read() { return { failed: attempt() }; }
+function dispatch(blocked) { %s }
+function decide(status) {
+  if (status.failed) return "review";
+  return "verified";
+}
+export function route(blocked) { return decide(dispatch(blocked)); }
+"""
+        for body in ("if (blocked) return { failed: true }; return read();",
+                     "if (!blocked) { return read(); } else { return false; }",
+                     "return blocked ? { failed: true } : read();",
+                     "if (blocked) return null; return (read());"):
+            row = self.signal_report(source % body)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 9)
+            for name in ("dispatch", "decide"):
+                self.assertIn(name, evidence["detail"])
+        for body in ("if (blocked) return cached; return read();",
+                     "if (blocked) return null; return change(read());",
+                     "if (blocked) return null; const r = read(); r.failed = false; return r;"):
+            self.assertNotIn("confidence", self.signal_report(source % body))
+        forwarded = source % "if (blocked) return false; return read();"
+        for extra in ("read();", "dispatch(false);", "register(dispatch);"):
+            self.assertNotIn("confidence", self.signal_report(forwarded + extra))
+
     def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
         source = """async function run() { return { failed: attempt(), id: 1 }; }
 export async function route() {
