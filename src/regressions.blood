@@ -98,7 +98,7 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
     let old = finding_keys(a, matches, false)
     let new = finding_keys(b, matches, true)
     let order = comparison_order(b, scope)
-    let skips = pair_catches(a.facts.review, b.facts.review, order, old, mut new)
+    let skips = pair_catches(a.facts.review, b.facts.review, order, old, mut new, matches)
     compare_inline_skips(mut out, skips)
     let windows = remaining_windows(a.facts.review, b.facts.review)
     let previous = prior_findings(old)

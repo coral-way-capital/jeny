@@ -746,6 +746,52 @@ export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""
         rows = [r for r in self.review()["findings"] if r["rule"] == "new-silent-failure"]
         self.assertEqual([r["location"]["line"] for r in rows], [2])
 
+    def test_moved_handler_keeps_its_catch_before_an_identical_new_attempt(self):
+        old = """export async function apply(key) {
+  try { await store.write(key); } catch {}
+  await store.read(key).catch(() => null);
+}"""
+        moved = old.replace("key", "id")
+        added = old.replace("function apply", "function retry")
+        self.write("before/source.ts", old)
+        after = self.write("after/actions.ts", moved)
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for version in (added + "\n" + moved, moved + "\n" + added, added + "\n" + old):
+            after.write_text(version)
+            rows = self.review(*args, code=1)["findings"]
+            self.assertEqual([r["symbol"] for r in rows], ["retry", "retry"])
+        for version in (moved.replace("store.write", "store.erase"), moved.replace("=> null", "=> false"),
+                        moved.replace("catch {}", "catch {}\n  try { await store.write(id); } catch {}")):
+            after.write_text(version)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], "apply")
+
+    def test_moved_named_handler_can_leave_a_followup_outside_its_catch(self):
+        before = """export function actions() {
+  const commit = async (entry) => {
+    try { await store.write(entry); refresh(); } catch {}
+  };
+  return commit;
+}"""
+        moved = """export function actions() {
+  setup();
+  const commit = async (record) => {
+    try { await store.write(record); } catch {}
+    refresh();
+  };
+  return commit;
+}"""
+        self.write("before/source.ts", before)
+        after = self.write("after/actions.ts", moved)
+        args = ("before", "after", "--rule=new-silent-failure", "--fail-on-findings")
+        self.assertFalse(self.review(*args)["findings"])
+        for change in (moved.replace("write(", "remove("), moved.replace("; } catch", "; archive(); } catch"),
+                       moved.replace("catch {}", "catch { return false; }")):
+            after.write_text(change)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["symbol"], "commit")
+
     def test_moved_try_and_promise_catches_keep_their_fallback_and_operation(self):
         self.write("route.ts", """export async function run(input) {
   await fetch(input.url).catch(() => {});

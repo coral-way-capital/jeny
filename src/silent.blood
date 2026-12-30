@@ -433,7 +433,10 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
         }
         if facts.command is .Review && is_web(lang) {
             let site = catch_identity(t, i, kind, scopes, locals)
-            facts.review.catches.insert(report.findings.len(), site)
+            if scope < scopes.len() && scopes[scope].name != "<anonymous>" {
+                site.owner = metric_name_id(path, t[scopes[scope].head].line, scopes[scope].name)
+            }
+            facts.review.catches.insert(report.findings.len(), move site)
         }
         report.findings.push(Finding {
             function: handler_name(scopes, scope),
