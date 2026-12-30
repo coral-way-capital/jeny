@@ -78,6 +78,28 @@ class GitReview(unittest.TestCase):
         self.assertFalse(self.review(*args, "--path", "other.ts")["findings"])
         self.review("--since", "missing-ref", "--fail-on-findings", code=2)
 
+    def test_health_uses_each_snapshots_allowlist(self):
+        self.write("read.ts", "export function read() { try { load() } catch { return null } }")
+        self.commit()
+        scan = json.loads(subprocess.check_output([JENY, "scan", "--json"], cwd=self.repo, env=self.env))
+        self.assertEqual(scan["health"]["other"]["count"], 1)
+        entry = {"rule": "silent-failure", "path": "read.ts", "symbol": "read"}
+        policy = self.write("jeny.json", json.dumps({"allowlist": [entry]}))
+        for flags in ((), ("--since", "main"), ("--staged",), ("--last",)):
+            if flags == ("--staged",):
+                self.git("add", "jeny.json")
+            if flags == ("--last",):
+                self.commit()
+                policy.write_text("{}")
+            report = self.review(*flags)
+            self.assertEqual(report["before_health"], scan["health"], flags)
+            self.assertEqual(report["before_score"], scan["score"])
+            self.assertEqual(report["score"], 100)
+            self.assertEqual(self.changes(report), {})
+        restored = self.review()
+        self.assertEqual(restored["before_score"], 100)
+        self.assertEqual(restored["health"], scan["health"])
+
     def test_unmatched_gate_only_checks_selected_changed_files(self):
         self.write("stable.ts", "function f() {} function f() {}")
         self.write("main.ts", "export function run() { return 1; }")

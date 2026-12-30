@@ -534,8 +534,10 @@ Jeny never stages the fix, updates a ref, changes branches or makes a commit.
   tests and duplicates across files. It reads Git blobs in memory, without
   creating a second checkout or persisting a snapshot. Files outside the
   supported languages and generated files follow the usual exclusions.
-  Patterns in either snapshot’s root `jeny.json`, `.jeny.json` or `.jenyignore` apply to both sides.
-  `--exclude` applies to both as well. Symlinks and submodule trees are skipped.
+  Ignore patterns in either snapshot’s root `jeny.json`, `.jeny.json` or
+  `.jenyignore` apply to both sides. `--exclude` applies to both as well.
+  Each health score uses the allowlist from its own snapshot.
+  Symlinks and submodule trees are skipped.
 - Changes are based on source contents. LF and CRLF compare equally in Git
   review. File mode changes alone do not count. Custom clean and smudge
   filters are not run, so locally transformed source can differ from its
