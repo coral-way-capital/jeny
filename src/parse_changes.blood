@@ -1,0 +1,95 @@
+namespace jeny
+
+// Recognize list elements that used to reach push even when parsing
+// succeeded with null. Do not cross a filter, conversion or reassignment.
+priv fn collected_json(t: Vec<Token>, site: ParseSite, first: u64, end: u64) -> bool {
+    if word(t, first) != "JSON" || site.parser != first + 2 { return false }
+    if first < 2 { return false }
+    if before(t, first) == "(" && t[first - 2].text == "push" { return word(t, end) == ")" }
+    if before(t, first) != "=" { return false }
+    let name = constant_function(t, first - 1) ?? first - 2
+    let next = after_statement(t, end)
+    if next == site.keyword - 1 { next = site.after }
+    pushes_value(t, next, t[name].text)
+}
+
+priv fn pushes_value(t: Vec<Token>, next: u64, name: str) -> bool {
+    let open = input_path_end(t, next, t.len())
+    if before(t, open) != "push" || word(t, open) != "(" { return false }
+    word(t, open + 1) == name && word(t, open + 2) == ")"
+}
+
+// Unlike normalized expression digests, call names distinguish two
+// callbacks passed as local parameters. Keep their order within the loop.
+priv fn parse_calls(t: Vec<Token>, start: u64, end: u64, parser: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in start..end {
+        if i == parser || !identifier_at(t, i) || reserved_method(t[i].text) { continue }
+        if t[i].text == "push" && before(t, i) == "." { continue }
+        let open = if word(t, i + 1) == "?." { i + 2 } else { i + 1 }
+        if word(t, open) == "(" { names.push(t[i].text.clone()) }
+    }
+    names
+}
+
+priv struct ParseChange {
+    before: Location,
+    expanded: bool,
+    added: str,
+    outside: str,
+    lost_null: bool,
+}
+
+priv struct ParseMatches {
+    changes: Map<u64, ParseChange> = Map.new(),
+    inline: Vec<Insight> = [],
+}
+
+priv fn changed_parse_call(from: ParseSkip, to: ParseSkip, leaving: bool) -> str {
+    for name in from.inside {
+        if to.inside.contains(name) { continue }
+        if leaving && (!to.outside.contains(name) || from.outside.contains(name)) { continue }
+        return name.clone()
+    }
+    ""
+}
+
+priv fn parse_change(old: ParseSkip, new: ParseSkip) -> ParseChange {
+    let added = changed_parse_call(new, old, false)
+    let outside = changed_parse_call(old, new, true)
+    let changed = (new.prefix != 0 && new.prefix != old.prefix) || (new.suffix != 0 && new.suffix != old.suffix)
+    let expanded = !added.is_empty() || (changed && outside.is_empty())
+    ParseChange {
+        before: old.location.clone(), expanded: expanded, added: move added, outside: move outside,
+        lost_null: old.collected && !new.inline && new.prefix == 0 && new.suffix == 0,
+    }
+}
+
+priv fn pair_parse_skips(a: ReviewIndex, b: ReviewIndex, mut used: Set<u64>, mut paired: Set<u64>) -> ParseMatches {
+    let matches = ParseMatches {}
+    for key in b.parse_skips.keys_view() {
+        let .Some(left) = a.parse_skips.get_view(key) else { continue }
+        let .Some(right) = b.parse_skips.get_view(key) else { continue }
+        if left.len() != 1 || right.len() != 1 { continue }
+        let old = left[0]
+        let new = right[0]
+        let change = parse_change(old, new)
+        if new.finding == std.u64.MAX {
+            if !change.added.is_empty() {
+                let row = Insight { rule: "new-silent-failure", location: new.location.clone(), reason: parse_expansion(change) }
+                cite(mut row, "before", old.location, "A parse failure already skipped this iteration.")
+                matches.inline.push(move row)
+            }
+            continue
+        }
+        if old.finding != std.u64.MAX { let _ = used.insert(old.finding) }
+        let _ = paired.insert(new.finding)
+        matches.changes.insert(new.finding, change)
+    }
+    matches
+}
+
+priv fn parse_expansion(skip: ParseChange) -> str {
+    let what = if skip.added.is_empty() { "other work" } else { "the call to ${skip.added}" }
+    "The caller still skips malformed input. The catch scope now includes ${what}. Errors there can also be swallowed."
+}

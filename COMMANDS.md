@@ -693,7 +693,12 @@ helper alone need not fail CI.
   block, so a setup call can move out of the block. If a parse failure
   previously led to `continue`, a local helper can return `null` and let
   the caller immediately skip the same iteration. Review checks the
-  parser, input and loop, and warns if the catch covers additional work.
+  parser, input and loop, and warns if the catch covers additional work,
+  even when the handler still uses `continue`. If a callback moves outside
+  the catch, `catch-scope-narrowed` reports that its errors can propagate.
+  When a list previously included the direct result of `JSON.parse`,
+  `valid-null-skipped` points out that the new skip drops a valid JSON
+  `null` along with malformed inputs.
   Scan still reports the fallback and cites the caller's branch.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a

@@ -56,9 +56,19 @@ priv fn compare_parse_scope(mut out: Outcome, skip: ParseChange, finding: Insigh
     let row = finding.clone()
     cite(mut row, "before", skip.before, "A parse failure already skipped this iteration.")
     if skip.expanded {
-        row.reason = "The caller still skips malformed input. The catch scope now includes other work that could fail silently."
+        row.reason = parse_expansion(skip)
         out.findings.push(move row)
         return
+    }
+    if skip.lost_null {
+        row.rule = "valid-null-skipped"
+        row.reason = "The caller still skips malformed input, but JSON.parse also returns null for valid JSON null. The caller now skips that list element."
+        out.findings.push(row.clone())
+    }
+    if !skip.outside.is_empty() {
+        row.rule = "catch-scope-narrowed"
+        row.reason = "The caller still skips malformed input. Errors from ${skip.outside} now escape the parse catch."
+        out.findings.push(row.clone())
     }
     for i in 0..out.unmatched.len() {
         let loc = out.unmatched[i].location
@@ -75,17 +85,22 @@ priv fn prior_findings(keys: Vec<str>) -> Map<str, Vec<u64>> {
     previous
 }
 
+priv fn compare_inline_skips(mut out: Outcome, skips: ParseMatches) {
+    for row in skips.inline { out.findings.push(row.clone()) }
+}
+
 priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: RevisionMatches, scope: ReviewScope) {
     let counts: Map<str, u64> = Map.new()
     let old = finding_keys(a, matches, false)
     let new = finding_keys(b, matches, true)
     let order = comparison_order(b, scope)
     let skips = pair_catches(a.facts.review, b.facts.review, order, old, mut new)
+    compare_inline_skips(mut out, skips)
     let windows = remaining_windows(a.facts.review, b.facts.review)
     let previous = prior_findings(old)
     for i in order {
         let f = b.report.findings[i]
-        if skips.get_view(i) is .Some(skip) {
+        if skips.changes.get_view(i) is .Some(skip) {
             compare_parse_scope(mut out, skip, new_finding(b.facts.review, f, scope))
             continue
         }

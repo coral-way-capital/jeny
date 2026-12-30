@@ -60,7 +60,7 @@ priv fn prior_catches(a: ReviewIndex, used: Set<u64>, by: CatchBy) -> Map<u64, V
 
 // The scan records sites by finding index, even for multiple catches on
 // one line. Reserve unchanged occurrences before matching extractions.
-priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>) -> Map<u64, ParseChange> {
+priv fn pair_catches(a: ReviewIndex, b: ReviewIndex, order: Vec<u64>, old: Vec<str>, mut new: Vec<str>) -> ParseMatches {
     let used: Set<u64> = Set.new()
     let paired: Set<u64> = Set.new()
     let skips = pair_parse_skips(a, b, mut used, mut paired)
@@ -89,6 +89,8 @@ priv struct ParseSite {
     keyword: u64,
     parser: u64,
     input: str,
+    inline: bool,
+    after: u64,
     location: Location,
     finding: u64,
 }
@@ -98,6 +100,10 @@ priv struct ParseSkip {
     finding: u64,
     prefix: u64,
     suffix: u64,
+    inline: bool,
+    collected: bool,
+    inside: Vec<str>,
+    outside: Vec<str> = [],
 }
 
 priv fn parser_call(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
@@ -117,18 +123,25 @@ priv fn parse_candidate(t: Vec<Token>, i: u64, lang: Language, command: Command,
 
 priv fn collect_parser(mut sites: Vec<ParseSite>, t: Vec<Token>, i: u64, kind: str, id: u64, path: str) {
     let open = if word(t, i + 1) == "(" { after_group(t, i + 1) } else { i + 1 }
-    if word(t, after_group(t, open)) == "finally" { return }
+    let after = after_group(t, open)
+    if word(t, after) == "finally" { return }
     let .Some(body) = catch_body(t, open) else { return }
-    if body.start + 1 != body.end { return }
-    let inline = word(t, open + 1) == "continue"
-    if !inline && (kind != "fallback null" || !returns_value(t, open + 1)) { return }
+    let continuing = word(t, open + 1) == "continue"
+    let inline = continuing || (kind == "empty handler" && loop_end(t, after))
+    if !parse_fallback(t, open, body, inline, kind) { return }
     let .Some(k) = parser_call(t, t[i - 1].mate + 1, i - 1) else { return }
     let input = argument_path(t, k + 2, t[k + 1].mate)
     if input.is_empty() { return }
     sites.push(ParseSite {
         keyword: i, parser: k, input: move input, location: at_line(path, t[i].line),
-        finding: if inline { std.u64.MAX } else { id },
+        finding: if continuing { std.u64.MAX } else { id }, inline: inline, after: after,
     })
+}
+
+priv fn parse_fallback(t: Vec<Token>, open: u64, body: HandlerBody, inline: bool, kind: str) -> bool {
+    if inline && kind == "empty handler" { return open + 1 == t[open].mate }
+    if body.start + 1 != body.end { return false }
+    inline || (kind == "fallback null" && returns_value(t, open + 1))
 }
 
 priv fn null_equality(t: Vec<Token>, i: u64) -> bool {
@@ -174,13 +187,13 @@ priv fn parse_caller(mut input: str, mut row: Finding, t: Vec<Token>, scopes: Ve
 
 // Keep the loop and caller in the comparison so another stream's skip
 // cannot account for a new fallback with the same parameter name.
-priv fn parse_loop(t: Vec<Token>, site: u64) -> Option<u64> {
+priv fn parse_loop(t: Vec<Token>, site: u64) -> Option<HandlerBody> {
     let i = site
     while i > 0 {
         i = previous_group(t, i - 1)
         if t[i].text != "{" || t[i].mate <= site || !loop_end(t, t[i].mate) { continue }
         let start = if before(t, i) == "do" { i - 1 } else { t[i - 1].mate - 1 }
-        return .Some(operation_tokens(t, start, i, 0))
+        return .Some(HandlerBody { start: start, end: i })
     }
     .None
 }
@@ -188,8 +201,17 @@ priv fn parse_loop(t: Vec<Token>, site: u64) -> Option<u64> {
 priv fn parse_result_start(t: Vec<Token>, start: u64, first: u64) -> u64 {
     if before(t, first) == "return" { return first - 1 }
     if first < start + 2 || before(t, first) != "=" || !identifier_at(t, first - 2) { return first }
-    let name = first - 2
+    let name = constant_function(t, first - 1) ?? first - 2
     if before(t, name) == "let" || before(t, name) == "const" { name - 1 } else { name }
+}
+
+priv fn parse_expression(t: Vec<Token>, first: u64, end: u64) -> HandlerBody {
+    let value = HandlerBody { start: first, end: end }
+    if word(t, end) == "as" && identifier_at(t, end + 1) { value.end += 2 }
+    if before(t, first) == "(" && before(t, first - 1) == "return" {
+        enclosing_parentheses(t, mut value.start, mut value.end)
+    }
+    value
 }
 
 // Ignore only the result binding and a direct return of the parsed value.
@@ -197,23 +219,26 @@ priv fn parse_result_start(t: Vec<Token>, start: u64, first: u64) -> u64 {
 priv fn protected_parse(t: Vec<Token>, site: ParseSite, first: u64, end: u64) -> ParseSkip {
     let start = t[site.keyword - 1].mate + 1
     let stop = site.keyword - 1
-    let left = parse_result_start(t, start, first)
-    let right = end
-    if word(t, right) == "as" && identifier_at(t, right + 1) { right += 2 }
+    let value = parse_expression(t, first, end)
+    let right = value.end
+    let left = parse_result_start(t, start, value.start)
     if before(t, stop) == ";" { stop -= 1 }
-    if left + 2 <= first && stop >= right + 2 && t[stop - 2].text == "return" && before(t, stop) == t[first - 2].text {
-        stop -= 2
+    if left + 2 <= first && stop >= right + 2 && t[stop - 2].text == "return" {
+        let name = constant_function(t, first - 1) ?? first - 2
+        if before(t, stop) == t[name].text { stop -= 2 }
     }
     ParseSkip {
         location: site.location.clone(), finding: site.finding,
         prefix: operation_digest(t, start, left), suffix: operation_digest(t, right, stop),
+        inline: site.inline, collected: site.inline && collected_json(t, site, first, right),
+        inside: parse_calls(t, start, stop, site.parser),
     }
 }
 
 priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, site: ParseSite) {
     let input = site.input.clone()
     let at = site.keyword
-    if site.finding != std.u64.MAX {
+    if !site.inline {
         let .Some(call) = parse_caller(mut input, mut rows[site.finding], t, scopes, calls, at) else { return }
         at = call
     }
@@ -221,33 +246,15 @@ priv fn record_parse_skip(mut rows: Vec<Finding>, mut facts: Facts, t: Vec<Token
     let cursor: u64 = 0
     let scope = handler_scope(scopes, mut cursor, at)
     let caller = handler_name(scopes, scope)
-    let .Some(header) = parse_loop(t, at) else { return }
+    let .Some(loop_body) = parse_loop(t, at) else { return }
+    let header = operation_tokens(t, loop_body.start, loop_body.end, 0)
     let path = snapshot_path(facts.review, site.location.path)
     let end = after_group(t, site.parser + 1)
     let first = operation_start(t, end)
     let parser = tokens_text(t, first, site.parser + 1)
     let key = "${path}\u{0}${caller}\u{0}${header}\u{0}${parser}\u{0}${input}"
-    facts.review.parse_skips.push_entry(move key, protected_parse(t, site, first, end))
-}
-
-priv struct ParseChange {
-    before: Location,
-    expanded: bool,
-}
-
-priv fn pair_parse_skips(a: ReviewIndex, b: ReviewIndex, mut used: Set<u64>, mut paired: Set<u64>) -> Map<u64, ParseChange> {
-    let matches: Map<u64, ParseChange> = Map.new()
-    for key in b.parse_skips.keys_view() {
-        let .Some(left) = a.parse_skips.get_view(key) else { continue }
-        let .Some(right) = b.parse_skips.get_view(key) else { continue }
-        if left.len() != 1 || right.len() != 1 { continue }
-        let old = left[0]
-        let new = right[0]
-        if new.finding == std.u64.MAX { continue }
-        if old.finding != std.u64.MAX { let _ = used.insert(old.finding) }
-        let _ = paired.insert(new.finding)
-        let expanded = (new.prefix != 0 && new.prefix != old.prefix) || (new.suffix != 0 && new.suffix != old.suffix)
-        matches.insert(new.finding, ParseChange { before: old.location.clone(), expanded: expanded })
-    }
-    matches
+    let skip = protected_parse(t, site, first, end)
+    let next = if site.inline { site.after } else { after_group(t, at + 1) }
+    skip.outside = parse_calls(t, next, t[loop_body.end].mate, site.parser)
+    facts.review.parse_skips.push_entry(move key, move skip)
 }

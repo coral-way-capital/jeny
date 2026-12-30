@@ -464,6 +464,112 @@ export function read(lines) {
             path.write_text(source)
             self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
 
+    def test_parse_catch_expansion_reports_the_newly_protected_transform(self):
+        loop = """export function read(lines, transform) {
+  const result = [];
+  for (const line of lines) {
+    %s
+  }
+  return result;
+}"""
+        original = """let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    result.push(transform(value));"""
+        path = self.write("rows.ts", loop % original)
+        self.commit()
+        helper = """function decode(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+"""
+        caller = loop % """const value = decode(line);
+    if (value === null) continue;
+    result.push(transform(value));"""
+        gate = ("--fail-on-findings",)
+        path.write_text(helper + caller)
+        self.assertFalse(self.review(*gate)["findings"])
+        for work in ("return transform(JSON.parse(text));",
+                     "const parsed = JSON.parse(text); return transform(parsed);"):
+            path.write_text(helper.replace("return JSON.parse(text);", work).replace("decode(text)", "decode(text, transform)") +
+                            caller.replace("decode(line)", "decode(line, transform)").replace("push(transform(value))", "push(value)"))
+            row, = self.review(*gate, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("scope", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        # A bare continue still swallows a newly protected call even though
+        # scan has no sentinel fallback to report.
+        path.write_text(loop % original.replace("= JSON.parse(line)", "= transform(JSON.parse(line))")
+                        .replace("push(transform(value))", "push(value)"))
+        row, = self.review(*gate, code=1)["findings"]
+        self.assertEqual(row["rule"], "new-silent-failure")
+        self.assertIn("transform", row["reason"])
+
+    def test_parse_null_sentinel_drops_a_valid_list_element(self):
+        loop = """export function read(lines) {
+  const items = [];
+  for (const line of lines) {
+    %s
+  }
+  return items;
+}"""
+        moved = """function parseLine(input) {
+  try { return JSON.parse(input); } catch { return null; }
+}
+""" + loop % """const item = parseLine(line);
+    if (item === null) continue;
+    items.push(item);"""
+        self.write("after/list.ts", moved)
+        args = ("before", "after", "--fail-on-findings")
+        for original in ("try { items.push(JSON.parse(line)); } catch { continue; }",
+                         "try { const value = JSON.parse(line); items.push(value); } catch { continue; }",
+                         "try { const value: unknown = JSON.parse(line); items.push(value); } catch {}",
+                         "let value; try { value = JSON.parse(line); } catch { continue; } items.push(value);"):
+            self.write("before/list.ts", loop % original)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped")
+            self.assertIn("valid JSON null", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        self.write("before/list.ts", loop % original.replace("items.push", "if (value === null) continue; items.push"))
+        self.assertFalse(self.review(*args)["findings"])
+        self.write("before/list.ts", (loop % original).replace("JSON.parse", "codec.parse"))
+        self.write("after/list.ts", moved.replace("JSON.parse", "codec.parse"))
+        self.assertFalse(self.review(*args)["findings"])
+        self.write("before/list.ts", moved)
+        self.write("after/list.ts", moved.replace("parseLine", "decode"))
+        self.assertFalse(self.review(*args)["findings"])
+
+    def test_skipped_malformed_event_and_callback_leaving_the_catch_are_separate(self):
+        loop = """export function read(lines, onEvent) {
+  for (const line of lines) {
+    const raw = line.trim();
+    %s
+  }
+}"""
+        helper = """function decode(input) {
+  try { return JSON.parse(input); } catch { return null; }
+}
+"""
+        moved = helper + loop % """const event = decode(raw);
+    if (event === null) continue;
+    onEvent(event);"""
+        self.write("after/read.ts", moved)
+        args = ("before", "after", "--fail-on-findings")
+        for handler in ("continue;", "/* skip malformed input */"):
+            original = loop % ("try { const event = JSON.parse(raw); onEvent(event); } catch { " + handler + " }")
+            self.write("before/read.ts", original)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "catch-scope-narrowed")
+            self.assertIn("onEvent", row["reason"])
+            self.assertIn("malformed", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+            self.assertFalse(self.review(*args, "--rule", "new-silent-failure")["findings"])
+        self.write("after/read.ts", moved.replace("return JSON.parse(input)", "return convert(JSON.parse(input))"))
+        row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
+        self.assertIn("convert", row["reason"])
+        self.write("after/read.ts", moved)
+        self.write("before/read.ts", original.replace("/* skip malformed input */", "throw error;"))
+        row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
+        self.assertIn("fallback null", row["reason"])
+
     def test_moved_parse_keeps_or_narrows_the_protected_operations(self):
         path = self.write("process.ts", """export async function process(lines) {
   for (const line of lines) {
