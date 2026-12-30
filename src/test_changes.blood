@@ -6,6 +6,7 @@ priv struct TestCase {
     skipped: bool,
     count: u64 = 0,
     calls: Vec<str> = [],
+    unresolved: Vec<Location> = [],
     helpers: Vec<Location> = [],
     checks: Map<str, Vec<Expectation>> = Map.new(),
 }
@@ -37,7 +38,7 @@ priv fn record_check(mut item: TestCase, t: Vec<Token>, i: u64) {
     item.checks.push_entry(move name, move check)
 }
 
-priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disabled: bool, locals: LocalFunctions) -> TestCase {
+priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disabled: bool, locals: TestLocals) -> TestCase {
     let item = TestCase {
         title: quoted_text(span.title) ?? span.title.clone(),
         skipped: span.skipped || disabled, location: at_line(path, t[span.first].line),
@@ -49,13 +50,13 @@ priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disa
 }
 
 // Pair a unique test title even when the case moved to a different file.
-priv fn collect_cases(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
+priv fn collect_cases(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
     let regions = test_regions(t, lang)
-    let locals = LocalFunctions {}
+    let locals = TestLocals {}
     if is_web(lang) {
         let _ = index.test_helpers.files.insert_str_view(path)
         if regions.is_empty() && !assertion_file(path, t, lang) { return }
-        locals = local_functions(t, scopes)
+        locals = test_locals(t, scopes, spans, lang)
         collect_test_helpers(mut index.test_helpers, path, t, lang, scopes, locals)
     }
     let disabled_until: u64 = 0
@@ -91,10 +92,23 @@ priv fn compare_matchers(mut out: Outcome, old: TestCase, new: TestCase) {
     }
 }
 
+priv fn unresolved_callbacks(mut out: Outcome, item: TestCase) {
+    if item.unresolved.is_empty() { return }
+    let row = Insight {
+        rule: "unresolved-callback", location: item.unresolved[0].clone(), symbol: item.title.clone(),
+        reason: "Could not identify a unique returned function. The assertion count excludes these calls.",
+    }
+    for loc in item.unresolved { cite(mut row, "unresolved call", loc, "Check the returned callback.") }
+    out.uncertain.push(move row)
+}
+
 priv fn compare_case(mut out: Outcome, a: TestCase, b: TestCase, scope: ReviewScope) {
     if a.skipped { return }
-    if !b.skipped { compare_matchers(mut out, a, b) }
-    if !b.skipped && a.count <= b.count { return }
+    if !b.skipped {
+        compare_matchers(mut out, a, b)
+        if a.count <= b.count { return }
+        unresolved_callbacks(mut out, b)
+    }
     let row = Insight {
         rule: if b.skipped { "test-skipped" } else { "fewer-assertions" },
         location: b.location.clone(), symbol: b.title.clone(),

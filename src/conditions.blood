@@ -119,11 +119,120 @@ priv fn threshold_number(t: Vec<Token>, k: u64, negative: bool) -> Option<i64> {
     .Some(if negative { -n } else { n })
 }
 
-priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
-    let negative = i >= 2 && t[i - 2].text == "-"
-    let start = if negative { i - 2 } else { i - 1 }
+priv fn initializer_ends(t: Vec<Token>, start: u64, end: u64) -> bool {
+    end == t.len() || word(t, end) == ";" || word(t, end) == "}" || new_expression(t, start, end)
+}
+
+// Only a complete integer initializer is a known threshold. Never evaluate
+// expressions or look outside this file for a value.
+priv fn integer_initializer(t: Vec<Token>, start: u64) -> Option<u64> {
+    let first = start
+    while word(t, first) == "(" { first += 1 }
+    let k = if word(t, first) == "-" { first + 1 } else { first }
+    if threshold_number(t, k, false).is_none() { return .None }
+    let end = k + 1
+    enclosing_parentheses(t, mut first, mut end)
+    if first != start { return .None }
+    if word(t, end) == "as" && word(t, end + 1) == "const" { end += 2 }
+    if word(t, end) != "," && !initializer_ends(t, k, end) { return .None }
+    .Some(k)
+}
+
+priv fn numeric_initializer(t: Vec<Token>, name: u64) -> Option<u64> {
+    let eq = name + 1
+    if word(t, eq) == ":" && word(t, eq + 1) == "number" { eq += 2 }
+    if word(t, eq) != "=" { return .None }
+    integer_initializer(t, eq + 1)
+}
+
+priv fn module_constants(t: Vec<Token>, lang: Language) -> Map<str, u64> {
+    let constants: Map<str, u64> = Map.new()
+    if !is_web(lang) { return constants }
+    let i: u64 = 0
+    while i < t.len() {
+        if constant_at(t, i + 1) && numeric_initializer(t, i + 1).is_some() {
+            index_position(mut constants, t[i + 1].text, i + 1)
+        }
+        i = after_group(t, i)
+    }
+    constants
+}
+
+// Simple bindings have declaration links. Track the scopes of unpacked
+// parameters, catch names and unpacked variables separately.
+priv fn parameter_patterns(t: Vec<Token>, scopes: Vec<Scope>) -> Map<u64, u64> {
+    let ends: Map<u64, u64> = Map.new()
+    for s in scopes {
+        if !paired(t, s.params_at) { continue }
+        let stop = t[s.params_at].mate
+        let i = s.params_at + 1
+        while i < stop {
+            if paired(t, i) { ends.insert(i, s.limit) }
+            i = field_end(t, i, stop) + 1
+        }
+    }
+    ends
+}
+
+priv fn exclude_written(mut constants: Map<str, u64>, t: Vec<Token>, i: u64) {
+    if !constants.contains_str(t[i].text) || !named_reference(t, i) || constant_at(t, i) { return }
+    if updating(word(t, i + 1)) || before(t, i) == "++" || before(t, i) == "--" {
+        constants.insert_str_view(t[i].text, std.u64.MAX)
+    }
+}
+
+priv fn binding_patterns(t: Vec<Token>, scopes: Vec<Scope>, mut constants: Map<str, u64>) -> Map<u64, u64> {
+    let ends = parameter_patterns(t, scopes)
+    let blocks: Vec<u64> = [t.len()]
+    for i in 0..t.len() {
+        if i == blocks[blocks.len() - 1] { let _ = blocks.pop() ?? 0 }
+        if t[i].text == "{" && paired(t, i) { blocks.push(t[i].mate) }
+        exclude_written(mut constants, t, i)
+        if !paired(t, i + 1) { continue }
+        match t[i].text {
+            "const" | "let" | "var" => ends.insert(i + 1, blocks[blocks.len() - 1]),
+            "catch" if before(t, i) == "}" => ends.insert(i + 1, after_group(t, after_group(t, i + 1))),
+            _ => {},
+        }
+    }
+    ends
+}
+
+priv fn hide_pattern(mut hidden: Map<str, u64>, t: Vec<Token>, start: u64, end: u64) {
+    for i in start + 1..t[start].mate {
+        if !identifier_at(t, i) || (t[start].text != "(" && word(t, i + 1) == ":") { continue }
+        let until = std.num.max(hidden.get_str(t[i].text) ?? 0, end)
+        hidden.insert_str_view(t[i].text, until)
+    }
+}
+
+priv fn threshold_reference(t: Vec<Token>, i: u64, decl: u64, spans: Vec<BindingSpan>, hidden: Map<str, u64>) -> bool {
+    if decl >= t.len() || spans[decl].assigned || i < (hidden.get_str(t[i].text) ?? 0) { return false }
+    // Exported names and forward references have no local binding link.
+    spans[i].declaration == decl || named_reference(t, i)
+}
+
+priv fn module_numbers(t: Vec<Token>, lang: Language, spans: Vec<BindingSpan>, scopes: Vec<Scope>) -> Map<u64, u64> {
+    let numbers: Map<u64, u64> = Map.new()
+    let constants = module_constants(t, lang)
+    if constants.is_empty() { return numbers }
+    let patterns = binding_patterns(t, scopes, mut constants)
+    let hidden: Map<str, u64> = Map.new()
+    for i in 0..t.len() {
+        if (try patterns.get(i)) is .Ok(end) { hide_pattern(mut hidden, t, i, end) }
+        if !comparison(before(t, i)) && !comparison(word(t, i + 1)) { continue }
+        let .Ok(decl) = try constants.get_str(t[i].text) else { continue }
+        if !threshold_reference(t, i, decl, spans, hidden) { continue }
+        if numeric_initializer(t, decl) is .Some(k) { numbers.insert(i, k) }
+    }
+    numbers
+}
+
+priv fn literal_first(t: Vec<Token>, i: u64, literal: u64) -> Option<Condition> {
+    let negative = before(t, literal) == "-"
+    let start = if negative && literal == i - 1 { i - 2 } else { i - 1 }
     if !left_boundary(before(t, start)) || !identifier_at(t, i + 1) { return .None }
-    let .Some(value) = threshold_number(t, i - 1, negative) else { return .None }
+    let .Some(value) = threshold_number(t, literal, negative) else { return .None }
     let name = t[i + 1].text.clone()
     let end = i + 2
     while word(t, end) == "." && identifier_at(t, end + 1) {
@@ -134,22 +243,25 @@ priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
     .Some(Condition {
         operand: move name, operator: reverse_comparison(t[i].text), value: value,
         start: start, end: end,
-        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[i - 1].text.clone(),
+        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[literal].text.clone(),
     })
 }
 
-priv fn simple_condition(t: Vec<Token>, i: u64) -> Option<Condition> {
-    if i > 0 && t[i - 1].kind is .Literal { return literal_first(t, i) }
+priv fn simple_condition(t: Vec<Token>, i: u64, numbers: Map<u64, u64> = Map.new()) -> Option<Condition> {
+    if i > 0 && identifier_at(t, i + 1) {
+        let left = numbers.get(i - 1) ?? i - 1
+        if t[left].kind is .Literal { return literal_first(t, i, left) }
+    }
     let .Some(name) = comparison_name(t, i) else { return .None }
-    let negative = word(t, i + 1) == "-"
-    let k = if negative { i + 2 } else { i + 1 }
-    let .Some(value) = threshold_number(t, k, negative) else { return .None }
+    let k = if word(t, i + 1) == "-" { i + 2 } else { i + 1 }
+    let literal = numbers.get(i + 1) ?? k
+    let .Some(value) = threshold_number(t, literal, before(t, literal) == "-") else { return .None }
     if !right_boundary(word(t, k + 1)) { return .None }
     let start = operand_start(t, i)
     .Some(Condition {
         operand: name.clone(), operator: t[i].text.clone(), value: value,
         start: start, end: k + 1,
-        line: t[i].line, early: exits_early(t, k + 1), literal: t[k].text.clone(),
+        line: t[i].line, early: exits_early(t, k + 1), literal: t[literal].text.clone(),
     })
 }
 
@@ -236,8 +348,9 @@ priv fn comparison_subject(mut left: Condition, mut right: Condition) -> str {
         return "the caller's condition after negating the validator"
     }
     if !inverted_flow(left, right) { return "the comparison" }
-    if left.flow.inverse { left.operator = complementary_operator(left.operator) }
-    if right.flow.inverse { right.operator = complementary_operator(right.operator) }
+    if follows_exit(left.flow, right.flow) || !right.flow.inverse {
+        left.operator = complementary_operator(left.operator)
+    } else { right.operator = complementary_operator(right.operator) }
     "the condition for the guarded result"
 }
 
@@ -276,7 +389,7 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     row
 }
 
-priv fn index_condition(mut ids: Map<str, u64>, key: str, i: u64) {
+priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
     if ids.contains(key) { ids.insert(key.clone(), std.u64.MAX) }
     else { ids.insert(key.clone(), i) }
 }
@@ -285,16 +398,15 @@ priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
         let c = entries[i]
-        let operand = if c.alias.is_empty() { c.operand.clone() } else { c.alias.clone() }
-        index_condition(mut ids, operand, i)
-        index_condition(mut ids, "${operand}\u{0}${c.value}", i)
+        index_position(mut ids, c.alias, i)
+        index_position(mut ids, "${c.alias}\u{0}${c.value}", i)
     }
     ids
 }
 
 priv fn counterpart(a: Condition, old: Map<str, u64>, new: Map<str, u64>) -> Option<u64> {
-    let key = "${a.operand}\u{0}${a.value}"
-    if !new.contains(key) { key = a.operand.clone() }
+    let key = "${a.alias}\u{0}${a.value}"
+    if !new.contains(key) { key = a.alias.clone() }
     if (old.get_str(key) ?? std.u64.MAX) == std.u64.MAX { return .None }
     let k = new.get_str(key) ?? std.u64.MAX
     if k == std.u64.MAX { return .None }
@@ -313,10 +425,11 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
 
 priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, names: Map<str, str>) {
     if old.conditions.is_empty() { return }
+    let sources = mapped_conditions(old, prior_inputs(old, old))
     let targets = condition_targets(old, new, right, helpers, names)
-    let previous = condition_index(old.conditions)
+    let previous = condition_index(sources)
     let current = condition_index(targets)
-    for a in old.conditions {
+    for a in sources {
         if counterpart(a, previous, current) is .Some(i) {
             let b = targets[i]
             if same_boundary(a, b) { continue }
@@ -325,7 +438,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
             } else {
                 out.findings.push(changed_condition(old, new, a, b))
             }
-        } else if a.early && !current.contains(a.operand) {
+        } else if a.early && !current.contains(a.alias) {
             out.findings.push(removed_guard(old, new, a))
         }
     }

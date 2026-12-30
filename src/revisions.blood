@@ -6,6 +6,7 @@ priv struct ReviewIndex {
     identities: Map<str, str> = Map.new(),
     lines: Map<str, Vec<CodeLine>> = Map.new(),
     catches: Map<u64, CatchIdentity> = Map.new(),
+    parse_skips: Map<str, Vec<ParseSkip>> = Map.new(),
     copies: Vec<CopyContent> = [],
     test_helpers: TestHelpers = TestHelpers {},
     cases: Map<str, Vec<TestCase>> = Map.new(),
@@ -158,7 +159,7 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
     name
 }
 
-priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool) {
+priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool, numbers: Map<u64, u64>) {
     if !global { body_token(mut rev, t, i) }
     if !global && is_web(rev.family) && t[i].text == "if" {
         list_guard(mut rev.conditions, t, i, limit)
@@ -166,9 +167,9 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     if !comparison(t[i].text) { return }
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
-    let .Some(c) = simple_condition(t, i) else { return }
+    let .Some(c) = simple_condition(t, i, numbers) else { return }
     let row = c.clone()
-    row.flow = guard_flow(t, row.start, row.end, if is_web(rev.family) { limit } else { 0 })
+    row.flow = guard_flow(t, row, if is_web(rev.family) { limit } else { 0 })
     if is_web(rev.family) {
         row.link = logical_link(t, row)
         row.predicate = returned_test(t, rev.result_shape.start, limit, row)
@@ -178,7 +179,7 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
 
 // A nested body belongs to its own record. Comparing the outer body as
 // well would either double-report a change or pair unrelated branches.
-priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language) {
+priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, numbers: Map<u64, u64>) {
     rev.family = if is_web(lang) { Language.JavaScript } else { lang }
     let global = k == scopes.len()
     let i: u64 = if global { 0 } else { scopes[k].first }
@@ -187,13 +188,14 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
     while i < limit {
         let next = skip_child(t, scopes, mut child, i, limit, lang)
         if next > i { i = next; continue }
-        inspect_token(mut rev, t, i, limit, global)
+        inspect_token(mut rev, t, i, limit, global, numbers)
         i += 1
     }
 }
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
-    collect_cases(mut index, path, lang, t, scopes)
+    collect_cases(mut index, path, lang, t, scopes, spans)
+    let numbers = module_numbers(t, lang, spans, scopes)
     index.lines.insert(path.clone(), code_lines(t))
     let frames: Vec<Container> = []
     let cursor: u64 = 0
@@ -209,11 +211,11 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         unique_key(mut index.identities, metric_name_id(path, 0, scopes[k].name), key)
         collect_inputs(mut rev, t, scopes[k], spans)
         if is_web(lang) { collect_object_fields(mut rev, t, scopes[k], spans) }
-        inspect_range(mut rev, t, scopes, k, lang)
+        inspect_range(mut rev, t, scopes, k, lang, numbers)
         index.revisions.push_entry(move key, move rev)
     }
     let root = Revision { name: "<module>", location: at_line(path, 1) }
-    inspect_range(mut root, t, scopes, scopes.len(), lang)
+    inspect_range(mut root, t, scopes, scopes.len(), lang, numbers)
     index.revisions.push_entry("${file}\u{0}<module>", move root)
 }
 

@@ -41,14 +41,19 @@ priv fn web_literal(t: Vec<Token>, k: u64) -> Option<str> {
     quoted_text(raw)
 }
 
-priv fn web_links(mut links: ImportTable, file: str, t: Vec<Token>) {
+priv fn web_links(mut links: ImportTable, file: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>) {
     let base = std.path.parent(file) ?? ""
+    let type_until: u64 = 0
+    let returns = return_types(t, lang, scopes)
     for i in 0..t.len() {
+        if lang is .TypeScript && i >= type_until {
+            type_until = import_type_end(t, i, returns)
+        }
         let .Some(name) = web_specifier(t, i) else { continue }
         let local = name.starts_with("./") || name.starts_with("../")
         if !local && !name.starts_with("@/") { continue }
         let target = if local { std.path.normalize(std.path.join(base, name)) } else { name.clone() }
-        import_site(mut links, file, target, t[i].line, .TypeScript, web_import_info(t, i))
+        import_site(mut links, file, target, t[i].line, .TypeScript, web_import_info(t, i, i < type_until))
     }
 }
 
@@ -128,7 +133,7 @@ priv fn collect_dependencies(mut links: ImportTable, file: str, t: Vec<Token>, s
     match lang {
         .Blood => blood_links(mut links, file, t, scopes),
         .Rust => rust_links(mut links, file, t),
-        _ => web_links(mut links, file, t),
+        _ => web_links(mut links, file, t, lang, scopes),
     }
 }
 

@@ -102,6 +102,78 @@ export function route() {
         self.assertIn("evidence", mixed)
         self.assertNotIn("confidence", mixed)
 
+    def signal_report(self, caller):
+        self.write("worker.ts", """function attempt() {
+  let failed = false;
+  try { load(); } catch { failed = true; }
+  return failed;
+}
+""" + caller)
+        row, = self.report("scan", "--rule", "silent-failure")["findings"]
+        return row
+
+    def test_ternary_consumes_a_returned_failure_flag(self):
+        for body in ("return attempt() ? retry() : done();", "const job = !attempt() ? done : retry;",
+                     "start()\nattempt() ? retry() : done()",
+                     "const bad = attempt();\nreturn (bad === true) ? retry() : done();"):
+            row = self.signal_report("export function run() {\n" + body + "\n}")
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual((branch["role"], branch["location"]["line"]), ("caller branch", 7 + body.count("\n")))
+        for body in ("attempt();", "return convert(attempt()) ? a : b;", "return ready && attempt() ? a : b;",
+                     "return ready ? attempt() : false;"):
+            row = self.signal_report("export function run() { " + body + " }")
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
+        for use in ("attempt();", "register(attempt);"):
+            mixed = self.signal_report("export function run() { " + use + " return attempt() ? 1 : 0; }")
+            self.assertNotIn("confidence", mixed)
+            self.assertIn("Other calls", mixed["evidence"][0]["detail"])
+
+    def test_failure_flag_forwarded_through_a_returned_property(self):
+        wrapper = """function run() {
+  const failed = attempt();
+  return { failed, label: "job" };
+}
+"""
+        caller = """export function route() {
+  const result = run();
+  if (result.failed) retry();
+}
+"""
+        for source in (wrapper + caller, wrapper.replace("failed,", "bad: failed,") + caller.replace(".failed", ".bad"),
+                       wrapper.replace("failed,", "failed: attempt(),").replace("const failed = attempt();", "") + caller,
+                       "async " + wrapper + caller.replace("function", "async function").replace("= run();", "= await run();"),
+                       wrapper + caller.replace("if (result.failed) retry();", "return result.failed ? retry() : done();"),
+                       wrapper + caller.replace("result.failed", "result?.failed"),
+                       wrapper + caller.replace("if (result.failed)", "const bad = result.failed; if (bad)"),
+                       wrapper + caller.replace("const result = run();", "").replace("result.", "run().")):
+            row = self.signal_report(source)
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual((branch["role"], branch["location"]["line"]), ("caller branch", 12))
+            self.assertIn("attempt", branch["detail"])
+            self.assertIn("run", branch["detail"])
+        for source in (wrapper + caller.replace("if (", "result.failed = false; if ("),
+                       wrapper + caller.replace("if (", "consume(result); if ("),
+                       wrapper + caller.replace("if (result.failed)", "let bad = result.failed; bad = false; if (bad)"),
+                       wrapper + caller.replace(".failed", ".other"),
+                       wrapper.replace("failed,", "failed, ...extra,") + caller,
+                       wrapper.replace("failed,", "failed, failed: true,") + caller,
+                       wrapper.replace("const failed", "let failed").replace("return", "failed = false; return") + caller,
+                       wrapper.replace("const failed", "if (cached) return cached; const failed") + caller,
+                       "async " + wrapper + "async function next() { if (await run().failed) retry(); }",
+                       wrapper + "run();"):
+            row = self.signal_report(source)
+            self.assertNotIn("confidence", row)
+            self.assertNotIn("evidence", row)
+        mixed = self.signal_report(wrapper + caller + "run();")
+        self.assertNotIn("confidence", mixed)
+        self.assertIn("Other calls", mixed["evidence"][0]["detail"])
+        for name in ("run", "attempt"):
+            escaped = self.signal_report(wrapper + caller + f"other({name});")
+            self.assertNotIn("confidence", escaped)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)
@@ -329,6 +401,46 @@ export const delimiter = 'a\x00b';""")
         self.write("paired.ts", """function previous(n) { return go(n - 1, true); }
 function next(n) { return go(n + 2, true); }""")
         self.assertEqual(self.report("drift")["findings"][0]["rule"], "inconsistent-duplicate")
+
+    def test_adjacent_anonymous_handlers_use_the_same_destination_and_property(self):
+        def compare(step="+ 1", gap="", body="select({ page: current %s })"):
+            self.write("paging.tsx", f"""export function Controls() {{
+  return <>
+    <button onClick={{() => {body % '- 1'}}}>Back</button>
+{gap}    <button onClick={{() => {body % step}}}>Forward</button>
+  </>;
+}}""")
+            row, = self.report("drift")["findings"]
+            return row
+
+        for body in ("select({ page: current %s })", "go(state.page %s)", "setPage((n) => n %s)",
+                     "set('page', current %s)", "state.page = state.page %s"):
+            row = compare(body=body)
+            self.assertEqual(row["rule"], "likely-inverse")
+            self.assertEqual([e["location"]["line"] for e in row["evidence"]], [3, 4])
+        for body in ("select({ page: current %s })", "state.page = state.page %s"):
+            row = compare("+ 2", body=body)
+            self.assertEqual((row["rule"], row["before"], row["after"]), ("inconsistent-duplicate", "- 1", "+ 2"))
+        self.assertEqual(compare(gap="    <span>More</span>\n")["rule"], "inconsistent-duplicate")
+        self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
+        self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
+
+    def test_drift_groups_the_same_tokens_in_parent_and_callback(self):
+        source = """export function first() { return run(() => reply({ code: 410, ok: false })); }
+export function second() { return run(() => reply({ code: 409, ok: false })); }"""
+        self.write("responses.ts", source)
+        result = self.report("drift")
+        row, = result["findings"]
+        self.assertEqual(result["summary"]["findings"], 1)
+        self.assertEqual((row["before"], row["after"]), ("410", "409"))
+        evidence = " ".join(e["detail"] for e in row["evidence"])
+        for name in ("first", "second", "<anonymous>"):
+            self.assertIn(name, evidence)
+        self.assertIn("<anonymous>", self.run_cmd(APP, "drift", "--explain").decode())
+        # A line pair alone cannot identify two different changed literals.
+        extra = source.replace("first", "left").replace("second", "right").replace("reply", "send")
+        self.write("responses.ts", "\n".join(a + " " + b for a, b in zip(source.splitlines(), extra.splitlines())))
+        self.assertEqual(len(self.report("drift")["findings"]), 2)
 
     def test_lost_input_and_redistribution(self):
         self.write("v1/calc.ts","export function f(x){ if(x) use(x); if(x) use(x); }")

@@ -6,7 +6,11 @@ priv struct GuardFlow {
     action: str = "",
     inverse: bool = false,
     work: Option<u64> = .None,
+    after_exit: Option<u64> = .None,
+    finite_exit: Option<u64> = .None,
+    combined: bool = false,
     list: Option<ListGuard> = .None,
+    fetched: Option<RowSource> = .None,
     return_tail: Option<u64> = .None,
 }
 
@@ -72,27 +76,84 @@ priv fn enclosing_parentheses(t: Vec<Token>, mut first: u64, mut end: u64) {
     }
 }
 
-priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64, body_end: u64) -> GuardFlow {
-    let first = start
-    let end = limit
+// Match !Number.isFinite(x) immediately before a comparison or in a
+// preceding guard. Both forms must reject the same input with the same exit.
+priv fn finite_check(t: Vec<Token>, close: u64, operand: str) -> Option<u64> {
+    if word(t, close) != ")" { return .None }
+    let open = t[close].mate
+    if open < 4 || open >= close || before(t, open) != "isFinite" { return .None }
+    if t[open - 2].text != "." || t[open - 3].text != "Number" || t[open - 4].text != "!" { return .None }
+    if argument_path(t, open + 1, close) != operand { return .None }
+    .Some(open - 4)
+}
+
+priv fn simple_return_digest(t: Vec<Token>, start: u64) -> Option<u64> {
+    let first = if word(t, start) == "{" { start + 1 } else { start }
+    if word(t, first) != "return" { return .None }
+    let stop = guard_statement_end(t, first)
+    if !exit_only(t, first, stop) { return .None }
+    if first != start && after_statement(t, stop) != t[start].mate { return .None }
+    .Some(exact_operation(t, first, stop, ""))
+}
+
+priv fn prior_finite_exit(t: Vec<Token>, guard: u64, operand: str) -> Option<u64> {
+    let start = guard
+    if before(t, start) == "}" { start = t[start - 1].mate }
+    else {
+        while start > 0 && guard - start < 4 && before(t, start) != ")" { start -= 1 }
+    }
+    if start < 2 || before(t, start) != ")" { return .None }
+    let .Some(test_at) = finite_check(t, start - 2, operand) else { return .None }
+    if test_at == 0 || test_at - 1 != t[start - 1].mate || before(t, test_at - 1) != "if" { return .None }
+    simple_return_digest(t, start)
+}
+
+priv fn guard_flow(t: Vec<Token>, c: Condition, body_end: u64) -> GuardFlow {
+    let first = c.start
+    let end = c.end
     enclosing_parentheses(t, mut first, mut end)
+    let joined = false
+    if first >= 2 && before(t, first) == "||" {
+        if finite_check(t, first - 2, c.operand) is .Some(prefix) {
+            first = prefix
+            joined = true
+            enclosing_parentheses(t, mut first, mut end)
+        }
+    }
     if before(t, first) == "if" {
         let flow = early_action(t, end)
-        if end < body_end { guarded_work(mut flow, t, end, body_end) }
+        flow.combined = joined
+        flow.finite_exit = if joined { simple_return_digest(t, end) } else { prior_finite_exit(t, first - 1, c.operand) }
+        if end < body_end { guarded_work(mut flow, t, end, body_end, c.operand) }
         return flow
     }
     if word(t, end) != "&&" { return GuardFlow {} }
     GuardFlow { action: branch_action(t, end + 1, "false") }
 }
 
+priv fn follows_exit(a: GuardFlow, b: GuardFlow) -> bool {
+    a.after_exit.is_some() && a.after_exit == b.work && a.work != b.work
+}
+
+priv fn same_finite_exit(a: GuardFlow, b: GuardFlow) -> bool {
+    if a.finite_exit != b.finite_exit { return false }
+    a.finite_exit.is_some() || (!a.combined && !b.combined)
+}
+
 priv fn inverted_flow(a: Condition, b: Condition) -> bool {
+    if !same_finite_exit(a.flow, b.flow) { return false }
+    if follows_exit(a.flow, b.flow) || follows_exit(b.flow, a.flow) { return true }
     if a.flow.inverse == b.flow.inverse { return false }
-    if a.flow.work.is_some() && a.flow.work == b.flow.work { return true }
-    if a.flow.list != b.flow.list { return false }
+    if !same_list_output(a.flow, b.flow) { return false }
     if a.flow.return_tail.is_some() && b.flow.return_tail.is_some() {
         return a.flow.return_tail == b.flow.return_tail
     }
     !a.flow.action.is_empty() && a.flow.action == b.flow.action
+}
+
+priv fn same_list_output(a: GuardFlow, b: GuardFlow) -> bool {
+    if a.fetched.is_some() && b.fetched.is_some() && a.fetched != b.fetched { return false }
+    a.list == b.list
 }
 
 priv fn changed_empty_output(a: Condition, b: Condition) -> bool {
@@ -140,15 +201,27 @@ priv fn list_push(t: Vec<Token>, i: u64) -> bool {
         word(t, i + 3) == "(" && paired(t, i + 3)
 }
 
+// A spread may have other arguments on either side. Skip complete groups
+// in the suffix so a nested call cannot become the destination.
+priv fn spread_close(t: Vec<Token>, limit: u64) -> u64 {
+    let end = limit
+    if word(t, end) == "," {
+        while end < t.len() && end - limit < 1024 && !closer(t[end].text) { end = after_group(t, end) }
+    }
+    end
+}
+
 // Spreading a helper into push(...) or an array literal lets an empty
 // result contribute no elements. An ordinary argument adds the array itself.
 priv fn spread_destination(t: Vec<Token>, i: u64, limit: u64) -> str {
     if before(t, i) != "..." { return "" }
-    let end = limit
-    if word(t, end) == "," { end += 1 }
-    if i >= 5 && list_push(t, i - 5) && t[i - 2].mate == end { return t[i - 5].text.clone() }
-    if word(t, end) != "]" || before(t, t[end].mate) != "=" { return "" }
-    let .Some(name) = constant_function(t, t[end].mate - 1) else { return "" }
+    let end = spread_close(t, limit)
+    if word(t, end) != ")" && word(t, end) != "]" { return "" }
+    let open = t[end].mate
+    if open >= i - 1 { return "" }
+    if open >= 3 && list_push(t, open - 3) { return t[open - 3].text.clone() }
+    if t[open].text != "[" || before(t, open) != "=" { return "" }
+    let .Some(name) = constant_function(t, open - 1) else { return "" }
     t[name].text.clone()
 }
 
@@ -231,6 +304,11 @@ priv fn list_elements(t: Vec<Token>, open: u64, seed: u64) -> u64 {
     element_tokens(t, open + 1, t[open].mate, seed)
 }
 
+priv fn list_setup_token(t: Vec<Token>, i: u64, seed: u64) -> u64 {
+    if operation_separator(t, i) { return seed }
+    std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", seed))
+}
+
 priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: u64) -> Option<u64> {
     let i = start
     let digest = seed
@@ -242,17 +320,15 @@ priv fn pushed_elements(t: Vec<Token>, start: u64, limit: u64, name: str, seed: 
             i = after_statement(t, after_group(t, i + 3))
         } else {
             // Preserve surrounding control flow separately from list elements.
-            digest = std.hash.wyhash(t[i].text, std.hash.wyhash("\u{0}", digest))
+            digest = list_setup_token(t, i, digest)
             i += 1
         }
     }
     if i == limit && pushed { .Some(digest) } else { .None }
 }
 
-priv fn push_receiver(t: Vec<Token>, start: u64) -> Option<str> {
-    if word(t, start) != "{" || !paired(t, start) { return .None }
-    if word(t, after_group(t, start)) == "else" { return .None }
-    for i in start + 1..t[start].mate {
+priv fn push_receiver(t: Vec<Token>, first: u64, end: u64) -> Option<str> {
+    for i in first..end {
         if list_push(t, i) { return .Some(t[i].text.clone()) }
     }
     .None
@@ -275,33 +351,86 @@ priv fn list_tail(t: Vec<Token>, guard: u64, next: u64, limit: u64, receiver: st
     pushed_elements(t, next, last - 2, receiver, 0)
 }
 
-priv fn list_initializer(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+priv fn initializer_value(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
     if word(t, start) != "const" && word(t, start) != "let" { return .None }
     let i = start + 2
     if word(t, i) == ":" {
         while i < end && t[i].text != "=" && t[i].text != ";" { i = after_group(t, i) }
     }
-    if word(t, i) != "=" || word(t, i + 1) != "[" || !paired(t, i + 1) { return .None }
+    if word(t, i) != "=" || i + 1 >= end { return .None }
     .Some(i + 1)
 }
 
-priv fn list_expression(t: Vec<Token>, start: u64, end: u64) -> Option<u64> {
+@derive(Eq)
+priv struct RowSource {
+    operation: u64,
+    inputs: Vec<str> = [],
+}
+
+priv fn row_source(t: Vec<Token>, first: u64, open: u64) -> RowSource {
+    let args = forwarded_arguments(t, open)
+    if args.names.is_empty() || args.names.contains("") {
+        return RowSource { operation: exact_operation(t, first, after_group(t, open), "") }
+    }
+    RowSource { operation: exact_operation(t, first, open, ""), inputs: move args.names }
+}
+
+// A renderer may fetch the rows itself. Check the source call on both
+// sides when the length test is the first use of the awaited binding.
+priv fn fetched_rows(t: Vec<Token>, c: Condition) -> Option<RowSource> {
+    let pos = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
+    let gap = t[pos].previous.to_u64()
+    if gap == 0 || gap >= pos { return .None }
+    let decl = pos - gap
+    if !constant_at(t, decl) { return .None }
+    let .Some(value) = initializer_value(t, decl - 1, pos) else { return .None }
+    if t[value].text != "await" { return .None }
+    let open = input_path_end(t, value + 1, pos)
+    if word(t, open) != "(" || !paired(t, open) { return .None }
+    let end = after_group(t, open)
+    if !initializer_ends(t, value, end) { return .None }
+    .Some(row_source(t, value, open))
+}
+
+priv fn list_expression(t: Vec<Token>, start: u64, end: u64, seed: u64) -> Option<u64> {
     if t[start].text == "[" && after_group(t, start) == end {
-        return .Some(list_elements(t, start, 0))
+        return .Some(list_elements(t, start, seed))
     }
     if expression_end(t, start) != end { return .None }
-    .Some(element_tokens(t, start, end, std.hash.wyhash("...", 0)))
+    .Some(element_tokens(t, start, end, std.hash.wyhash("...", seed)))
+}
+
+// Preserve any setup before the output using the same token stream as
+// the original guarded pushes. Stop at the returned list's declaration.
+priv fn list_setup(t: Vec<Token>, mut i: u64, end: u64) -> u64 {
+    let seed: u64 = 0
+    while i + 1 < end {
+        let .Some(value) = initializer_value(t, i, end) else { break }
+        if returns_value(t, end - 2) && t[end - 1].text == t[i + 1].text { break }
+        let next = after_statement(t, expression_end(t, value))
+        if next >= end { break }
+        for k in i..next { seed = list_setup_token(t, k, seed) }
+        i = next
+    }
+    seed
 }
 
 priv fn returned_elements(t: Vec<Token>, start: u64, limit: u64) -> Option<u64> {
     let end = if before(t, limit) == ";" { limit - 1 } else { limit }
-    if start + 1 >= end { return .None }
-    if returns_value(t, start) { return list_expression(t, start + 1, end) }
-    let .Some(open) = list_initializer(t, start, end) else { return .None }
-    let name = t[start + 1].text
+    let i = start
+    let seed = list_setup(t, mut i, end)
+    if i + 1 >= end { return .None }
+    if returns_value(t, i) { return list_expression(t, i + 1, end, seed) }
+    let .Some(open) = initializer_value(t, i, end) else { return .None }
+    let name = t[i + 1].text
     if !returns_value(t, end - 2) || t[end - 1].text != name { return .None }
+    if word(t, open) != "[" || !paired(t, open) {
+        let stop = expression_end(t, open)
+        if after_statement(t, stop) != end - 2 { return .None }
+        return list_expression(t, open, stop, seed)
+    }
     let next = after_statement(t, after_group(t, open))
-    pushed_elements(t, next, end - 2, name, list_elements(t, open, 0))
+    pushed_elements(t, next, end - 2, name, list_elements(t, open, seed))
 }
 
 priv fn list_return(t: Vec<Token>, start: u64, limit: u64) -> Option<ListGuard> {
@@ -348,6 +477,21 @@ priv fn length_tests(t: Vec<Token>, open: u64) -> Vec<Condition> {
     [a.clone(), b.clone()]
 }
 
+priv fn guarded_pushes(mut flow: GuardFlow, t: Vec<Token>, guard: u64, limit: u64, tests: Vec<Condition>) -> Option<u64> {
+    let start = t[guard + 1].mate + 1
+    let braced = word(t, start) == "{"
+    if !braced && !list_push(t, start) { return .None }
+    let first = if braced { start + 1 } else { start }
+    let end = guard_statement_end(t, start)
+    let next = if braced { end + 1 } else { after_statement(t, end) }
+    if word(t, next) == "else" { return .None }
+    let .Some(name) = push_receiver(t, first, end) else { return .None }
+    flow.action = name.clone()
+    flow.return_tail = list_tail(t, guard, next, limit, name)
+    if tests.len() == 1 { flow.work = work_tokens(t, first, end, next, tests[0].operand) }
+    pushed_elements(t, first, if braced { end } else { next }, name, 0)
+}
+
 priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u64) {
     let tests = length_tests(t, guard + 1)
     if tests.is_empty() { return }
@@ -360,15 +504,12 @@ priv fn list_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64, limit: u
         flow.inverse = true
     } else {
         if join == "||" { return }
-        let .Some(name) = push_receiver(t, start) else { return }
-        let .Some(digest) = pushed_elements(t, start + 1, t[start].mate, name, 0) else { return }
+        let .Some(digest) = guarded_pushes(mut flow, t, guard, limit, tests) else { return }
         list.digest = digest
-        flow.action = name.clone()
-        flow.return_tail = list_tail(t, guard, after_group(t, start), limit, name)
-        if tests.len() == 1 { flow.work = work_tokens(t, start + 1, t[start].mate, after_group(t, start)) }
     }
     for i in 0..tests.len() {
         if tests.len() == 2 { list.peer = tests[1 - i].operand.clone() }
+        flow.fetched = fetched_rows(t, tests[i])
         flow.list = .Some(list.clone())
         tests[i].flow = flow.clone()
         rows.push(tests[i].clone())

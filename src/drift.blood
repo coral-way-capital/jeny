@@ -13,6 +13,7 @@ priv struct Formula {
     label: str,
     path: str,
     family: Language,
+    start: u64,
     tokens: Vec<DriftToken> = [],
 }
 
@@ -22,6 +23,7 @@ priv struct DriftIndex {
     heads: Map<u64, Vec<u64>> = Map.new(),
     tails: Map<u64, Vec<u64>> = Map.new(),
     results: Vec<Insight> = [],
+    positions: Map<str, u64> = Map.new(),
     limited: bool = false,
 }
 
@@ -46,7 +48,7 @@ priv fn replaceable_token(t: Vec<Token>, i: u64) -> bool {
 
 priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols: Map<str, u8>, spans: Vec<BindingSpan>) -> Formula {
     let family = if is_web(lang) { Language.JavaScript } else { lang }
-    let f = Formula { path: path.clone(), label: s.name.clone(), family: family }
+    let f = Formula { path: path.clone(), label: s.name.clone(), family: family, start: s.first }
     let names: Map<u64, u64> = Map.new()
     for i in s.params_at..s.first {
         if t[i].previous == std.u32.MAX { let id = names.len(); names.insert(i, id) }
@@ -113,7 +115,9 @@ priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insi
             advice = "These opposite operations use different offsets."
         } else if step == "1" {
             rule = "likely-inverse"
-            advice = "The paired names and opposite unit steps suggest intentional inverse operations."
+            advice = if a.label == "<anonymous>" {
+                "Adjacent handlers apply opposite unit steps to the same destination."
+            } else { "The paired names and opposite unit steps suggest intentional inverse operations." }
         }
     }
     let pct = same * 100 / size
@@ -128,13 +132,30 @@ priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insi
     row
 }
 
-priv fn drift_match(rows: Vec<Formula>, bucket: Map<u64, Vec<u64>>, key: u64, f: Formula, symbols: Map<str,u8>) -> Option<Insight> {
+@derive(Copy)
+priv struct DriftMatch { other: u64, offset: u64 }
+
+priv fn drift_match(rows: Vec<Formula>, bucket: Map<u64, Vec<u64>>, key: u64, f: Formula, symbols: Map<str,u8>) -> Option<DriftMatch> {
     let .Some(ids) = bucket.get_view(key) else { return .None }
     for id in ids {
         let .Some(offset) = formula_difference(rows[id], f, symbols) else { continue }
-        return .Some(drift_row(rows[id], f, offset, symbols))
+        return .Some(DriftMatch { other: id, offset: offset })
     }
     .None
+}
+
+// A parent and its callback can describe the same two tokens. Use source
+// offsets since even two distinct changes can share a pair of line numbers.
+priv fn record_drift(mut idx: DriftIndex, f: Formula, hit: DriftMatch) {
+    let a = idx.rows[hit.other]
+    let key = "${a.path}\u{0}${a.start + hit.offset}\u{0}${f.path}\u{0}${f.start + hit.offset}"
+    let row = drift_row(a, f, hit.offset, idx.symbols)
+    if (try idx.positions.get_str(key)) is .Ok(id) {
+        for e in row.evidence { cite(mut idx.results[id], "also in", e.location, e.detail) }
+        return
+    }
+    idx.positions.insert(move key, idx.results.len())
+    idx.results.push(move row)
 }
 
 priv fn save_formula(mut idx: DriftIndex, move f: Formula) {
@@ -143,7 +164,7 @@ priv fn save_formula(mut idx: DriftIndex, move f: Formula) {
     let right = half_key(f, half, f.tokens.len(), idx.symbols)
     let hit = drift_match(idx.rows, idx.heads, left, f, idx.symbols)
     if hit.is_none() { hit = drift_match(idx.rows, idx.tails, right, f, idx.symbols) }
-    if hit is .Some(row) { idx.results.push(row.clone()) }
+    if hit is .Some(pair) { record_drift(mut idx, f, pair) }
     let keep = false
     if bucket_has_room(idx.heads, left) { idx.heads.push_entry(left, idx.rows.len()); keep = true }
     if bucket_has_room(idx.tails, right) { idx.tails.push_entry(right, idx.rows.len()); keep = true }
