@@ -25,7 +25,7 @@ priv fn issue_identity(index: ReviewIndex, f: Finding) -> str {
 priv fn new_finding(index: ReviewIndex, f: Finding, scope: ReviewScope) -> Insight {
     let row = Insight {
         rule: "new-${f.rule}", location: f.location.clone(),
-        symbol: reported_name(index, f), reason: f.reason.clone(),
+        symbol: reported_name(index, f), reason: f.reason.clone(), evidence: f.evidence.clone(),
     }
     if metric_rule(f.rule) {
         row.reason = "${f.rule} is now ${f.value} (limit ${f.threshold}). No comparable violation before."

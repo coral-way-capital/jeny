@@ -138,6 +138,10 @@ priv struct Finding {
     rule: str,
     location: Location,
     @std.Json(omit_empty: true)
+    evidence: Vec<Evidence> = [],
+    @std.Json(omit_empty: true)
+    confidence: str = "",
+    @std.Json(omit_empty: true)
     line_ranges: Vec<LineRange> = [],
     function: str = "",
     value: u64,

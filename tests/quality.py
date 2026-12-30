@@ -54,6 +54,50 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(failures("function f(){let a; try{work()}catch{a=[]} return recover(a)}"))
         self.assertFalse(failures("function f(){try{work()}catch{log(); return []}}"))
 
+    def test_returned_failure_flag_cites_the_same_file_branch(self):
+        body = """function attempt() {
+  let failed = false;
+  try { load() }
+  catch { failed = true; }
+  return failed;
+}
+export function route() {
+  %s
+}
+"""
+        def read(statement, source=body):
+            self.write("src/worker.ts", source % statement)
+            row, = self.report("scan", "src", "--rule", "silent-failure")["findings"]
+            self.assertEqual((row["function"], row["location"]["line"]), ("attempt", 4))
+            return row
+
+        for statement, line in (("if (attempt()) queue();", 8),
+                                ("const failed = attempt();\n  if (!failed) finish();", 9)):
+            row = read(statement)
+            self.assertEqual(row["confidence"], "low")
+            branch, = row["evidence"]
+            self.assertEqual(branch["role"], "caller branch")
+            self.assertEqual(branch["location"], {"path": "src/worker.ts", "line": line, "end_line": line})
+            self.assertIn("attempt", branch["detail"])
+            for flags in ([], ["--explain"]):
+                text = self.run_cmd(APP, "scan", "src", *flags).decode()
+                self.assertIn(f"src/worker.ts:{line}", text)
+                self.assertIn("caller branch", text)
+            task, = self.report("next", "src", "--rule", "silent-failure")["tasks"]
+            self.assertEqual(task["evidence"], [branch])
+        asynchronous = body.replace("function", "async function")
+        self.assertEqual(read("if (await attempt()) queue();", asynchronous)["confidence"], "low")
+        for statement, source in (("attempt();", body), ("if (obj.attempt()) queue();", body),
+                                  ("if (attempt()) queue();", body.replace("route()", "route(attempt)")),
+                                  ("if (attempt()) queue();", asynchronous),
+                                  ("let failed = attempt(); failed = true; if (failed) queue();", body)):
+            row = read(statement, source)
+            self.assertNotIn("evidence", row)
+            self.assertNotIn("confidence", row)
+        mixed = read("attempt(); if (attempt()) queue();")
+        self.assertIn("evidence", mixed)
+        self.assertNotIn("confidence", mixed)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)

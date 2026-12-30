@@ -117,14 +117,14 @@ priv fn native_failure(t: Vec<Token>, i: u64) -> str {
     sentinel(t, body.start, body.end)
 }
 
-priv fn handler_name(scopes: Vec<Scope>, mut start: u64, token: u64) -> str {
+priv fn handler_scope(scopes: Vec<Scope>, mut start: u64, token: u64) -> u64 {
     while start < scopes.len() && scopes[start].head <= token { start += 1 }
     let i = start
     while i > 0 {
         i -= 1
-        if token <= scopes[i].last { return scopes[i].name.clone() }
+        if token <= scopes[i].last { return i }
     }
-    ""
+    scopes.len()
 }
 
 priv fn failure_reason(kind: str) -> str {
@@ -143,24 +143,32 @@ priv fn handler_functions(t: Vec<Token>, scopes: Vec<Scope>, lang: Language) -> 
     LocalFunctions {}
 }
 
+priv fn failure_kind(t: Vec<Token>, i: u64, lang: Language, scopes: Vec<Scope>, locals: LocalFunctions) -> str {
+    match t[i].text {
+        "catch" if is_web(lang) => web_failure(t, i, scopes, locals),
+        "Err" if !is_web(lang) => native_failure(t, i),
+        _ => "",
+    }
+}
+
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
+    let signals: Map<u64, Vec<u64>> = Map.new()
     for i in 0..t.len() {
-        let kind = match t[i].text {
-            "catch" if is_web(lang) => web_failure(t, i, scopes, locals),
-            "Err" if !is_web(lang) => native_failure(t, i),
-            _ => continue,
-        }
+        let kind = failure_kind(t, i, lang, scopes, locals)
         if kind.is_empty() { continue }
+        let scope = handler_scope(scopes, mut cursor, i)
+        if returned_signal(t, i, kind) { signals.push_entry(scope, report.findings.len()) }
         if facts.command is .Review && is_web(lang) {
             let site = catch_identity(t, i, kind, scopes, locals)
             facts.review.catches.insert(report.findings.len(), site)
         }
         report.findings.push(Finding {
-            function: handler_name(scopes, mut cursor, i),
+            function: if scope < scopes.len() { scopes[scope].name.clone() } else { "" },
             rule: "silent-failure", location: at_line(path, t[i].line), symbol: t[i].text.clone(),
             reason: failure_reason(kind), value: 1, threshold: 0,
         })
     }
+    cite_signal_branches(mut report.findings, signals, t, scopes, locals)
 }

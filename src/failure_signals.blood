@@ -1,0 +1,60 @@
+namespace jeny
+
+// Only a literal boolean assigned in the catch and returned immediately
+// afterwards is evidence of a failure flag. catch_body checks the assignment.
+priv fn returned_signal(t: Vec<Token>, i: u64, kind: str) -> bool {
+    if kind != "fallback true" && kind != "fallback false" { return false }
+    if before(t, i) == "." || before(t, i) == "?." { return false }
+    let open = if word(t, i + 1) == "(" { after_group(t, i + 1) } else { i + 1 }
+    if word(t, open) != "{" || word(t, open + 2) != "=" { return false }
+    let next = after_group(t, open)
+    if !returns_value(t, next) { return false }
+    t[next + 1].previous.to_u64() == next - open
+}
+
+priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
+    let start = if before(t, first) == "!" { first - 1 } else { first }
+    if start < 2 || t[start - 2].text != "if" || t[start - 1].text != "(" { return .None }
+    if t[start - 1].mate == end { .Some(t[start - 2].line) } else { .None }
+}
+
+// Also recognize a local initialized from the call and checked by the
+// very next statement. Require the binding link, not just the spelling.
+priv fn caller_branch(t: Vec<Token>, i: u64, callee: Scope) -> Option<u64> {
+    let awaited = before(t, i) == "await"
+    if !awaited && before(t, callee.head) == "async" { return .None }
+    let first = if awaited { i - 1 } else { i }
+    let end = after_group(t, i + 1)
+    if before(t, first) != "=" { return signal_branch(t, first, end) }
+    if first < 3 || t[first - 2].previous != std.u32.MAX { return .None }
+    let guard = after_statement(t, end)
+    let use_at = if word(t, guard + 2) == "!" { guard + 3 } else { guard + 2 }
+    if use_at >= t.len() || t[use_at].previous.to_u64() != use_at - (first - 2) { return .None }
+    signal_branch(t, use_at, use_at + 1)
+}
+
+priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<u64>>, t: Vec<Token>, scopes: Vec<Scope>, locals: LocalFunctions) {
+    if signals.is_empty() { return }
+    let branches: Map<u64, u64> = Map.new()
+    let unchecked: Set<u64> = Set.new()
+    for i in 0..t.len() {
+        if !free_call(t, i) { continue }
+        let .Some(entry) = local_scope(locals, t, i) else { continue }
+        if !signals.contains(entry.scope) { continue }
+        if caller_branch(t, i, scopes[entry.scope]) is .Some(line) {
+            branches.insert(entry.scope, line)
+        } else { let _ = unchecked.insert(entry.scope) }
+    }
+    for scope in branches.keys_view() {
+        let .Some(ids) = signals.get_view(scope) else { continue }
+        let line = branches.get(scope) ?? 0
+        for id in ids { cite_branch(mut rows[id], line, !unchecked.contains(scope)) }
+    }
+}
+
+priv fn cite_branch(mut row: Finding, line: u64, checked: bool) {
+    if checked { row.confidence = "low" }
+    let detail = "A caller checks the flag returned by ${row.function}."
+    if !checked { detail.push(" Other calls need review.") }
+    row.evidence.push(Evidence { role: "caller branch", location: at_line(row.location.path, line), detail: move detail })
+}

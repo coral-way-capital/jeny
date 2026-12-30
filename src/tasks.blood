@@ -37,7 +37,7 @@ priv fn task_id(a: Analysis, row: Insight) -> str {
     let .Some(sum) = task_hash(a, loc.path) else { return "" }
     let identity = "${row.rule}\u{0}${loc.path}\u{0}${loc.line}-${loc.end_line}\u{0}${row.symbol}\u{0}${sum}"
     for item in row.evidence {
-        if item.role == "decision" { continue }
+        if item.role == "decision" || item.role == "caller branch" { continue }
         if task_hash(a, item.location.path) is .Some(hash) {
             identity.push("\u{0}${item.location.path}\u{0}${hash}")
         }
@@ -107,7 +107,7 @@ priv fn add_cleanup(mut rows: Vec<Insight>, f: Finding, i: u64) {
     }
     rows.push(Insight {
         rule: f.rule.clone(), reason: f.reason.clone(), location: f.location.clone(),
-        symbol: f.symbol.clone(), addresses: [i],
+        symbol: f.symbol.clone(), addresses: [i], evidence: f.evidence.clone(),
     })
 }
 
@@ -189,6 +189,7 @@ priv fn display_paths(mut result: Outcome) {
 priv fn display_findings(mut rows: Vec<Finding>, prefix: str) {
     for f in mut rows {
         f.location.path = "${prefix}${f.location.path}"
+        for e in mut f.evidence { e.location.path = "${prefix}${e.location.path}" }
         if f.original.clone() is .Some(loc) {
             loc.path = "${prefix}${loc.path}"
             f.original = .Some(move loc)

@@ -121,6 +121,14 @@ priv fn show_copy(mut out: str, f: Finding, other: Location, top: u64) {
     }
 }
 
+priv fn show_finding_evidence(mut out: str, f: Finding) {
+    for e in f.evidence {
+        out.push("    ${e.role}   ${show_location(e.location)}   ${printable(e.detail)}")
+        if !f.confidence.is_empty() { out.push(" (${f.confidence} confidence)") }
+        out.push("\n")
+    }
+}
+
 priv fn show_finding(mut out: str, f: Finding, top: u64) {
     out.push("  ")
     std.text.push_pad_end(mut out, f.rule, 22, std.text.Char(' '))
@@ -129,6 +137,7 @@ priv fn show_finding(mut out: str, f: Finding, top: u64) {
     } else if !f.reason.is_empty() {
         out.push("${show_location(f.location)}  ${printable(f.symbol)}\n")
         out.push("                        ${printable(f.reason)}\n")
+        show_finding_evidence(mut out, f)
     } else {
         out.push("${show_location(f.location)}  ${printable(f.function)}  ${f.value} > ${f.threshold}\n")
         show_line_ranges(mut out, f.line_ranges)

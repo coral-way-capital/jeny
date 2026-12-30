@@ -319,6 +319,12 @@ the following measurements.
   counts once at each catch site. Review follows up to four such calls.
   Calls that log, retry or perform other recovery need manual inspection.
 
+When a catch sets a boolean flag and the function immediately returns it,
+Jeny can cite a same-file `if` that checks the call directly or tests a
+local initialized by the preceding statement. The warning stays visible.
+If all resolved calls check the flag, JSON marks the finding with
+`"confidence":"low"`. Look for the `caller branch` location in `evidence`.
+
 Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
 `.catch(() => ({}))` counts as a silent failure. Upgrading from an older
 version can raise the count on an unchanged tree.
