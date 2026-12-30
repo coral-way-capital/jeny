@@ -964,6 +964,33 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         path.write_text(wrapper.replace("x.rows", "x.other", 1))
         self.assertTrue(self.review("--rule=guard-removed")["findings"])
 
+    def test_guard_limit_can_move_to_a_module_constant(self):
+        original = """export function accept(chunk) {
+  if (chunk.length > 8192) return false;
+  return store(chunk);
+}"""
+        path = self.write("limit.ts", original)
+        self.commit()
+        args = ("--fail-on-findings",)
+        moved = original.replace("8192", "LIMIT")
+        for declaration in ("const LIMIT = 8_192;", "export const LIMIT: number = 8192;",
+                            "const LIMIT = 8192 as const"):
+            path.write_text(declaration + "\n" + moved)
+            self.assertFalse(self.review(*args)["findings"])
+        path.write_text("const LIMIT = 8192;\n" + moved.replace("chunk.length > LIMIT", "LIMIT < chunk.length"))
+        self.assertFalse(self.review(*args)["findings"])
+        path.write_text("const LIMIT = 8193;\n" + moved)
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "threshold-change")
+        self.assertIn("8193", row["examples"])
+        for source in ("let LIMIT = 8192; " + moved, "const LIMIT = 8192 + 1; " + moved,
+                       "const LIMIT = 8192; " + moved.replace("if (", "const LIMIT = read(); if ("),
+                       "const LIMIT = 8192; " + moved.replace("if (", "const { LIMIT } = opts; if ("),
+                       "const LIMIT = 8192; " + moved.replace("chunk)", "chunk, LIMIT)", 1)):
+            path.write_text(source)
+            row, = self.review("--rule=guard-removed", *args, code=1)["findings"]
+            self.assertEqual(row["before"], "chunk.length > 8192")
+
     def test_import_edit_preserves_integer_guards_on_unpacked_fields(self):
         original = """import { Packet } from "./types";
 export function read(packet: Packet) {

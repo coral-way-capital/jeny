@@ -119,11 +119,73 @@ priv fn threshold_number(t: Vec<Token>, k: u64, negative: bool) -> Option<i64> {
     .Some(if negative { -n } else { n })
 }
 
-priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
-    let negative = i >= 2 && t[i - 2].text == "-"
-    let start = if negative { i - 2 } else { i - 1 }
+priv fn initializer_ends(t: Vec<Token>, start: u64, end: u64) -> bool {
+    end == t.len() || word(t, end) == ";" || word(t, end) == "}" || new_expression(t, start, end)
+}
+
+// Only a complete integer initializer is a known threshold. Never evaluate
+// expressions or look outside this file for a value.
+priv fn numeric_initializer(t: Vec<Token>, name: u64) -> Option<u64> {
+    let eq = name + 1
+    if word(t, eq) == ":" && word(t, eq + 1) == "number" { eq += 2 }
+    if word(t, eq) != "=" { return .None }
+    let k = if word(t, eq + 1) == "-" { eq + 2 } else { eq + 1 }
+    if threshold_number(t, k, false).is_none() { return .None }
+    let end = k + 1
+    if word(t, end) == "as" && word(t, end + 1) == "const" { end += 2 }
+    if !initializer_ends(t, k, end) { return .None }
+    .Some(k)
+}
+
+priv fn module_constants(t: Vec<Token>, lang: Language) -> Map<str, u64> {
+    let constants: Map<str, u64> = Map.new()
+    if !is_web(lang) { return constants }
+    let i: u64 = 0
+    while i < t.len() {
+        if constant_at(t, i + 1) { index_position(mut constants, t[i + 1].text, i + 1) }
+        i = after_group(t, i)
+    }
+    constants
+}
+
+// Destructuring does not introduce a link in the simple binding index.
+// Leave names that also occur in such a pattern unresolved.
+priv fn exclude_unpacked(mut constants: Map<str, u64>, t: Vec<Token>) {
+    for i in 0..t.len() {
+        if t[i].text != "{" || !paired(t, i) { continue }
+        match before(t, i) {
+            "const" | "let" | "var" | "(" | "," => {},
+            _ => continue,
+        }
+        let ids: Vec<u64> = []
+        simple_destructuring(t, i, mut ids)
+        for id in ids {
+            if constants.contains_str(t[id].text) { constants.insert_str_view(t[id].text, std.u64.MAX) }
+        }
+    }
+}
+
+priv fn module_numbers(t: Vec<Token>, lang: Language, spans: Vec<BindingSpan>) -> Map<u64, u64> {
+    let numbers: Map<u64, u64> = Map.new()
+    let constants = module_constants(t, lang)
+    if constants.is_empty() { return numbers }
+    exclude_unpacked(mut constants, t)
+    for i in 0..t.len() {
+        if !comparison(before(t, i)) && !comparison(word(t, i + 1)) { continue }
+        let .Ok(decl) = try constants.get_str(t[i].text) else { continue }
+        if decl >= t.len() || spans[decl].assigned { continue }
+        // Exported names and forward references have no local binding link.
+        if spans[i].declaration != decl && !named_reference(t, i) { continue }
+        if numeric_initializer(t, decl) is .Some(k) { numbers.insert(i, k) }
+    }
+    numbers
+}
+
+priv fn literal_first(t: Vec<Token>, i: u64, literal: u64) -> Option<Condition> {
+    let negative = before(t, literal) == "-"
+    let start = if negative && literal == i - 1 { i - 2 } else { i - 1 }
     if !left_boundary(before(t, start)) || !identifier_at(t, i + 1) { return .None }
-    let .Some(value) = threshold_number(t, i - 1, negative) else { return .None }
+    let .Some(value) = threshold_number(t, literal, negative) else { return .None }
     let name = t[i + 1].text.clone()
     let end = i + 2
     while word(t, end) == "." && identifier_at(t, end + 1) {
@@ -134,22 +196,24 @@ priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
     .Some(Condition {
         operand: move name, operator: reverse_comparison(t[i].text), value: value,
         start: start, end: end,
-        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[i - 1].text.clone(),
+        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[literal].text.clone(),
     })
 }
 
-priv fn simple_condition(t: Vec<Token>, i: u64) -> Option<Condition> {
-    if i > 0 && t[i - 1].kind is .Literal { return literal_first(t, i) }
+priv fn simple_condition(t: Vec<Token>, i: u64, numbers: Map<u64, u64> = Map.new()) -> Option<Condition> {
+    if i == 0 { return .None }
+    let left = numbers.get(i - 1) ?? i - 1
+    if t[left].kind is .Literal && identifier_at(t, i + 1) { return literal_first(t, i, left) }
     let .Some(name) = comparison_name(t, i) else { return .None }
-    let negative = word(t, i + 1) == "-"
-    let k = if negative { i + 2 } else { i + 1 }
-    let .Some(value) = threshold_number(t, k, negative) else { return .None }
+    let k = if word(t, i + 1) == "-" { i + 2 } else { i + 1 }
+    let literal = numbers.get(i + 1) ?? k
+    let .Some(value) = threshold_number(t, literal, before(t, literal) == "-") else { return .None }
     if !right_boundary(word(t, k + 1)) { return .None }
     let start = operand_start(t, i)
     .Some(Condition {
         operand: name.clone(), operator: t[i].text.clone(), value: value,
         start: start, end: k + 1,
-        line: t[i].line, early: exits_early(t, k + 1), literal: t[k].text.clone(),
+        line: t[i].line, early: exits_early(t, k + 1), literal: t[literal].text.clone(),
     })
 }
 
@@ -276,7 +340,7 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     row
 }
 
-priv fn index_condition(mut ids: Map<str, u64>, key: str, i: u64) {
+priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
     if ids.contains(key) { ids.insert(key.clone(), std.u64.MAX) }
     else { ids.insert(key.clone(), i) }
 }
@@ -285,8 +349,8 @@ priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
         let c = entries[i]
-        index_condition(mut ids, c.alias, i)
-        index_condition(mut ids, "${c.alias}\u{0}${c.value}", i)
+        index_position(mut ids, c.alias, i)
+        index_position(mut ids, "${c.alias}\u{0}${c.value}", i)
     }
     ids
 }
