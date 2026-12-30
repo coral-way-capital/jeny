@@ -1645,12 +1645,19 @@ function amount(row) {
         self.assertFalse(self.review("--fail-on-findings")["findings"])
         inverted = moved.replace("if (value > 0) return value;\n  return 0;",
                                  "if (value <= 0) return 0;\n  return value;")
-        path.write_text(inverted)
-        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        indexed = moved.replace("amount(line)", "amount(line[1])").replace("parseAmount(row[1])", "parseAmount(row)")
+        computed = moved.replace("amount(line)", "amount(parseAmount(line[1]))").replace(
+            "function amount(row) {\n  const value = parseAmount(row[1]);", "function amount(value) {")
+        for source in (inverted, indexed, computed):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
         for edit, rule in ((moved.replace("> 0", ">= 0"), "boundary-change"),
                            (inverted.replace("<= 0", "< 0"), "boundary-change"),
+                           (indexed.replace("line[1]", "line[0]"), "guard-removed"),
+                           (computed.replace("> 0", "> 1"), "threshold-change"),
                            (moved.replace("> 0", "> 1"), "threshold-change"),
                            (moved.replace("row[1]", "row[0]"), "guard-removed"),
+                           (moved.replace("row[1]", "row[0]").replace("value", "second"), "guard-removed"),
                            (moved.replace("amount(line)", "amount(other)"), "guard-removed")):
             path.write_text(edit)
             rows = self.review("--fail-on-findings", code=1)["findings"]

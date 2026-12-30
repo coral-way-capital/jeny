@@ -607,6 +607,19 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
+priv fn compare_guard(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, a: Condition, b: Condition) {
+    if different_guard_value(a, b) {
+        out.findings.push(removed_guard(old, new, a))
+        return
+    }
+    if same_boundary(a, b) { return }
+    if right.revisions.get_view(b.helper) is .Some(group) {
+        out.findings.push(changed_condition(old, group[0], a, b, new.location.path))
+    } else {
+        out.findings.push(changed_condition(old, new, a, b))
+    }
+}
+
 priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
     let sources = old.conditions.clone()
@@ -618,13 +631,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
         let a = sources[k]
         if a.presence { continue }
         if (try pairs.old.get(k)) is .Ok(i) {
-            let b = targets[i]
-            if same_boundary(a, b) { continue }
-            if right.revisions.get_view(b.helper) is .Some(group) {
-                out.findings.push(changed_condition(old, group[0], a, b, new.location.path))
-            } else {
-                out.findings.push(changed_condition(old, new, a, b))
-            }
+            compare_guard(mut out, old, new, right, a, targets[i])
         } else if a.early && !pairs.remaining.contains(a.alias) {
             out.findings.push(removed_guard(old, new, a))
         }

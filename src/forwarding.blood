@@ -3,6 +3,7 @@ namespace jeny
 priv struct ForwardedCall {
     spread_into: str = "",
     provider: str = "",
+    argument: Option<GuardSource> = .None,
     resume: str = "",
     return_tail: Option<u64> = .None,
     awaited: bool = false,
@@ -160,6 +161,18 @@ priv fn returned_invocation(t: Vec<Token>, start: u64, end: u64) -> bool {
     result_guard_end(t, next, t[start - 2].text) > next
 }
 
+// A comparison can move into a one-argument helper while the caller
+// retains the initializer or passes a fixed element of the same input.
+priv fn computed_argument(mut call: ForwardedCall, t: Vec<Token>, first: u64, end: u64) {
+    if call.names.len() != 1 || !call.names[0].is_empty() || end - first > 128 { return }
+    let stop = input_path_end(t, first, end)
+    if stop == first { return }
+    if stop + 3 == end && fixed_index(t, stop, end) {
+        call.names[0] = source_path(t, first, end)
+    } else if word(t, stop) != "(" || after_group(t, stop) != end { return }
+    call.argument = .Some(guard_source(t, first, end, ""))
+}
+
 // Follow only parentheses enclosing the entire call and a direct await.
 // A method or conversion of the result may change its contribution.
 priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
@@ -174,6 +187,7 @@ priv fn call_context(mut call: ForwardedCall, t: Vec<Token>, i: u64) {
             end += 1
         } else { break }
     }
+    computed_argument(mut call, t, i + 2, t[i + 1].mate)
     call.provider = input_provider(t, i + 2, field_end(t, i + 2, t[i + 1].mate))
     call.negated = negated_call(t, start, end)
     call.returned = returned_invocation(t, start, end)
@@ -228,7 +242,7 @@ priv fn project_path(call: ForwardedCall, slot: u64, suffix: str) -> Option<str>
 priv fn forwarded_path(operand: str, helper: Revision, call: ForwardedCall, keep_local: bool = false) -> Option<str> {
     for i in 0..helper.inputs.len() {
         let name = helper.inputs[i].name
-        if operand == name || operand.starts_with("${name}.") {
+        if operand == name || operand.starts_with("${name}.") || operand.starts_with("${name}[") {
             return project_path(call, i, operand[name.len()..])
         }
     }
@@ -237,7 +251,7 @@ priv fn forwarded_path(operand: str, helper: Revision, call: ForwardedCall, keep
 
 priv fn projected_input(operand: str, paths: Vec<ParameterPath>, call: ForwardedCall, keep_local: bool = false) -> Option<str> {
     for path in paths {
-        if operand != path.name && !operand.starts_with("${path.name}.") { continue }
+        if operand != path.name && !operand.starts_with("${path.name}.") && !operand.starts_with("${path.name}[") { continue }
         return project_path(call, path.slot, "${path.suffix}${operand[path.name.len()..]}")
     }
     if keep_local { return .Some(operand.clone()) }
@@ -335,6 +349,15 @@ priv fn map_conditions(mut rows: Vec<Condition>, rev: Revision, inputs: Forwarde
     }
 }
 
+priv fn guard_argument(mut c: Condition, helper: Revision, call: ForwardedCall, id: str) -> Option<str> {
+    map_source(mut c, helper, call)
+    if call.argument.is_some() && helper.inputs.len() == 1 && c.alias == helper.inputs[0].name {
+        c.source = call.argument.clone()
+        return .Some("\u{0}argument")
+    }
+    forwarded_path(c.alias, helper, call, c.helper == id || c.source.is_some())
+}
+
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) -> Vec<Condition> {
     let helpers = matches.helpers.get_str(key) ?? []
     let inputs = prior_inputs(old, new)
@@ -354,9 +377,7 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, matc
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
-                map_source(mut target, helper, call)
-                let local = target.helper == id || target.source.is_some()
-                let .Some(mapped) = forwarded_path(target.alias, helper, call, local) else { continue }
+                let .Some(mapped) = guard_argument(mut target, helper, call, id) else { continue }
                 name = mapped.clone()
                 forward_list(mut target, helper, call, name, new.result_shape, callee)
                 forward_predicate(mut target, helper, call)

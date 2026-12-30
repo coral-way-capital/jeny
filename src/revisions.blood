@@ -248,16 +248,34 @@ priv fn source_input(t: Vec<Token>, i: u64) -> bool {
     !reserved_method(t[i].text)
 }
 
+priv fn fixed_index(t: Vec<Token>, open: u64, end: u64) -> bool {
+    if open + 3 > end || word(t, open) != "[" || word(t, open + 2) != "]" { return false }
+    threshold_number(t, open + 1, false).is_some()
+}
+
+priv fn source_path(t: Vec<Token>, start: u64, end: u64) -> str {
+    let path = ""
+    for i in start..end { path.push(t[i].text) }
+    path
+}
+
 priv fn guard_source(t: Vec<Token>, start: u64, end: u64, suffix: str, presence: u64 = 0) -> GuardSource {
     let source = GuardSource { expression: std.hash.wyhash(suffix, 0) }
-    for i in start..end {
+    let slots: Map<u64, u64> = Map.new()
+    let i = start
+    while i < end {
         let token = t[i].text.clone()
+        let slot = work_binding(mut slots, t, i)
+        let next = if slot == 0 { work_path(t, i, end) } else { i }
         if i == presence { token = "indexOf" }
-        else if source_input(t, i) {
-            source.inputs.push(move token)
+        else if slot > 0 { token = "\u{0}${slot}" }
+        else if next > i {
+            if fixed_index(t, next, end) { next += 3 }
+            source.inputs.push(source_path(t, i, next))
             token = "\u{0}input"
         }
         source.expression = std.hash.wyhash(token, source.expression)
+        i = std.num.max(i + 1, next)
     }
     source
 }
@@ -347,4 +365,12 @@ priv fn mapped_source(source: GuardSource, rev: Revision, call: ForwardedCall) -
         result.inputs[i] = path.clone()
     }
     .Some(move result)
+}
+
+// A matching local name in a new helper is insufficient if both values
+// can be traced and the check now reads a different input.
+priv fn different_guard_value(a: Condition, b: Condition) -> bool {
+    if !a.early || b.helper.is_empty() || b.flow.list.is_some() { return false }
+    if a.receiver.is_some() && b.receiver.is_some() { return a.receiver != b.receiver }
+    a.source.is_some() && b.source.is_some() && a.source != b.source
 }
