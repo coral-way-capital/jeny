@@ -269,7 +269,7 @@ A zero count costs zero points.
 | `other` | Other scan findings per 1,000 code lines | 30 | 10 |
 | `cycles` | Cyclic dependency components, including type-only groups | 15 | 3 |
 
-`score` is numeric. `health` records `code_lines` and each component's
+On a complete scan, `score` is numeric. `health` records `code_lines` and each component's
 `count`, `penalty` and `max_penalty`. The `saturation_percent` is the
 percentage of the maximum penalty already charged. At 90% or more,
 `near_saturation` is true and text reports mark the component as near
@@ -280,8 +280,14 @@ These describe complete snapshots before report filters or changed-file
 selection. Exclusions, disabled checks, thresholds and rule exceptions
 can affect comparisons. Suppressed scan findings and suppression notices
 are omitted from the numerator. Cycles are counted directly from the
-dependency graph. Incomplete input withholds the score. Use it to track
-a project under consistent settings. Findings determine quality checks.
+dependency graph. Use consistent settings to track a project over time.
+Findings determine quality checks.
+
+An incomplete `scan` or `check` exits with status 2. In JSON, `score` and
+`health` are both `null`. The `score_unavailable_reason` field explains the
+first warning. Check `warnings` for all affected paths. A file that
+disappeared during the scan has a different warning from one that exceeded
+the 4 MiB size limit.
 
 ## Metrics and silent failures
 
@@ -295,6 +301,9 @@ the following measurements.
 
 - `lines` measures a function’s own code lines for `function-lines`.
   Recognized nested functions and callbacks are measured separately.
+  Direct callbacks with literal test titles include the title and kind in
+  their names, such as `describe("orders") [suite registration]` and
+  `it("adds an item") [test body]`. Both use the same line limit.
   Shared lines count once per function. The source range and file-wide
   code line count still cover the entire function. Add `--line-ranges`
   to `scan`, `check` or `metrics` to see the counted lines. With `--json`,
@@ -322,8 +331,10 @@ the following measurements.
 When a catch sets a boolean flag and the function immediately returns it,
 Jeny can cite a same-file `if` or ternary that checks the call directly or
 tests the first use of a local initialized from it. Jeny follows up to
-two wrappers that return the flag in a plain object. A caller can check
-`result.failed` or destructure the property into a local constant. For
+two wrappers that return the flag in a plain object. It also follows a
+unique local wrapper that only returns the call. A caller can check
+`result.failed`, destructure the property into a local constant or pass
+the object to one local decision function that checks the property. For
 a flag set to `true` on failure, `if (result.failed || blocked)` also
 selects the branch on failure. The warning stays visible. JSON marks the
 finding with `"confidence":"low"` when every known use checks the flag.
@@ -685,9 +696,10 @@ helper alone need not fail CI.
   passes `{items: rows}`. Spreads, computed keys and inconsistent values
   at repeated calls can prevent a match. Review can follow a guard through up to four more
   new wrappers that directly delegate and
-  forward the checked input. For silent web handlers,
-  review reserves matching attempts and fallbacks across files, then
-  checks normalized calls and direct local wrappers. A trailing comma in
+  forward the checked input. For silent web handlers, review first pairs
+  matching attempts and fallbacks in the same enclosing function, even
+  if it moved. It then checks the remaining occurrences across functions,
+  including normalized calls and direct local wrappers. A trailing comma in
   a multiline call or after a promise catch callback can change without
   creating a new finding. Review uses the last outer call in a `try`
   block, so a setup call can move out of the block. If a parse failure
@@ -696,9 +708,12 @@ helper alone need not fail CI.
   parser, input and loop, and warns if the catch covers additional work,
   even when the handler still uses `continue`. If a callback moves outside
   the catch, `catch-scope-narrowed` reports that its errors can propagate.
-  When a list previously included the direct result of `JSON.parse`,
-  `valid-null-skipped` points out that the new skip drops a valid JSON
-  `null` along with malformed inputs.
+  When a list or callback previously received the direct result of
+  `JSON.parse`, `valid-null-skipped` points out that the new skip drops
+  a valid JSON `null` along with malformed inputs. Plain `JSON.parse`
+  without a reviver cannot return `undefined`. A helper can return that
+  value on failure and the caller can use `=== undefined` to keep valid
+  `null` values. Loose equality would discard them.
   Scan still reports the fallback and cites the caller's branch.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
@@ -710,10 +725,14 @@ helper alone need not fail CI.
   Review follows simple destructured names back to their input fields.
   For a renamed local in an extracted helper, review can match a unique
   constant initializer and its inputs. An `indexOf(label) < 0` test can
-  become `!text.includes(label)` on the same text and label.
+  become `!text.includes(label)` on the same text and label. Review cites
+  the call when an extracted helper drops or reverses the label check.
+  A change from `!value` to `value === undefined` can change the result
+  for the empty string.
   An early `return undefined` can also move to a helper that supplies
   `[]` to a final `for...of` loop. Review checks that zero iterations
-  still lead to `undefined`. A nonempty fallback can trigger a warning.
+  still lead to `undefined`. A nonempty fallback can trigger a warning,
+  including in a conditional expression or after an optional call.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
   show a changed threshold or a missing early exit. In a range check,
@@ -727,9 +746,11 @@ helper alone need not fail CI.
   `return` or `continue` followed by the same statements. Review compares
   when that work runs, including after a shared `Number.isFinite` check,
   inside a loop or in an extracted helper. A nested branch at the end
-  of an iteration can become another `continue`. Review follows a direct
-  return into a unique helper and checks renamed inputs and shared
-  trailing results when an update moves behind an early exit.
+  of an iteration can become another `continue`. A changed inner threshold
+  is reported separately from the outer comparison. Review follows a direct
+  return into a unique helper and checks renamed inputs, an unmodified
+  local `const` alias of a list and shared trailing results when an update
+  moves behind an early exit.
   For a negated validator such as `if (!valid(items))`, review follows
   comparisons returned directly or in a boolean expression. It applies
   the caller's negation and cites that call when a boundary changes.

@@ -106,6 +106,8 @@ exit codes cover all matching results, including those beyond the text limit.
 A complete scan shows a 0–100 health score and the points lost to
 function limits, duplication, other findings and dependency cycles.
 Penalty saturation shows how close each component is to its cap.
+For an incomplete scan, JSON keeps `score` and `health` as `null` and
+explains why in `score_unavailable_reason`.
 Review shows both snapshots and uses each revision's own allowlist
 for its health score. Use the same settings when comparing scores.
 The [score formula and filters](COMMANDS.md#summaries-and-health)
@@ -278,6 +280,8 @@ Jeny compares tokens within and across files. JavaScript and TypeScript
 share one comparison group. Rust and Blood each have their own. Whitespace
 between tokens and comments are ignored. Jeny finds candidates using rolling
 fingerprints and verifies the sequences before reporting them.
+Matches stop at recognized test case boundaries. Each fragment must
+meet both `--min-tokens` and `--min-lines` on its own.
 
 `duplicate` preserves every token spelling. `renamed-duplicate` allows
 consistent renaming of simple parameters and local bindings, including
