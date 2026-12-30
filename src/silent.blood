@@ -424,42 +424,66 @@ priv fn consumer_parameter(t: Vec<Token>, s: Scope, open: u64, obj: HandlerBody)
         let stop = field_end(t, arg, t[open].mate)
         let next = typed_param_end(t, param, end)
         if next > end { return .None }
-        if arg == obj.start && stop == obj.end && t[param].previous == std.u32.MAX { return .Some(param) }
+        if arg == obj.start && stop == obj.end { return .Some(param) }
         param = next + 1
         arg = stop + 1
     }
     .None
 }
 
+priv fn consumer_open(t: Vec<Token>, calls: LocalCalls, obj: HandlerBody) -> Option<u64> {
+    if !sole_use(calls, obj) { return .None }
+    let close = spread_close(t, obj.end)
+    if word(t, close) != ")" || t[close].mate == 0 || t[close].mate >= obj.start { return .None }
+    .Some(t[close].mate)
+}
+
+priv fn direct_consumer(t: Vec<Token>, scopes: Vec<Scope>, owner: u64, values: Vec<HandlerBody>) -> bool {
+    if values.is_empty() { return false }
+    let cursor: u64 = 0
+    for value in values {
+        if handler_scope(scopes, mut cursor, value.start) != owner { return false }
+    }
+    for i in scopes[owner].first..values[0].start {
+        if t[i].text == "throw" || (t[i].text == "return" && expression_end(t, i) <= values[0].start) { return false }
+    }
+    true
+}
+
 // Follow one local consumer only. Check every use of its parameter with
 // the same write and escape checks as an object read in the caller.
 priv fn consumer_values(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, obj: HandlerBody, field: str, mut via: str) -> Vec<HandlerBody> {
-    if !sole_use(calls, obj) { return [] }
-    let close = spread_close(t, obj.end)
-    if word(t, close) != ")" || t[close].mate == 0 || t[close].mate >= obj.start { return [] }
-    let open = t[close].mate
+    let .Some(open) = consumer_open(t, calls, obj) else { return [] }
     let .Ok(owner) = try calls.targets.get(open - 1) else { return [] }
     if unique_call(calls, owner) != .Some(open - 1) { return [] }
     let s = scopes[owner]
     let .Some(param) = consumer_parameter(t, s, open, obj) else { return [] }
+    if t[param].previous != std.u32.MAX { return [] }
     let .Ok(read) = try calls.reads.get(param) else { return [] }
     if read < s.first || read >= s.limit { return [] }
     let values = property_values(t, HandlerBody { start: read, end: read + 1 }, field, calls)
-    if values.is_empty() { return [] }
-    let cursor: u64 = 0
-    for value in values {
-        if handler_scope(scopes, mut cursor, value.start) != owner { return [] }
-    }
-    for i in s.first..values[0].start {
-        if t[i].text == "throw" || (t[i].text == "return" && expression_end(t, i) <= values[0].start) { return [] }
-    }
+    if !direct_consumer(t, scopes, owner, values) { return [] }
     via = flag_step(via, "${s.name}()")
     values
 }
 
+priv struct FlagPath {
+    via: str,
+    transferred: bool = false,
+}
+
+priv fn check_flag_read(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, path: FlagPath) {
+    if checked_flag(t, value, branch.positive) is .Some(line) {
+        branch.line = line
+        branch.via = path.via.clone()
+    } else if !path.transferred {
+        check_property(mut branch, t, scopes, calls, value, FlagPath { via: path.via.clone(), transferred: true })
+    } else { branch.unchecked = true }
+}
+
 // Only follow a second transfer when this exact value is returned in a
 // plain object. Bound the walk even if wrappers call one another.
-priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, via: str, depth: u64 = 0) {
+priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, path: FlagPath) {
     let cursor: u64 = 0
     let owner = handler_scope(scopes, mut cursor, value.start)
     let .Some(sites) = calls.sites.get_view(owner) else { branch.unchecked = true; return }
@@ -467,19 +491,12 @@ priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>
     if field.is_empty() { branch.unchecked = true; return }
     if calls.escaped.contains(owner) { branch.unchecked = true }
     for i in sites {
-        let path = flag_step(via, "${scopes[owner].name}().${field}")
-        let .Some(obj) = signal_use(t, scopes, calls, owner, i, mut path) else { branch.unchecked = true; continue }
+        let step = FlagPath { via: flag_step(path.via, "${scopes[owner].name}().${field}"), transferred: path.transferred }
+        let .Some(obj) = signal_use(t, scopes, calls, owner, i, mut step.via) else { branch.unchecked = true; continue }
         let values = property_values(t, obj, field, calls)
-        if values.is_empty() { values = consumer_values(t, scopes, calls, obj, field, mut path) }
+        if values.is_empty() { values = consumer_values(t, scopes, calls, obj, field, mut step.via) }
         if values.is_empty() { branch.unchecked = true }
-        for use_at in values {
-            if checked_flag(t, use_at, branch.positive) is .Some(line) {
-                branch.line = line
-                branch.via = path.clone()
-            } else if depth == 0 {
-                check_property(mut branch, t, scopes, calls, use_at, path, depth + 1)
-            } else { branch.unchecked = true }
-        }
+        for use_at in values { check_flag_read(mut branch, t, scopes, calls, use_at, step) }
     }
 }
 
@@ -493,7 +510,7 @@ priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, sc
         if signal_branch(t, value.start, value.end) is .Some(line) {
             branch.line = line
             branch.via = move via
-        } else { check_property(mut branch, t, scopes, calls, value, via) }
+        } else { check_property(mut branch, t, scopes, calls, value, FlagPath { via: move via }) }
     }
     branch
 }
@@ -516,6 +533,11 @@ priv fn cite_branch(mut row: Finding, branch: FlagBranch) {
     row.evidence.push(Evidence { role: "caller branch", location: at_line(row.location.path, branch.line), detail: move detail })
 }
 
+priv fn catch_owner(path: str, t: Vec<Token>, scopes: Vec<Scope>, scope: u64) -> str {
+    if scope >= scopes.len() || scopes[scope].name == "<anonymous>" { return "" }
+    metric_name_id(path, t[scopes[scope].head].line, scopes[scope].name)
+}
+
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
@@ -534,9 +556,7 @@ priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: L
         }
         if facts.command is .Review && is_web(lang) {
             let site = catch_identity(t, i, kind, scopes, locals)
-            if scope < scopes.len() && scopes[scope].name != "<anonymous>" {
-                site.owner = metric_name_id(path, t[scopes[scope].head].line, scopes[scope].name)
-            }
+            site.owner = catch_owner(path, t, scopes, scope)
             facts.review.catches.insert(report.findings.len(), move site)
         }
         report.findings.push(Finding {
