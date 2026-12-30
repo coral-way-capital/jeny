@@ -407,14 +407,17 @@ function next(n) { return go(n + 2, true); }""")
             row, = self.report("drift")["findings"]
             return row
 
-        for body in ("select({ page: current %s })", "go(state.page %s)", "setPage((n) => n %s)"):
+        for body in ("select({ page: current %s })", "go(state.page %s)", "setPage((n) => n %s)",
+                     "set('page', current %s)", "state.page = state.page %s"):
             row = compare(body=body)
             self.assertEqual(row["rule"], "likely-inverse")
             self.assertEqual([e["location"]["line"] for e in row["evidence"]], [3, 4])
-        row = compare("+ 2")
-        self.assertEqual((row["rule"], row["before"], row["after"]), ("inconsistent-duplicate", "- 1", "+ 2"))
+        for body in ("select({ page: current %s })", "state.page = state.page %s"):
+            row = compare("+ 2", body=body)
+            self.assertEqual((row["rule"], row["before"], row["after"]), ("inconsistent-duplicate", "- 1", "+ 2"))
         self.assertEqual(compare(gap="    <span>More</span>\n")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
+        self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
 
     def test_drift_groups_the_same_tokens_in_parent_and_callback(self):
         source = """export function first() { return run(() => reply({ code: 410, ok: false })); }
