@@ -1475,6 +1475,41 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
             row, = self.review("--rule=guard-removed", *args, code=1)["findings"]
             self.assertEqual(row["before"], "chunk.length > 8192")
 
+    def test_range_guards_match_each_limit_once_and_report_either_removed_bound(self):
+        template = """import { Input } from './types';
+export function read(input: Input) {
+  const { size } = input;
+  %s
+  return size;
+}"""
+        checks = (
+            "if (!Number.isInteger(size)) throw bad(); if (size < 1) throw bad(); if (size > 99) throw bad();",
+            "if (size < 1 || size > 99) throw bad();",
+            "if (!Number.isInteger(size) || size < 1 || size > 99) throw bad();",
+        )
+        args = ("before", "after", "--fail-on-findings")
+        for check in checks:
+            source = template % check
+            self.write("before/read.ts", source)
+            edited = source.replace("import {", "import type {")
+            self.write("after/read.ts", edited)
+            self.assertFalse(self.review(*args)["findings"])
+            for comparison, replacement, value in (("size > 99", "size > 100", "100"),
+                                                   ("size < 1", "size < 2", "1")):
+                self.write("after/read.ts", edited.replace(comparison, replacement))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual((row["rule"], row["before"], row["after"]), ("threshold-change", comparison, replacement))
+                self.assertIn(value, row["examples"])
+                removed = edited.replace(f"if ({comparison}) throw bad();", "")
+                if removed == edited:
+                    removed = edited.replace(comparison + " || ", "").replace(" || " + comparison, "")
+                self.write("after/read.ts", removed)
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual((row["rule"], row["before"]), ("guard-removed", comparison))
+        self.write("after/read.ts", edited.replace("< 1", "< 2").replace("> 99", "> 100"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual([r["rule"] for r in rows], ["threshold-change", "threshold-change"])
+
     def test_import_edit_preserves_integer_guards_on_unpacked_fields(self):
         original = """import { Packet } from "./types";
 export function read(packet: Packet) {

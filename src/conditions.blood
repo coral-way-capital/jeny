@@ -88,6 +88,26 @@ priv fn exits_early(t: Vec<Token>, start: u64) -> bool {
     }
 }
 
+// An earlier term in a compound if guards the same exit as the final
+// term. Exclude an argument inside a call or a ternary expression.
+priv fn compound_exit(t: Vec<Token>, c: Condition) -> bool {
+    if c.early { return true }
+    let start = c.start
+    let end = c.end
+    enclosing_parentheses(t, mut start, mut end)
+    match word(t, end) {
+        "||" | "&&" => {},
+        _ => return false,
+    }
+    let close = end
+    while close < t.len() && t[close].text != ")" { close = after_group(t, close) }
+    if close >= t.len() || !exits_early(t, close) { return false }
+    let open = t[close].mate
+    if before(t, open) != "if" { return false }
+    let first = open + 1
+    logical_term(t, mut first, mut close, start) && first == start && close == end
+}
+
 priv fn reverse_comparison(op: str) -> str {
     match op {
         "<" => ">",
@@ -394,23 +414,50 @@ priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
     else { ids.insert(key.clone(), i) }
 }
 
-priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
+@derive(Copy)
+priv enum GuardKey { Exact, Value, Direction, Operand }
+
+priv fn guard_key(c: Condition, by: GuardKey) -> str {
+    match by {
+        .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
+        .Value => "${c.alias}\u{0}${c.value}",
+        .Direction => "${c.alias}\u{0}${at(c.operator, 0)}",
+        .Operand => c.alias.clone(),
+    }
+}
+
+priv struct GuardPairs {
+    old: Map<u64, u64> = Map.new(),
+    new: Map<u64, u64> = Map.new(),
+    remaining: Map<str, u64> = Map.new(),
+}
+
+priv fn condition_index(entries: Vec<Condition>, used: Map<u64, u64>, by: GuardKey) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
-        let c = entries[i]
-        index_position(mut ids, c.alias, i)
-        index_position(mut ids, "${c.alias}\u{0}${c.value}", i)
+        if !used.contains(i) { index_position(mut ids, guard_key(entries[i], by), i) }
     }
     ids
 }
 
-priv fn counterpart(a: Condition, old: Map<str, u64>, new: Map<str, u64>) -> Option<u64> {
-    let key = "${a.alias}\u{0}${a.value}"
-    if !new.contains(key) { key = a.alias.clone() }
-    if (old.get_str(key) ?? std.u64.MAX) == std.u64.MAX { return .None }
-    let k = new.get_str(key) ?? std.u64.MAX
-    if k == std.u64.MAX { return .None }
-    .Some(k)
+// Reserve unchanged comparisons first. A surviving lower bound cannot
+// account for a removed upper bound on the same operand.
+priv fn pair_guards(sources: Vec<Condition>, targets: Vec<Condition>) -> GuardPairs {
+    let pairs = GuardPairs {}
+    for by in [GuardKey.Exact, GuardKey.Value, GuardKey.Direction, GuardKey.Operand] {
+        if pairs.old.len() == sources.len() { break }
+        let left = condition_index(sources, pairs.old, by)
+        let right = condition_index(targets, pairs.new, by)
+        for key in left.keys_view() {
+            let i = left.get_str(key) ?? std.u64.MAX
+            let j = right.get_str(key) ?? std.u64.MAX
+            if i == std.u64.MAX || j == std.u64.MAX { continue }
+            pairs.old.insert(i, j)
+            pairs.new.insert(j, i)
+        }
+        if by is .Operand { pairs.remaining = move right }
+    }
+    pairs
 }
 
 priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
@@ -427,10 +474,10 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     if old.conditions.is_empty() { return }
     let sources = mapped_conditions(old, prior_inputs(old, old))
     let targets = condition_targets(old, new, right, helpers, names)
-    let previous = condition_index(sources)
-    let current = condition_index(targets)
-    for a in sources {
-        if counterpart(a, previous, current) is .Some(i) {
+    let pairs = pair_guards(sources, targets)
+    for k in 0..sources.len() {
+        let a = sources[k]
+        if (try pairs.old.get(k)) is .Ok(i) {
             let b = targets[i]
             if same_boundary(a, b) { continue }
             if right.revisions.get_view(b.helper) is .Some(group) {
@@ -438,7 +485,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
             } else {
                 out.findings.push(changed_condition(old, new, a, b))
             }
-        } else if a.early && !current.contains(a.alias) {
+        } else if a.early && !pairs.remaining.contains(a.alias) {
             out.findings.push(removed_guard(old, new, a))
         }
     }

@@ -707,8 +707,9 @@ helper alone need not fail CI.
   Review follows simple destructured names back to their input fields.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
-  show a changed threshold when the operand is unique, and a missing
-  early exit when no simple comparison remains. A short-circuit render
+  show a changed threshold or a missing early exit. In a range check,
+  unchanged comparisons are matched first so that a remaining minimum
+  cannot hide a changed or removed maximum. A short-circuit render
   such as `items.length > 1 && <Panel />`
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An

@@ -172,6 +172,7 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
     row.flow = guard_flow(t, row, if is_web(rev.family) { limit } else { 0 })
     if is_web(rev.family) {
         row.link = logical_link(t, row)
+        row.early = compound_exit(t, row)
         row.predicate = returned_test(t, rev.result_shape.start, limit, row)
     }
     rev.conditions.push(move row)
