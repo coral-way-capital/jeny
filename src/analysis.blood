@@ -310,15 +310,24 @@ priv fn show_outcome(result: Outcome, opts: Options) -> str {
     out
 }
 
-priv fn emit_outcome(result: Outcome, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if opts.json {
-        write_json(std.json.encode(result))?
-    } else { std.sys.Stdio.write_out(show_outcome(result, opts))? }
+priv fn outcome_status(result: Outcome, opts: Options) -> u8 {
     if !result.warnings.is_empty() { return 2 }
     if opts.fail_on_findings {
         if !result.findings.is_empty() { return 1 }
         if result.tasks is .Some(rows) && !rows.is_empty() { return 1 }
     }
+    if opts.fail_on_unmatched {
+        for row in result.unmatched {
+            if row.changed_file is .Some(true) { return 1 }
+        }
+    }
     0
+}
+
+priv fn emit_outcome(result: Outcome, opts: Options) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.json {
+        write_json(std.json.encode(result))?
+    } else { std.sys.Stdio.write_out(show_outcome(result, opts))? }
+    outcome_status(result, opts)
 }
 

@@ -548,9 +548,16 @@ Add `--fail-on-findings` to exit 1 if any static findings remain after scope
 and filters, or 0 if none remain. An unmatched function alone does not fail
 this check. Command errors and incomplete comparisons return 2 either way.
 
+Use `--fail-on-unmatched` to exit 1 when a selected `unmatched` row has
+`changed_file: true`. This includes new helpers with no earlier counterpart.
+The flag respects `--path` and `--rule`. Even with `--all-files`, unmatched
+rows in unchanged files do not trigger it. Combine the two flags to fail
+on either condition. Both leave the report and finding counts unchanged.
+
 ```sh
 jeny review --since main --explain
 jeny review --last --fail-on-findings --json
+jeny review --since main --fail-on-findings --fail-on-unmatched --json
 jeny review --staged --json --ai-preview
 ```
 
@@ -620,9 +627,11 @@ helper alone need not fail CI.
 - Directory scans pair functions by relative path, language or Blood
   namespace, recognized enclosing scope and name. Two explicit files can
   have different filenames. Line movement and comments do not determine
-  identity. Review also checks unique file contents, function bodies,
-  structural matches, names and shared token sequences for moves and
-  renames. It checks newly called helpers for forwarded arguments, including
+  identity. Repeated anonymous callbacks in one scope match when their
+  token sequences and occurrence counts agree. Review also checks unique
+  file contents, function bodies, structural matches, names and shared token
+  sequences for moves and renames. It checks newly called helpers for
+  forwarded arguments, including
   simple property paths, flat object arguments and destructured parameters.
   A guard on `rows.length` can move to `input.items.length` when the caller
   passes `{items: rows}`. Spreads, computed keys and inconsistent values
@@ -873,7 +882,8 @@ machine-readable output. File locations are one-based and inclusive.
   also includes `estimated_lines_saved`. The array order is the ranking.
 - `unmatched`, `uncertain` and `kept` are separate from actionable findings.
   Empty optional lists are omitted. `prune --explain` includes the retained
-  paths in `kept`. These categories do not by themselves fail a CI check.
+  paths in `kept`. These categories do not trigger `--fail-on-findings`.
+  Review has a separate `--fail-on-unmatched` option for changed files.
 
 `improve`, `review` and `prune` exit with 0 for a complete report by default. Add
 `--fail-on-findings` to return 1 for any actionable finding. Warnings take

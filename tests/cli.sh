@@ -32,6 +32,7 @@ printf '%s\n' 'jeny 0.12.0' | cmp - "$tmp/out"
 expect_status 0 --help
 contains 'Jeny 0.12.0'
 contains 'Your favorite code janitor'
+contains '--fail-on-unmatched'
 contains 'antigravity (agy)'
 expect_status 0 next demo --agent agy --json
 contains '"agent":"antigravity"'
@@ -242,6 +243,12 @@ contains '"findings":[]'
 printf '%s\n' 'export function f(x){return x >= 25;}' > "$tmp/new.js"
 expect_status 1 review "$tmp/old.js" "$tmp/new.js" --json --fail-on-findings
 contains '"rule":"boundary-change"'
+expect_status 0 review "$tmp/old.js" "$tmp/new.js" --fail-on-unmatched
+printf '%s\n' 'export function extra() { return 1; }' >> "$tmp/new.js"
+expect_status 1 review "$tmp/old.js" "$tmp/new.js" --rule unmatched --fail-on-unmatched --explain
+contains '1 unmatched functions or groups'
+contains 'extra'
+expect_status 2 scan demo --fail-on-unmatched
 expect_status 1 review demo-after demo --json --fail-on-findings
 contains '"rule":"new-renamed-duplicate"'
 contains '"rule":"new-unused-import"'

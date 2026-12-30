@@ -19,6 +19,7 @@ priv struct Revision {
     surface: str = "",
     visible: bool = false,
     family: Language = .JavaScript,
+    callback_digest: u64 = 0,
     body: u64 = 0,
     shape: u64 = 0,
     size: u64 = 0,
@@ -80,6 +81,9 @@ priv fn function_revision(path: str, name: str, t: Vec<Token>, s: Scope) -> Revi
     let visible = before(t, start) == "export" || rust_public(t, start)
     let loc = Location { path: path.clone(), line: t[s.head].line, end_line: t[s.last].last }
     let rev = Revision { name: name.clone(), location: move loc, visible: visible, input_count: s.parameters }
+    if s.name == "<anonymous>" {
+        for i in start..s.last + 1 { rev.callback_digest = std.hash.wyhash(t[i].text, rev.callback_digest) }
+    }
     if visible && s.first > start && s.first - start <= 512 {
         let p = if before(t, start) == ")" { t[start - 1].mate - 1 } else { start - 1 }
         rev.signature = tokens_text(t, p, s.first - 1)

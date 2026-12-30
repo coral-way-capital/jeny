@@ -338,7 +338,7 @@ and has no import check.
 | Exit | Meaning |
 | --- | --- |
 | `0` | Report completed, or a check completed with no findings |
-| `1` | Findings in `check` or with `--fail-on-findings`, rejected check or no patch available with `--patch` |
+| `1` | Findings in `check` or with `--fail-on-findings`, unmatched functions in changed files with `--fail-on-unmatched`, rejected check or no patch available with `--patch` |
 | `2` | Invalid usage, missing inputs, empty explicit scans, stale task, provider failure or incomplete coverage |
 
 For CI, use `jeny review --since <base-commit> --fail-on-findings --json`
@@ -348,6 +348,11 @@ it exits 1 for selected findings and 0 when clean. Command errors such as
 a missing revision return 2. Existing issues that stay unchanged do not fail
 this comparison. A changed condition can still require review even when
 every metric stays the same.
+
+Use `jeny review --fail-on-unmatched` to exit 1 when a selected function or
+group in a changed file has no unambiguous match. Combine both flags to
+check findings and unmatched functions together. Use `--explain` to see
+which functions Jeny could not compare.
 
 The terminal shows scan coverage separately from the quality verdict.
 `Analysis complete` means Jeny reported no scanner warnings for the selected

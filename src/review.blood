@@ -26,6 +26,19 @@ priv fn compare_surface(mut out: Outcome, old: Revision, new: Revision) {
     out.findings.push(move row)
 }
 
+// Use the full callback tokens, including parameters and nested bodies.
+// A repeated callback must have the same multiplicity on both sides.
+priv fn unchanged_callbacks(old: Vec<Revision>, new: Vec<Revision>) -> bool {
+    if old.len() != new.len() || !old[0].name.ends_with("<anonymous>") { return false }
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    for r in old { before.push(r.callback_digest) }
+    for r in new { after.push(r.callback_digest) }
+    before.sort()
+    after.sort()
+    before == after
+}
+
 priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewIndex, matches: RevisionMatches) {
     let a = left.revisions
     let b = right.revisions
@@ -37,6 +50,7 @@ priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewInde
             continue
         }
         if old.len() != 1 || new.len() != 1 {
+            if unchanged_callbacks(old, new) { continue }
             unpaired(mut out, old[0], "before", "Ambiguous name (${old.len()} before, ${new.len()} after).")
             continue
         }
