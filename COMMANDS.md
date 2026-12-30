@@ -1,4 +1,4 @@
-# Using Jeny 0.13.0
+# Using Jeny 0.14.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -320,8 +320,8 @@ the following measurements.
   Calls that log, retry or perform other recovery need manual inspection.
 
 When a catch sets a boolean flag and the function immediately returns it,
-Jeny can cite a same-file `if` that checks the call directly or tests a
-local initialized by the preceding statement. The warning stays visible.
+Jeny can cite a same-file `if` that checks the call directly or tests the
+first use of a local initialized from it. The warning stays visible.
 If all resolved calls check the flag, JSON marks the finding with
 `"confidence":"low"`. Look for the `caller branch` location in `evidence`.
 
@@ -702,6 +702,8 @@ helper alone need not fail CI.
   even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
   The same holds for `lines.push(...(await render(rows, fields)))`.
+  Review also follows a local spread in the next statement and compares
+  trailing elements when a fresh list is returned directly.
   Passing the list as a single argument adds one element.
   Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
@@ -932,10 +934,12 @@ machine-readable output. File locations are one-based and inclusive.
 - For `improve`, `addresses` contains zero-based indexes into `source_findings`.
   In the demo, `[0, 4]` identifies the import and duplicate. A reuse suggestion
   also includes `estimated_lines_saved`. The array order is the ranking.
-- `unmatched`, `uncertain` and `kept` are separate from actionable findings.
-  Empty optional lists are omitted. `prune --explain` includes the retained
-  paths in `kept`. These categories do not trigger `--fail-on-findings`.
-  Review has a separate `--fail-on-unmatched` option for changed files.
+- `unmatched`, `new_exceptions`, `uncertain` and `kept` are separate from
+  actionable findings. Empty optional lists are omitted.
+  `prune --explain` includes the retained paths in `kept`. These categories
+  do not trigger `--fail-on-findings`.
+  Review offers `--fail-on-unmatched` for changed files and
+  `--fail-on-new-exceptions` for allowlist additions.
 
 `improve`, `review` and `prune` exit with 0 for a complete report by default. Add
 `--fail-on-findings` to return 1 for any actionable finding. Warnings take
