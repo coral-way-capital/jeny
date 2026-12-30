@@ -1,4 +1,4 @@
-# Using Jeny 0.15.0
+# Using Jeny 0.16.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -321,9 +321,11 @@ the following measurements.
 
 When a catch sets a boolean flag and the function immediately returns it,
 Jeny can cite a same-file `if` or ternary that checks the call directly or
-tests the first use of a local initialized from it. A wrapper can also
-return the flag in a plain object, such as `{failed}`, for a caller to
-check with `if (result.failed)`. The warning stays visible. JSON marks the
+tests the first use of a local initialized from it. Jeny follows up to
+two wrappers that return the flag in a plain object. A caller can check
+`result.failed` or destructure the property into a local constant. For
+a flag set to `true` on failure, `if (result.failed || blocked)` also
+selects the branch on failure. The warning stays visible. JSON marks the
 finding with `"confidence":"low"` when every known use checks the flag.
 A discarded result, a write before the check or an unresolved consumer
 keeps ordinary confidence. Look for `caller branch` in `evidence`.
@@ -380,8 +382,9 @@ such as `item: import('./feature').Item` adds a type-only edge. Calling
 can remain unknown.
 `type_only` means every edge is a type import. `runtime_cycle` means a
 cycle survives if all type imports are removed. Both can be false in a
-mixed group. `cycle_summary` counts groups and type-only groups and
-includes up to five shortest representative cycles.
+mixed group. `cycle_summary` counts all selected groups (`cycles`), groups
+with only type imports (`type_only`) and groups with a surviving value
+cycle (`runtime`). It includes up to five shortest representative cycles.
 
 For value components of at least three files, `coupling --explain` can
 suggest up to three alternative cuts. Each `cut_candidates` entry in JSON
@@ -434,8 +437,9 @@ tokens. At 104 × 0.16, `round` gives 17 and `floor` gives 16. This example
 isolates a subexpression. It cannot determine which policy is correct.
 Paired names such as `previousPage` and `nextPage` with opposite unit
 steps get the `likely-inverse` label and keep both locations. So do
-adjacent anonymous handlers that update the same property at the same
-destination. They still appear in findings. A different offset, including
+adjacent handlers in JSX or object properties that update the same
+destination, including steps clamped with `Math.max` or `Math.min`.
+They still appear in findings. A different offset, including
 `- 1` paired with `+ 2`, stays an `inconsistent-duplicate`. When a function
 and its nested callback show the same two differing tokens, one finding
 includes evidence from both contexts.
@@ -689,17 +693,32 @@ helper alone need not fail CI.
   block, so a setup call can move out of the block. If a parse failure
   previously led to `continue`, a local helper can return `null` and let
   the caller immediately skip the same iteration. Review checks the
-  parser, input and loop, and warns if the catch covers additional work.
+  parser, input and loop, and warns if the catch covers additional work,
+  even when the handler still uses `continue`. If a callback moves outside
+  the catch, `catch-scope-narrowed` reports that its errors can propagate.
+  When a list previously included the direct result of `JSON.parse`,
+  `valid-null-skipped` points out that the new skip drops a valid JSON
+  `null` along with malformed inputs.
   Scan still reports the fallback and cites the caller's branch.
   Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. In JavaScript and TypeScript,
-  the integer can also come from an unambiguous file-level `const`.
+  the integer can also come from an unambiguous file-level `const`
+  or a named import of such a constant from another scanned file.
+  A change to the exported value can appear at its declaration with
+  the comparison included as evidence.
   Review follows simple destructured names back to their input fields.
+  For a renamed local in an extracted helper, review can match a unique
+  constant initializer and its inputs. An `indexOf(label) < 0` test can
+  become `!text.includes(label)` on the same text and label.
+  An early `return undefined` can also move to a helper that supplies
+  `[]` to a final `for...of` loop. Review checks that zero iterations
+  still lead to `undefined`. A nonempty fallback can trigger a warning.
   Digit separators and common Rust and Blood integer suffixes are
   supported. Jeny checks the boundary and adjacent values. It can also
-  show a changed threshold when the operand is unique, and a missing
-  early exit when no simple comparison remains. A short-circuit render
+  show a changed threshold or a missing early exit. In a range check,
+  unchanged comparisons are matched first so that a remaining minimum
+  cannot hide a changed or removed maximum. A short-circuit render
   such as `items.length > 1 && <Panel />`
   can become `if (items.length <= 1) return null` followed by the same JSX
   tag. Review compares the condition under which the tag is shown. An
@@ -707,14 +726,18 @@ helper alone need not fail CI.
   In JavaScript and TypeScript, a positive `if` can become an early
   `return` or `continue` followed by the same statements. Review compares
   when that work runs, including after a shared `Number.isFinite` check,
-  inside a loop or in an extracted helper.
+  inside a loop or in an extracted helper. A nested branch at the end
+  of an iteration can become another `continue`. Review follows a direct
+  return into a unique helper and checks renamed inputs and shared
+  trailing results when an update moves behind an early exit.
   For a negated validator such as `if (!valid(items))`, review follows
   comparisons returned directly or in a boolean expression. It applies
   the caller's negation and cites that call when a boundary changes.
   When a renderer is extracted, one or two positive length checks can
   become an early `return []` when a length is zero. For these list
   branches Jeny also recognizes bare `rows.length` and `!rows.length`.
-  Review checks the inputs and the sequence of elements pushed or returned.
+  The two checks can be combined or nested. Review follows renamed
+  arguments and checks the sequence of elements pushed or returned.
   A nonempty list in the empty case can produce a `boundary-change`
   even when the guard itself is unchanged. Spreading an
   empty list into `lines.push(...render(rows, fields))` adds no lines.
@@ -743,7 +766,9 @@ helper alone need not fail CI.
   TypeScript calls with type arguments and named test callbacks. It
   resolves named and default imports of those functions from local files
   with recognizable assertions. Each call site counts, including calls
-  to a callback returned by a local helper. When a lower assertion count
+  to a callback returned by a local helper. This includes a local callback
+  returned in a plain object and destructured by the caller, as in
+  `const { verify } = await prepare()`. When a lower assertion count
   involves an ambiguous returned callback, review lists the unresolved
   calls in `uncertain`. Recursive paths stop at the repeated call.
   Expansion is limited to 16 levels and 4,096 calls per test. Dynamic

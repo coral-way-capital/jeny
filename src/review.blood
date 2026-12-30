@@ -60,8 +60,7 @@ priv fn compare_revisions(mut out: Outcome, left: ReviewIndex, right: ReviewInde
             unpaired(mut out, old[0], "before", "Ambiguous name (${old.len()} before, ${new.len()} after).")
             continue
         }
-        let helpers = matches.helpers.get_str(key) ?? []
-        compare_conditions(mut out, old[0], new[0], right, helpers, matches.helper_names)
+        compare_conditions(mut out, old[0], new[0], right, matches, key)
         compare_surface(mut out, old[0], new[0])
         compare_inputs(mut out, old[0], new[0])
     }

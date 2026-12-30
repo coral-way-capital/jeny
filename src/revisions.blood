@@ -2,6 +2,7 @@ namespace jeny
 
 priv struct ReviewIndex {
     single: bool = false,
+    limits: GuardLimits = GuardLimits {},
     revisions: Map<str, Vec<Revision>> = Map.new(),
     identities: Map<str, str> = Map.new(),
     lines: Map<str, Vec<CodeLine>> = Map.new(),
@@ -33,6 +34,9 @@ priv struct Revision {
     projections: Vec<ParameterPath> = [],
     fields: Vec<ParameterPath> = [],
     input_count: u64 = 0,
+    guard_body: Option<GuardWork> = .None,
+    loop_call: str = "",
+    loops_over_input: bool = false,
     result_shape: ReturnShape = ReturnShape {},
 }
 
@@ -159,19 +163,21 @@ priv fn enclosing_name(mut frames: Vec<Container>, t: Vec<Token>, mut cursor: u6
     name
 }
 
-priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool, numbers: Map<u64, u64>) {
+priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, global: bool, numbers: Map<u64, GuardNumber>) {
     if !global { body_token(mut rev, t, i) }
-    if !global && is_web(rev.family) && t[i].text == "if" {
-        list_guard(mut rev.conditions, t, i, limit)
-    }
-    if !comparison(t[i].text) { return }
     // A recognized list guard already recorded its comparisons together.
     if !rev.conditions.is_empty() && rev.conditions[rev.conditions.len() - 1].end > i { return }
+    if !global && is_web(rev.family) && t[i].text == "if" {
+        list_guard(mut rev.conditions, t, i, limit)
+        presence_guard(mut rev.conditions, t, i)
+    }
+    if !comparison(t[i].text) { return }
     let .Some(c) = simple_condition(t, i, numbers) else { return }
     let row = c.clone()
     row.flow = guard_flow(t, row, if is_web(rev.family) { limit } else { 0 })
     if is_web(rev.family) {
         row.link = logical_link(t, row)
+        row.early = compound_exit(t, row)
         row.predicate = returned_test(t, rev.result_shape.start, limit, row)
     }
     rev.conditions.push(move row)
@@ -179,7 +185,7 @@ priv fn inspect_token(mut rev: Revision, t: Vec<Token>, i: u64, limit: u64, glob
 
 // A nested body belongs to its own record. Comparing the outer body as
 // well would either double-report a change or pair unrelated branches.
-priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, numbers: Map<u64, u64>) {
+priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, numbers: Map<u64, GuardNumber>) {
     rev.family = if is_web(lang) { Language.JavaScript } else { lang }
     let global = k == scopes.len()
     let i: u64 = if global { 0 } else { scopes[k].first }
@@ -195,7 +201,8 @@ priv fn inspect_range(mut rev: Revision, t: Vec<Token>, scopes: Vec<Scope>, k: u
 
 priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>, spans: Vec<BindingSpan>) {
     collect_cases(mut index, path, lang, t, scopes, spans)
-    let numbers = module_numbers(t, lang, spans, scopes)
+    let returned = returned_names(t, lang)
+    let numbers = module_numbers(t, lang, spans, scopes, path, mut index.limits)
     index.lines.insert(path.clone(), code_lines(t))
     let frames: Vec<Container> = []
     let cursor: u64 = 0
@@ -212,10 +219,158 @@ priv fn collect_review(mut index: ReviewIndex, path: str, lang: Language, t: Vec
         collect_inputs(mut rev, t, scopes[k], spans)
         if is_web(lang) { collect_object_fields(mut rev, t, scopes[k], spans) }
         inspect_range(mut rev, t, scopes, k, lang, numbers)
-        index.revisions.push_entry(move key, move rev)
+        if is_web(lang) {
+            let scope = scopes[k]
+            rev.guard_body = guard_body(t, scope, rev, returned)
+            final_loop_input(mut rev, t, scope)
+            for row in mut rev.conditions { local_guard_source(mut row, t, spans) }
+        }
+        save_revision(mut index, move key, move rev)
     }
     let root = Revision { name: "<module>", location: at_line(path, 1) }
     inspect_range(mut root, t, scopes, scopes.len(), lang, numbers)
-    index.revisions.push_entry("${file}\u{0}<module>", move root)
+    save_revision(mut index, "${file}\u{0}<module>", move root)
 }
 
+// A renamed local can still be traced to the same initializer. Keep
+// operators, field names, methods and literals, then map each free input
+// through the call that supplies the helper's arguments.
+@derive(Eq)
+priv struct GuardSource {
+    expression: u64,
+    inputs: Vec<str> = [],
+}
+
+priv fn source_input(t: Vec<Token>, i: u64) -> bool {
+    if !identifier_at(t, i) || atomic_value(t, i) { return false }
+    if before(t, i) == "." || before(t, i) == "?." { return false }
+    if word(t, i + 1) == "(" || word(t, i + 1) == ":" { return false }
+    !reserved_method(t[i].text)
+}
+
+priv fn fixed_index(t: Vec<Token>, open: u64, end: u64) -> bool {
+    if open + 3 > end || word(t, open) != "[" || word(t, open + 2) != "]" { return false }
+    threshold_number(t, open + 1, false).is_some()
+}
+
+priv fn source_path(t: Vec<Token>, start: u64, end: u64) -> str {
+    let path = ""
+    for i in start..end { path.push(t[i].text) }
+    path
+}
+
+priv fn guard_source(t: Vec<Token>, start: u64, end: u64, suffix: str, presence: u64 = 0) -> GuardSource {
+    let source = GuardSource { expression: std.hash.wyhash(suffix, 0) }
+    let slots: Map<u64, u64> = Map.new()
+    let i = start
+    while i < end {
+        let token = t[i].text.clone()
+        let slot = work_binding(mut slots, t, i)
+        let next = if slot == 0 { work_path(t, i, end) } else { i }
+        if i == presence { token = "indexOf" }
+        else if slot > 0 { token = "\u{0}${slot}" }
+        else if next > i {
+            if fixed_index(t, next, end) { next += 3 }
+            source.inputs.push(source_path(t, i, next))
+            token = "\u{0}input"
+        }
+        source.expression = std.hash.wyhash(token, source.expression)
+        i = std.num.max(i + 1, next)
+    }
+    source
+}
+
+priv fn constant_expression(t: Vec<Token>, spans: Vec<BindingSpan>, pos: u64) -> Option<HandlerBody> {
+    if pos >= t.len() || t[pos].previous == 0 { return .None }
+    let decl = spans[pos].declaration
+    if !constant_at(t, decl) || spans[decl].assigned { return .None }
+    let .Some(first) = initializer_value(t, decl - 1, pos) else { return .None }
+    let end = expression_end(t, first)
+    if end >= pos || end - first > 128 || !initializer_ends(t, first, end) { return .None }
+    .Some(HandlerBody { start: first, end: end })
+}
+
+// A normalized receiver may itself have a new local name. Keep its
+// initializer as a second way to identify the same lookup.
+priv fn lookup_receiver(t: Vec<Token>, spans: Vec<BindingSpan>, first: u64, end: u64) -> Option<GuardSource> {
+    if word(t, first + 1) != "." || word(t, first + 3) != "(" { return .None }
+    let method = word(t, first + 2)
+    if method != "indexOf" && method != "includes" { return .None }
+    let .Some(init) = constant_expression(t, spans, first) else { return .None }
+    let receiver = guard_source(t, init.start, init.end, "")
+    let lookup = guard_source(t, first + 3, end, "${receiver.expression}")
+    for name in move receiver.inputs { lookup.inputs.push(move name) }
+    .Some(move lookup)
+}
+
+priv fn local_guard_source(mut c: Condition, t: Vec<Token>, spans: Vec<BindingSpan>) {
+    if c.presence {
+        let first = if word(t, c.start) == "!" { c.start + 1 } else { c.start }
+        c.receiver = lookup_receiver(t, spans, first, c.end)
+        return
+    }
+    let pos = if c.reversed { operand_start(t, c.end) } else { c.start }
+    let .Some(init) = constant_expression(t, spans, pos) else { return }
+    let .Ok(suffix) = try c.operand.strip_prefix(t[pos].text) else { return }
+    c.source = .Some(guard_source(t, init.start, init.end, suffix))
+    if suffix.is_empty() && word(t, init.start + 2) == "indexOf" {
+        c.receiver = lookup_receiver(t, spans, init.start, init.end)
+    }
+}
+
+priv fn single_needle(t: Vec<Token>, open: u64, end: u64) -> bool {
+    if word(t, open) != "(" || after_group(t, open) != end { return false }
+    if open + 3 == end { return true }
+    !argument_path(t, open + 1, end - 1).is_empty()
+}
+
+// indexOf(needle) < 0 tests absence. Only match a whole includes call
+// with the same receiver and argument, without a different start offset.
+priv fn presence_guard(mut rows: Vec<Condition>, t: Vec<Token>, guard: u64) {
+    if word(t, guard + 1) != "(" || !paired(t, guard + 1) { return }
+    let negated = word(t, guard + 2) == "!"
+    let first = if negated { guard + 3 } else { guard + 2 }
+    let end = t[guard + 1].mate
+    let open = input_path_end(t, first, end)
+    if open < first + 3 || before(t, open) != "includes" { return }
+    if !single_needle(t, open, end) { return }
+    rows.push(Condition {
+        operand: tokens_text(t, guard + 2, end), operator: if negated { "<" } else { ">=" },
+        value: 0, line: t[guard].line, start: guard + 2, end: end, presence: true,
+        source: .Some(guard_source(t, first, end, "", open - 1)),
+    })
+}
+
+priv fn source_key(origin: Option<GuardSource>) -> str {
+    let .Some(source) = origin else { return "" }
+    "${source.expression}\u{0}${std.text.join(source.inputs, "\u{0}")}"
+}
+
+priv fn map_source(mut c: Condition, rev: Revision, call: ForwardedCall) {
+    c.source = project_source(c.source, rev, call)
+    c.receiver = project_source(c.receiver, rev, call)
+    c.flow.work = project_work(c.flow.work, rev, call)
+    c.flow.after_exit = project_work(c.flow.after_exit, rev, call)
+}
+
+priv fn project_source(origin: Option<GuardSource>, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
+    let .Some(source) = origin else { return .None }
+    mapped_source(source, rev, call)
+}
+
+priv fn mapped_source(source: GuardSource, rev: Revision, call: ForwardedCall) -> Option<GuardSource> {
+    let result = source.clone()
+    for i in 0..source.inputs.len() {
+        let .Some(path) = forwarded_path(source.inputs[i], rev, call, true) else { return .None }
+        result.inputs[i] = path.clone()
+    }
+    .Some(move result)
+}
+
+// A matching local name in a new helper is insufficient if both values
+// can be traced and the check now reads a different input.
+priv fn different_guard_value(a: Condition, b: Condition) -> bool {
+    if !a.early || b.helper.is_empty() || b.flow.list.is_some() { return false }
+    if a.receiver.is_some() && b.receiver.is_some() { return a.receiver != b.receiver }
+    a.source.is_some() && b.source.is_some() && a.source != b.source
+}

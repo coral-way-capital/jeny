@@ -174,6 +174,94 @@ export function route() {
             escaped = self.signal_report(wrapper + caller + f"other({name});")
             self.assertNotIn("confidence", escaped)
 
+    def test_failure_flag_survives_a_second_property_transfer(self):
+        source = """function read() {
+  const failed = attempt();
+  return { failed, value: 1 };
+}
+async function relay() {
+  const result = read();
+  return { failed: result.failed };
+}
+export async function route() {
+  const status = await relay();
+  if (status.failed) retry();
+}
+"""
+        for code in (source, source.replace("failed:", "bad:").replace("status.failed", "status.bad"),
+                     source.replace("failed: result.failed };", "failed: result.failed } as const;"),
+                     source.replace("const result", "const { failed }").replace("failed: result.failed", "failed"),
+                     source.replace("failed: result.failed", "value: result.value, failed: result.failed"),
+                     source.replace("failed: result.failed", "failed: result.failed, value: result.value"),
+                     source.replace("status.failed", "status.failed || blocked")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            evidence, = row["evidence"]
+            self.assertEqual(evidence["location"]["line"], 16)
+            for name in ("attempt", "read", "relay"):
+                self.assertIn(name, evidence["detail"])
+        for work in ("result.failed = false;", "const alias = result; alias.failed = false;",
+                     "consume(result);", "if (cached) return cached;"):
+            row = self.signal_report(source.replace("return { failed:", work + " return { failed:"))
+            self.assertNotIn("confidence", row)
+            self.assertNotIn("evidence", row)
+        for code in (source.replace("failed: result.failed", "failed: result.failed, raw: result"),
+                     source.replace("retry();", "retry(); status.failed = false;"),
+                     source.replace("retry();", "retry(); consume(status);"),
+                     source.replace("retry();", "retry(); const alias = status; alias.failed = false;")):
+            self.assertNotIn("confidence", self.signal_report(code))
+        for use in ("relay();", "subscribe(relay);", "read();"):
+            row = self.signal_report(source + use)
+            self.assertNotIn("confidence", row)
+            self.assertIn("Other calls", row["evidence"][0]["detail"])
+
+    def test_failure_flag_destructuring_requires_an_unmodified_checked_binding(self):
+        source = """async function run() { return { failed: attempt(), id: 1 }; }
+export async function route() {
+  const { failed } = await run();
+  if (failed) retry();
+}
+"""
+        for code in (source, source.replace("{ failed }", "{ id, failed: bad }").replace("(failed)", "(bad)"),
+                     source.replace("{ failed } =", "{ failed }: Status ="),
+                     source.replace("{ failed } =", "{ failed }: { failed: boolean } ="),
+                     source.replace("if (failed)", "if (failed || blocked)"),
+                     source.replace("const { failed } = await run();", "const obj = await run(); const { failed } = obj;")):
+            row = self.signal_report(code)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 9)
+        for code in (source.replace("const { failed }", "let { failed }").replace("if (", "failed = false; if ("),
+                     source.replace("{ failed }", "{ other: failed }"),
+                     source.replace("{ failed }", "{ failed = true }"),
+                     source.replace("if (", "use(failed); if ("), source.replace("retry();", "retry(); use(failed);"),
+                     source.replace("if (failed) retry();", "{ const failed = true; if (failed) retry(); }"),
+                     source.replace("await run()", "run()")):
+            self.assertNotIn("confidence", self.signal_report(code))
+
+    def test_forwarded_flag_must_determine_the_short_circuit_branch(self):
+        source = """function run() { return { failed: attempt() }; }
+export function route(blocked) {
+  const result = run();
+  if (%s) retry();
+}
+"""
+        for test in ("result.failed || blocked", "(result.failed) || blocked", "result.failed || ready && blocked",
+                     "result.failed === true || blocked", "(result.failed !== false) || blocked"):
+            row = self.signal_report(source % test)
+            self.assertEqual(row["confidence"], "low")
+            self.assertEqual(row["evidence"][0]["location"]["line"], 9)
+        for test in ("blocked || result.failed", "result.failed && blocked", "!result.failed || blocked",
+                     "result.failed === false || blocked", "result.failed !== true || blocked",
+                     "result.failed || blocked ? a : b", "(result.failed || blocked) && ready",
+                     "read(result.failed || blocked)"):
+            row = self.signal_report(source % test)
+            self.assertNotIn("confidence", row, test)
+            self.assertNotIn("evidence", row, test)
+        self.write("worker.ts", "function attempt() { let ok = true; try { load(); } "
+                   "catch { ok = false; } return ok; }\n" + source % "result.failed || blocked")
+        row, = self.report("scan", "--rule", "silent-failure")["findings"]
+        self.assertNotIn("confidence", row)
+
     def test_sentinel_only_helpers_are_counted_at_each_handler(self):
         def failures(source):
             self.write("input.ts", source)
@@ -424,6 +512,22 @@ function next(n) { return go(n + 2, true); }""")
         self.assertEqual(compare(gap="    <span>More</span>\n")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="calculate(current %s, rate)")["rule"], "inconsistent-duplicate")
         self.assertEqual(compare(body="state.page = state.count %s")["rule"], "inconsistent-duplicate")
+
+    def test_inverse_steps_in_object_properties_and_clamped_click_handlers(self):
+        for template in (
+            "export const actions = {\n  back: () => %s,\n  next: () => %s\n};",
+            "export const buttons = [\n  { onClick: () => %s },\n  { onClick: () => %s }\n];",
+            "export const View = () => <>\n  <a onClick={() => %s}/>\n  <a onClick={() => %s}/>\n</>;",
+        ):
+            for body in ("setPage(state.page %s)", "setPage(Math.max(0, page %s))", "Math.max(0, page %s)"):
+                for left, right, rule in (("- 1", "+ 1", "likely-inverse"),
+                                          ("- 1", "+ 3", "inconsistent-duplicate"),
+                                          ("+ 1", "+ 2", "inconsistent-duplicate")):
+                    source = template % (body % left, body % right)
+                    self.write("controls.tsx", source)
+                    row, = self.report("drift")["findings"]
+                    self.assertEqual(row["rule"], rule, source)
+                    self.assertEqual([e["location"]["line"] for e in row["evidence"]], [2, 3])
 
     def test_drift_groups_the_same_tokens_in_parent_and_callback(self):
         source = """export function first() { return run(() => reply({ code: 410, ok: false })); }

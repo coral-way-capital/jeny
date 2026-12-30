@@ -181,3 +181,130 @@ priv fn compare_inputs(mut out: Outcome, old: Revision, new: Revision) {
     if old.inputs.len() != new.inputs.len() { removed_inputs(mut out, old, new); return }
     for k in 0..old.inputs.len() { discard_input(mut out, old, new, k) }
 }
+
+// An empty iterable can preserve an undefined return if the loop is the
+// only remaining work and its zero-iteration path still returns undefined.
+@derive(Copy, Eq)
+priv enum GuardReturn { Other, Undefined, EmptyList, NonemptyList, EmptyLoop }
+
+priv fn list_result(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
+    if word(t, first) != "[" || after_group(t, first) != end { return .Other }
+    if first + 2 == end { .EmptyList } else { .NonemptyList }
+}
+
+priv fn guard_return(t: Vec<Token>, first: u64, end: u64) -> GuardReturn {
+    if word(t, first) != "return" { return .Other }
+    if end == first + 1 || (end == first + 2 && word(t, first + 1) == "undefined") { return .Undefined }
+    list_result(t, first + 1, end)
+}
+
+priv fn changed_loop_result(a: GuardFlow, b: GuardFlow) -> bool {
+    a.result == .Undefined && (b.result == .EmptyList || b.result == .NonemptyList)
+}
+
+priv fn loop_result_detail(b: GuardFlow) -> str {
+    if b.result == .NonemptyList {
+        return "The former exit returned undefined. A nonempty fallback can now run the loop body."
+    }
+    "Check whether the empty input still leads to the former undefined result."
+}
+
+// Follow a direct call, or the first read of a constant holding just
+// that call. An intervening mutation or an extra wrapper breaks the link.
+priv fn input_provider(t: Vec<Token>, start: u64, end: u64) -> str {
+    if start >= end || !identifier_at(t, start) { return "" }
+    if start + 1 != end {
+        if word(t, start + 1) != "(" || after_group(t, start + 1) != end { return "" }
+        return t[start].text.clone()
+    }
+    bound_provider(t, start)
+}
+
+priv fn bound_provider(t: Vec<Token>, start: u64) -> str {
+    let gap = t[start].previous.to_u64()
+    if gap == 0 || gap >= start || !constant_at(t, start - gap) { return "" }
+    let .Some(value) = initializer_value(t, start - gap - 1, start) else { return "" }
+    if !identifier_at(t, value) || word(t, value + 1) != "(" { return "" }
+    let next = after_group(t, value + 1)
+    if next >= start || !initializer_ends(t, value, next) { return "" }
+    t[value].text.clone()
+}
+
+priv fn undefined_tail(t: Vec<Token>, next: u64, limit: u64) -> bool {
+    if next == limit { return true }
+    let stop = if before(t, limit) == ";" { limit - 1 } else { limit }
+    guard_return(t, next, stop) == .Undefined
+}
+
+priv fn final_loop_input(mut rev: Revision, t: Vec<Token>, s: Scope) {
+    let i = s.first
+    let header = s.limit
+    while i < s.limit {
+        if t[i].text == "for" { header = i + 1 }
+        i = after_group(t, i)
+    }
+    if header >= s.limit || !paired(t, header) || word(t, header + 3) != "of" { return }
+    let close = t[header].mate
+    let body = close + 1
+    let next = if word(t, body) == "{" { after_group(t, body) } else { after_statement(t, guard_statement_end(t, body)) }
+    if !undefined_tail(t, next, s.limit) { return }
+    let first = header + 4
+    rev.loop_call = input_provider(t, first, close)
+    rev.loops_over_input = first + 1 == close && !rev.inputs.is_empty() && rev.inputs[0].read_at == first
+}
+
+priv fn project_loop(mut target: Condition, r: Revision, helper: Revision, callee: str, right: ReviewIndex, names: Map<str, str>) {
+    if target.flow.result != .EmptyList || helper.asynchronous { return }
+    if iterated_call(r, callee, right, names) { target.flow.result = .EmptyLoop }
+}
+
+priv fn iterated_call(r: Revision, provider: str, right: ReviewIndex, names: Map<str, str>) -> bool {
+    if r.loop_call == provider { return true }
+    let name = r.result_shape.call
+    let .Some(call) = r.arguments.get_view(name) else { return false }
+    if call.provider != provider { return false }
+    let .Some(reader) = right.revisions.get_view(helper_id(names, r, name)) else { return false }
+    reader[0].loops_over_input
+}
+
+priv fn shared_input(old: Revision, new: Revision, reader: str) -> str {
+    let .Some(before_call) = old.arguments.get_view(reader) else { return "" }
+    let .Some(after_call) = new.arguments.get_view(reader) else { return "" }
+    if before_call.names.is_empty() || before_call.names[0].is_empty() { return "" }
+    let .Some(source) = new.arguments.get_view(after_call.provider) else { return "" }
+    if source.names.len() != 1 || source.names[0] != before_call.names[0] { return "" }
+    after_call.provider.clone()
+}
+
+// The caller can prepare a window once for several readers. Require the
+// original argument at the same call and a uniquely identified reader.
+priv fn match_loop_inputs(mut m: RevisionMatches, old: Revision, new: Revision, right: ReviewIndex, names: Map<str, str>) {
+    for reader in new.calls {
+        let name = shared_input(old, new, reader)
+        if name.is_empty() { continue }
+        let .Some(id) = right.identities.get_view(metric_name_id(new.location.path, 0, reader)) else { continue }
+        let .Some(key) = m.backward.get_view(id) else { continue }
+        let .Some(group) = right.revisions.get_view(id) else { continue }
+        if !group[0].loops_over_input { continue }
+        let helper = helper_id(names, new, name)
+        let .Some(provider) = right.revisions.get_view(helper) else { continue }
+        let input = ForwardedCall { names: [group[0].inputs[0].name.clone()] }
+        let guards = loop_guards(provider[0], helper, input)
+        if m.loop_guards.contains_str(key) { guards.clear() }
+        m.loop_guards.insert(key.to_owned(), move guards)
+    }
+}
+
+priv fn loop_guards(provider: Revision, helper: str, input: ForwardedCall) -> Vec<Condition> {
+    let guards: Vec<Condition> = []
+    for c in provider.conditions {
+        if c.flow.result != .EmptyList || provider.asynchronous { continue }
+        let target = c.clone()
+        map_source(mut target, provider, input)
+        target.helper = helper.clone()
+        target.flow.result = .EmptyLoop
+        target.alias = forwarded_operand(c.operand, provider, input)
+        guards.push(move target)
+    }
+    guards
+}

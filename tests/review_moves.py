@@ -135,6 +135,51 @@ class ReviewMoves(unittest.TestCase):
         path.write_text(helper + shadow % "await prepare()")
         self.assertIn("3 to 2", self.review(*args, code=1)["findings"][0]["reason"])
 
+    def test_destructured_callback_from_async_helper_counts_each_invocation(self):
+        path = self.write("items.test.ts", """test('items', async () => {
+  expect(first).toBe(1);
+  expect(second).toBe(1);
+  assert(done);
+});""")
+        self.commit()
+        helper = """async function prepare() {
+  const verify = async (n: number) => { expect(n).toBe(1); };
+  return { verify, ready: true };
+}
+"""
+        case = """test('items', async () => {
+  const { verify } = await prepare();
+  await verify(first);
+  await verify(second);
+  assert(done);
+});"""
+        local = case.replace("const { verify } = await prepare();", "const tools = await prepare(); const { verify } = tools;")
+        renamed = case.replace("{ verify }", "{ ready, verify: check }").replace("await verify", "await check")
+        for source in (helper + case, helper + local, helper + renamed, helper + case.replace("{ verify } =", "{ verify }: Tools ="),
+                       helper.replace("ready: true };", "ready: true } as const;") + case):
+            path.write_text(source)
+            result = self.review("--rule", "fewer-assertions", "--fail-on-findings")
+            self.assertEqual(result["findings"], [])
+            self.assertFalse(result.get("uncertain"))
+            path.write_text(source.replace("  await verify(first);", "").replace("  await check(first);", ""))
+            row, = self.review("--rule", "fewer-assertions", "--fail-on-findings", code=1)["findings"]
+            self.assertIn("3 to 2", row["reason"])
+        path.write_text(helper + case.replace("await verify(first);", "{ const verify = other; await verify(first); }"))
+        row, = self.review("--rule", "fewer-assertions")["findings"]
+        self.assertIn("3 to 2", row["reason"])
+        for source in (helper.replace("return", "if (skip) return other; return") + case,
+                       helper.replace("ready: true", "...extra") + case,
+                       helper.replace("ready: true", "verify: other") + case,
+                       helper + case.replace("await prepare()", "prepare()"),
+                       helper + local.replace("const { verify }", "tools.verify = other; const { verify }"),
+                       helper + case.replace("const { verify }", "let { verify }").replace("await verify(first)", "verify = other; await verify(first)")):
+            path.write_text(source)
+            result = self.review()
+            note, = [r for r in result["uncertain"] if r["rule"] == "unresolved-callback"]
+            self.assertEqual([e["location"]["line"] for e in note["evidence"]], [7, 8])
+            row, = [r for r in result["findings"] if r["rule"] == "fewer-assertions"]
+            self.assertIn("3 to 1", row["reason"])
+
     def test_imported_assertions_retain_matcher_location_and_changed_scope(self):
         path = self.write("tests/count.test.ts", "it('counts', () => expect(count).toBe(2));")
         self.commit()
@@ -396,6 +441,8 @@ export function read(lines) {
   }
 }"""
         args = ("--rule=new-silent-failure", "--fail-on-findings")
+        path.write_text(moved.replace("function decode(text)", "const decode = text =>"))
+        self.assertFalse(self.review(*args)["findings"])
         for check in ("if (event === null) continue;", "if (!event) { continue; }",
                       "if (null == event) continue;"):
             path.write_text(moved.replace("if (event === null) continue;", check))
@@ -422,6 +469,155 @@ export function read(lines) {
                            "try { JSON.parse(line); } catch { continue; } emit(event);")):
             path.write_text(source)
             self.assertEqual(len(self.review(*args, code=1)["findings"]), 1)
+
+    def test_parse_catch_expansion_reports_the_newly_protected_transform(self):
+        loop = """export function read(lines, transform) {
+  const result = [];
+  for (const line of lines) {
+    %s
+  }
+  return result;
+}"""
+        original = """let value;
+    try { value = JSON.parse(line); } catch { continue; }
+    result.push(transform(value));"""
+        path = self.write("rows.ts", loop % original)
+        self.commit()
+        helper = """function decode(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+"""
+        caller = loop % """const value = decode(line);
+    if (value === null) continue;
+    result.push(transform(value));"""
+        gate = ("--fail-on-findings",)
+        path.write_text(helper + caller)
+        self.assertFalse(self.review(*gate)["findings"])
+        for work in ("return transform(JSON.parse(text));",
+                     "return transform(JSON.parse(text) as Row | null);",
+                     "const parsed = JSON.parse(text); return transform(parsed);"):
+            path.write_text(helper.replace("return JSON.parse(text);", work).replace("decode(text)", "decode(text, transform)") +
+                            caller.replace("decode(line)", "decode(line, transform)").replace("push(transform(value))", "push(value)"))
+            row, = self.review(*gate, code=1)["findings"]
+            self.assertEqual(row["rule"], "new-silent-failure")
+            self.assertIn("scope", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        # A bare continue still swallows a newly protected call even though
+        # scan has no sentinel fallback to report.
+        path.write_text(loop % original.replace("= JSON.parse(line)", "= transform(JSON.parse(line))")
+                        .replace("push(transform(value))", "push(value)"))
+        row, = self.review(*gate, code=1)["findings"]
+        self.assertEqual(row["rule"], "new-silent-failure")
+        self.assertIn("transform", row["reason"])
+
+    def test_parse_helper_called_inside_the_original_catch(self):
+        before = """export function read(lines, transform) {
+  const items = [];
+  for (const line of lines) {
+    let item;
+    try { item = JSON.parse(line); } catch { continue; }
+    items.push(transform(item));
+  }
+  return items;
+}"""
+        path = self.write("read.ts", before)
+        self.commit()
+        caller = before.replace("JSON.parse(line)", "decode(line)")
+        helper = "function decode(input) { return JSON.parse(input); }\n"
+        arrow = "const decode = input => JSON.parse(input);\n"
+        for parse in (helper, arrow):
+            path.write_text(parse + caller)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+        changed = caller.replace("push(transform(item))", "push(item)")
+        for source in (helper + changed.replace("decode(line)", "transform(decode(line))"),
+                       arrow + changed.replace("decode(line)", "transform(decode(line))"),
+                       "function decode(input, fn) { return fn(JSON.parse(input)); }\n" +
+                       changed.replace("decode(line)", "decode(line, transform)"),
+                       "function decode(input, fn) { const v = JSON.parse(input); return fn(v); }\n" +
+                       changed.replace("decode(line)", "decode(line, transform)")):
+            path.write_text(source)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual((row["rule"], row["symbol"]), ("new-silent-failure", "read"))
+            self.assertIn("transform", row["reason"])
+
+    def test_parse_null_sentinel_drops_a_valid_list_element(self):
+        loop = """export function read(lines) {
+  const items = [];
+  for (const line of lines) {
+    %s
+  }
+  return items;
+}"""
+        moved = """function parseLine(input) {
+  try { return JSON.parse(input); } catch { return null; }
+}
+""" + loop % """const item = parseLine(line);
+    if (item === null) continue;
+    items.push(item);"""
+        self.write("after/list.ts", moved)
+        args = ("before", "after", "--fail-on-findings")
+        for original in ("try { items.push(JSON.parse(line)); } catch { continue; }",
+                         "try { const value = JSON.parse(line); items.push(value); } catch { continue; }",
+                         "try { const value: unknown = JSON.parse(line); items.push(value); } catch {}",
+                         "let value; try { value = JSON.parse(line); } catch { continue; } items.push(value);"):
+            self.write("before/list.ts", loop % original)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped")
+            self.assertIn("valid JSON null", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+        for cast in ("Row | null", "Record<string, unknown>", "Row[]", "{ id: number }"):
+            self.write("after/list.ts", moved.replace("JSON.parse(input)", f"JSON.parse(input) as {cast}"))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "valid-null-skipped", cast)
+        self.write("after/list.ts", moved)
+        self.write("before/list.ts", loop % original.replace("items.push", "if (value === null) continue; items.push"))
+        self.assertFalse(self.review(*args)["findings"])
+        self.write("before/list.ts", (loop % original).replace("JSON.parse", "codec.parse"))
+        self.write("after/list.ts", moved.replace("JSON.parse", "codec.parse"))
+        self.assertFalse(self.review(*args)["findings"])
+        self.write("before/list.ts", moved)
+        self.write("after/list.ts", moved.replace("parseLine", "decode"))
+        self.assertFalse(self.review(*args)["findings"])
+
+    def test_skipped_malformed_event_and_callback_leaving_the_catch_are_separate(self):
+        loop = """export function read(lines, onEvent) {
+  for (const line of lines) {
+    const raw = line.trim();
+    %s
+  }
+}"""
+        helper = """function decode(input) {
+  try { return JSON.parse(input); } catch { return null; }
+}
+"""
+        moved = helper + loop % """const event = decode(raw);
+    if (event === null) continue;
+    onEvent(event);"""
+        self.write("after/read.ts", moved)
+        args = ("before", "after", "--fail-on-findings")
+        for handler in ("continue;", "/* skip malformed input */"):
+            original = loop % ("try { const event = JSON.parse(raw); onEvent(event); } catch { " + handler + " }")
+            self.write("before/read.ts", original)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "catch-scope-narrowed")
+            self.assertIn("onEvent", row["reason"])
+            self.assertIn("malformed", row["reason"])
+            self.assertEqual({e["role"] for e in row["evidence"]}, {"before", "caller branch"})
+            self.assertFalse(self.review(*args, "--rule", "new-silent-failure")["findings"])
+        self.write("after/read.ts", moved.replace("return JSON.parse(input)", "return convert(JSON.parse(input))"))
+        row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
+        self.assertIn("convert", row["reason"])
+        self.assertEqual({row["rule"] for row in self.review(*args, code=1)["findings"]},
+                         {"new-silent-failure", "catch-scope-narrowed"})
+        nested = loop.replace("%s", "if (raw) { %s }")
+        self.write("before/read.ts", nested % "try { onEvent(JSON.parse(raw)); } catch {}")
+        self.write("after/read.ts", helper + nested % "const e = decode(raw); if (e === null) continue; onEvent(e);")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "catch-scope-narrowed")
+        self.write("after/read.ts", moved)
+        self.write("before/read.ts", original.replace("/* skip malformed input */", "throw error;"))
+        row, = self.review(*args, "--rule", "new-silent-failure", code=1)["findings"]
+        self.assertIn("fallback null", row["reason"])
 
     def test_moved_parse_keeps_or_narrows_the_protected_operations(self):
         path = self.write("process.ts", """export async function process(lines) {
@@ -797,6 +993,107 @@ function lookup(position) {
             path.write_text(moved.replace(source, replacement))
             self.assertTrue(self.review(*args, code=1)["findings"])
 
+    def test_nested_parser_continues_preserve_all_work_at_two(self):
+        path = self.write("table.ts", """export function parse(rows) {
+  for (const parts of rows) {
+    if (parts.length >= 2) {
+      const amount = read(parts[1]);
+      if (amount > 0) { save(parts[0], amount); }
+    }
+  }
+}""")
+        self.commit()
+        moved = """export function parse(rows) {
+  for (const parts of rows) {
+    if (parts.length < 2) continue;
+    const value = read(parts[1]);
+    if (value <= 0) continue;
+    save(parts[0], value);
+  }
+}"""
+        args = ("--rule=boundary-change", "--rule=threshold-change", "--rule=guard-removed",
+                "--fail-on-findings")
+        for after in (moved, moved.replace("continue;", "{ continue; }")):
+            path.write_text(after)
+            self.assertFalse(self.review(*args)["findings"])
+        for op, rule in (("<= 2", "boundary-change"), ("< 3", "threshold-change")):
+            path.write_text(moved.replace("< 2", op))
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], rule)
+            self.assertIn("parts.length = 2", row["reason"])
+            self.assertIn("guarded", row["reason"])
+        for edit in (moved.replace("save(", "discard("), moved.replace("parts[0]", "parts[1]"),
+                     moved.replace("<= 0", "< 0"), moved.replace("<= 0) continue;", "<= 0) break;")):
+            path.write_text(edit)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_zero_index_still_reaches_the_extracted_search(self):
+        path = self.write("search.ts", """export function find(lines, index) {
+  if (index >= 0) {
+    for (const line of lines.slice(index)) {
+      if (valid(line)) return read(line);
+    }
+  }
+  return undefined;
+}""")
+        self.commit()
+        moved = """export function find(lines, index) {
+  if (index < 0) return undefined;
+  return nearby(lines, index);
+}
+function nearby(rows, start) {
+  for (const row of rows.slice(start)) {
+    if (valid(row)) return read(row);
+  }
+  return undefined;
+}"""
+        for source in (moved, moved.replace("return undefined;", "return;"),
+                       moved.replace("return undefined;\n}", "}")):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("< 0", "<= 0"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertIn("index = 0", row["reason"])
+        self.assertIn("guarded", row["reason"])
+        for change in (moved.replace("read(row)", "other(row)"), moved.replace(".slice(start)", ".slice(start + 1)"),
+                       moved.replace("return undefined", "return null", 1),
+                       moved.replace("nearby(lines, index)", "nearby(lines, other)")):
+            path.write_text(change)
+            self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+        caller, helper = moved.split("function nearby")
+        path.write_text("import { nearby } from './nearby';\n" + caller)
+        self.write("nearby.ts", "export function nearby" + helper)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+
+    def test_renamed_polling_inputs_keep_the_update_and_shared_return(self):
+        path = self.write("state.ts", """export function poll(result, store) {
+  if (result.missing.length > 0) {
+    const stale = new Set(result.missing);
+    store.update(current => current.filter(row => !stale.has(row.id)));
+  }
+  return result;
+}""")
+        self.commit()
+        moved = """export function poll(result, store) {
+  update(result.missing, store);
+  return result;
+}
+function update(ids, target) {
+  if (ids.length === 0) return;
+  const gone = new Set(ids);
+  target.update(current => current.filter(row => !gone.has(row.id)));
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text(moved.replace("=== 0", "< 0"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertIn("result.missing.length = 0", row["reason"])
+        for edit in (moved.replace("missing, store", "missing, other"),
+                     moved.replace("target.update", "target.clear"),
+                     moved.replace("!gone", "gone"), moved.replace("return result", "return null")):
+            path.write_text(edit)
+            self.assertTrue(self.review("--rule=boundary-change", "--fail-on-findings", code=1)["findings"])
+
     def test_empty_collection_skips_the_same_extracted_mutation(self):
         path = self.write("sync.ts", """export function sync(result) {
   if (result.missing.length > 0) {
@@ -1005,6 +1302,59 @@ async function render(key): Promise<string[]> {
                      moved.replace("readRows(key)", "readRows(other)"),
                      moved.replace("title(rows)", "other(rows)"), moved.replace("map(format)", "map(hide)")):
             path.write_text(code)
+            self.assertTrue(self.review(*args, code=1)["findings"])
+
+    def test_awaited_section_checks_both_dimensions_and_the_spread_at_zero(self):
+        original = """export async function report(request) {
+  const lines = ["Start"];
+  const rows = await load(request.key);
+  if (rows.length > 0 && request.columns.length > 0) {
+    lines.push("Rows");
+    for (const row of rows) lines.push(format(row, request.columns));
+  }
+  lines.push("End");
+  return lines;
+}"""
+        moved = """export async function report(request) {
+  const lines = ["Start"];
+  lines.push(...(await section(request.key, request.columns)));
+  lines.push("End");
+  return lines;
+}
+async function section(key, fields) {
+  const rows = await load(key);
+  if (fields.length === 0 || rows.length === 0) return [];
+  const result = ["Rows"];
+  for (const row of rows) result.push(format(row, fields));
+  return result;
+}"""
+        args = ("before", "after", "--fail-on-findings")
+        nested = original.replace(" && request", ") { if (request").replace('lines.push("End")', '} lines.push("End")')
+        for source in (original, nested):
+            self.write("before/report.ts", source)
+            for check in ("fields.length === 0 || rows.length === 0", "(!rows.length) || (!fields.length)"):
+                after = moved.replace("fields.length === 0 || rows.length === 0", check)
+                self.write("after/report.ts", after)
+                self.assertFalse(self.review(*args)["findings"])
+                self.write("after/report.ts", after.replace("return []", 'return ["None"]'))
+                rows = self.review(*args, code=1)["findings"]
+                self.assertEqual([r["rule"] for r in rows], ["boundary-change", "boundary-change"])
+                self.assertTrue(all("nonempty" in r["reason"] for r in rows))
+                renamed = after.replace("rows", "records").replace("row", "record")
+                self.write("after/report.ts", renamed)
+                self.assertFalse(self.review(*args)["findings"])
+                self.write("after/report.ts", renamed.replace("return []", 'return ["None"]'))
+                rows = self.review(*args, code=1)["findings"]
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all("nonempty" in r["reason"] for r in rows))
+        self.write("before/report.ts", original)
+        for bad in (moved.replace("request.key, request.columns", "request.key, request.hidden"),
+                    moved.replace("load(key)", "load(other)"), moved.replace("format(", "hide("),
+                    moved.replace("...(await", "(await"), moved.replace("await section", "section"),
+                    moved.replace("rows.length === 0", "rows.length <= 1"),
+                    moved.replace("format(row, fields)", "format(fields, row)"),
+                    moved.replace("rows", "records").replace("load(key)", "load(other)")):
+            self.write("after/report.ts", bad)
             self.assertTrue(self.review(*args, code=1)["findings"])
 
     def test_awaited_rows_move_from_a_single_push_to_a_returned_local(self):
@@ -1293,6 +1643,153 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
         path.write_text(wrapper.replace("x.rows", "x.other", 1))
         self.assertTrue(self.review("--rule=guard-removed")["findings"])
 
+    def test_positive_guard_follows_the_value_computed_by_a_helper(self):
+        path = self.write("amount.ts", """export function read(line) {
+  const second = parseAmount(line[1]);
+  if (second > 0) return second;
+  return 0;
+}""")
+        self.commit()
+        moved = """export function read(line) { return amount(line); }
+function amount(row) {
+  const value = parseAmount(row[1]);
+  if (value > 0) return value;
+  return 0;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        inverted = moved.replace("if (value > 0) return value;\n  return 0;",
+                                 "if (value <= 0) return 0;\n  return value;")
+        indexed = moved.replace("amount(line)", "amount(line[1])").replace("parseAmount(row[1])", "parseAmount(row)")
+        computed = moved.replace("amount(line)", "amount(parseAmount(line[1]))").replace(
+            "function amount(row) {\n  const value = parseAmount(row[1]);", "function amount(value) {")
+        for source in (inverted, indexed, computed):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for edit, rule in ((moved.replace("> 0", ">= 0"), "boundary-change"),
+                           (inverted.replace("<= 0", "< 0"), "boundary-change"),
+                           (indexed.replace("line[1]", "line[0]"), "guard-removed"),
+                           (computed.replace("> 0", "> 1"), "threshold-change"),
+                           (moved.replace("> 0", "> 1"), "threshold-change"),
+                           (moved.replace("row[1]", "row[0]"), "guard-removed"),
+                           (moved.replace("row[1]", "row[0]").replace("value", "second"), "guard-removed"),
+                           (moved.replace("amount(line)", "amount(other)"), "guard-removed")):
+            path.write_text(edit)
+            rows = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertIn(rule, {r["rule"] for r in rows})
+
+    def test_label_presence_and_nonempty_values_in_nested_helpers(self):
+        path = self.write("label.ts", """export function read(line, label) {
+  const norm = normalize(line);
+  const index = norm.indexOf(label);
+  if (index < 0) return undefined;
+  const tail = line.slice(index + label.length).trim();
+  if (tail.length > 0) return tail;
+  const rest = line.split(":")[1].trim();
+  if (rest.length > 0) return rest;
+}""")
+        self.commit()
+        moved = """export function read(line, label) { return lookup(line, label); }
+function lookup(text, name) {
+  const normalized = normalize(text);
+  if (!normalized.includes(name)) return undefined;
+  const index = normalized.indexOf(name);
+  const value = valueAt(text, name, index);
+  if (value) return value;
+}
+function valueAt(text, name, pos) {
+  const right = text.slice(pos + name.length).trim();
+  if (right.length > 0) return right;
+  const suffix = text.split(":")[1].trim();
+  if (suffix.length > 0) return suffix;
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for edit, rule, before in (("includes(other)", "guard-removed", "index < 0"),
+                                   ("includes(name, 2)", "guard-removed", "index < 0"),
+                                   ("right.length > 1", "threshold-change", "tail.length > 0"),
+                                   ("suffix.length >= 0", "boundary-change", "rest.length > 0")):
+            after = moved.replace("includes(name)", edit) if edit.startswith("includes") else moved.replace(
+                edit.split()[0] + " > 0", edit)
+            path.write_text(after)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual((row["rule"], row["before"]), (rule, before))
+        path.write_text(moved.replace("!normalized.includes", "normalized.includes"))
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "boundary-change")
+
+    def test_missing_index_can_supply_an_empty_input_to_a_loop(self):
+        path = self.write("window.ts", """export function read(lines) {
+  const pos = lastIndex(lines);
+  if (pos < 0) return undefined;
+  for (const line of lines.slice(pos + 1, pos + 5)) {
+    if (valid(line)) return valueOf(line);
+  }
+  return undefined;
+}""")
+        self.commit()
+        moved = """export function read(lines) {
+  const section = block(lines);
+  for (const line of section) {
+    if (valid(line)) return valueOf(line);
+  }
+  return undefined;
+}
+function block(rows) {
+  const index = lastIndex(rows);
+  if (index < 0) return [];
+  return rows.slice(index + 1, index + 5);
+}"""
+        inline = moved.replace("  const section = block(lines);\n", "").replace("of section", "of block(lines)")
+        ternary = moved.replace("if (index < 0) return [];\n  return", "return index < 0 ? [] :")
+        for source in (moved, inline, ternary, moved.replace("return undefined;", "")):
+            path.write_text(source)
+            self.assertFalse(self.review("--fail-on-findings")["findings"])
+            path.write_text(source.replace("[]", "['default']"))
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertIn("nonempty", row["reason"])
+        for source in (moved.replace("index < 0", "index <= 0"),
+                       moved.replace("return undefined", "return null"),
+                       moved.replace("for (", "section.push('x'); for ("),
+                       inline.replace("of block(lines)", "of [block(lines)]")):
+            path.write_text(source)
+            self.assertTrue(self.review("--fail-on-findings", code=1)["findings"])
+
+    def test_missing_index_can_move_to_the_callers_shared_input(self):
+        path = self.write("shared.ts", """export function summary(rows) {
+  return [find(rows), count(rows)];
+}
+function find(lines) {
+  const pos = lastIndex(lines);
+  if (pos < 0) return undefined;
+  for (const line of lines.slice(pos + 1, pos + 5)) {
+    if (valid(line)) return valueOf(line);
+  }
+}""")
+        self.commit()
+        moved = """export function summary(rows) {
+  const window = section(rows);
+  return [find(window), count(window)];
+}
+function section(input) {
+  const index = lastIndex(input);
+  if (index < 0) return [];
+  return input.slice(index + 1, index + 5);
+}
+function find(lines) {
+  for (const line of lines) {
+    if (valid(line)) return valueOf(line);
+  }
+}"""
+        path.write_text(moved)
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        for source in (moved.replace("[]", "['default']"),
+                       moved.replace("section(rows)", "section(other)"),
+                       moved.replace("of lines", "of other"),
+                       moved.replace("find(window)", "find(rows)")):
+            path.write_text(source)
+            self.assertTrue(self.review("--fail-on-findings", code=1)["findings"])
+
     def test_guard_limit_can_move_to_a_module_constant(self):
         original = """export function accept(chunk) {
   if (chunk.length > 8192) return false;
@@ -1327,6 +1824,87 @@ function valid(items, delta) { return items.length > 0 && delta > 0; }"""
             path.write_text(source)
             row, = self.review("--rule=guard-removed", *args, code=1)["findings"]
             self.assertEqual(row["before"], "chunk.length > 8192")
+
+    def test_directly_imported_guard_limit_is_resolved_in_each_snapshot(self):
+        original = """export function accept(text) {
+  if (text.length > 500) return false;
+  return store(text);
+}"""
+        path = self.write("src/accept.ts", original)
+        self.commit()
+        moved = "import { MAX as LIMIT } from './limits';\n" + original.replace("500", "LIMIT")
+        args = ("--rule=threshold-change", "--rule=guard-removed", "--fail-on-findings")
+        limits = self.write("src/limits.ts", "export const MAX: number = 500 as const;")
+        for source in (moved, moved.replace("MAX as LIMIT", "MAX").replace("> LIMIT", "> MAX"),
+                       moved.replace("text.length > LIMIT", "LIMIT < text.length"),
+                       moved.replace("./limits", "@/limits"), moved.replace("./limits", "./limits.js")):
+            path.write_text(source)
+            self.assertFalse(self.review(*args)["findings"])
+        path.write_text(moved)
+        limits.write_text("const CAP = 500; export { CAP as MAX };")
+        self.assertFalse(self.review(*args)["findings"])
+        limits.write_text("export const MAX = 501;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["after"]), ("threshold-change", "text.length > 501"))
+        self.assertIn("501", row["examples"])
+        self.assertIn("src/limits.ts", {e["location"]["path"] for e in row["evidence"]})
+        for definition in ("const MAX = 500;", "export let MAX = 500;", "export const MAX = 250 * 2;",
+                           "export const MAX = 500; MAX = get();", "export const MAX = 500; export const MAX = 502;"):
+            limits.write_text(definition)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "guard-removed", definition)
+        limits.write_text("export const MAX = 500;")
+        for source in (moved.replace("if (", "const LIMIT = get(); if ("),
+                       moved.replace("if (", "const { LIMIT } = opts; if ("),
+                       moved.replace("import {", "import type {"), moved.replace("{ MAX", "{ type MAX")):
+            path.write_text(source)
+            row, = self.review(*args, code=1)["findings"]
+            self.assertEqual(row["rule"], "guard-removed", source)
+        path.write_text(moved)
+        other = self.write("src/limits.js", "export const MAX = 500;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual(row["rule"], "guard-removed")
+        other.unlink()
+        self.commit()
+        limits.write_text("export const MAX = 501;")
+        row, = self.review(*args, code=1)["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("threshold-change", "src/limits.ts"))
+        self.assertEqual((row["before"], row["after"]), ("text.length > 500", "text.length > 501"))
+
+    def test_range_guards_match_each_limit_once_and_report_either_removed_bound(self):
+        template = """import { Input } from './types';
+export function read(input: Input) {
+  const { size } = input;
+  %s
+  return size;
+}"""
+        checks = (
+            "if (!Number.isInteger(size)) throw bad(); if (size < 1) throw bad(); if (size > 99) throw bad();",
+            "if (size < 1 || size > 99) throw bad();",
+            "if (!Number.isInteger(size) || size < 1 || size > 99) throw bad();",
+        )
+        args = ("before", "after", "--fail-on-findings")
+        for check in checks:
+            source = template % check
+            self.write("before/read.ts", source)
+            edited = source.replace("import {", "import type {")
+            self.write("after/read.ts", edited)
+            self.assertFalse(self.review(*args)["findings"])
+            for comparison, replacement, value in (("size > 99", "size > 100", "100"),
+                                                   ("size < 1", "size < 2", "1")):
+                self.write("after/read.ts", edited.replace(comparison, replacement))
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual((row["rule"], row["before"], row["after"]), ("threshold-change", comparison, replacement))
+                self.assertIn(value, row["examples"])
+                removed = edited.replace(f"if ({comparison}) throw bad();", "")
+                if removed == edited:
+                    removed = edited.replace(comparison + " || ", "").replace(" || " + comparison, "")
+                self.write("after/read.ts", removed)
+                row, = self.review(*args, code=1)["findings"]
+                self.assertEqual((row["rule"], row["before"]), ("guard-removed", comparison))
+        self.write("after/read.ts", edited.replace("< 1", "< 2").replace("> 99", "> 100"))
+        rows = self.review(*args, code=1)["findings"]
+        self.assertEqual([r["rule"] for r in rows], ["threshold-change", "threshold-change"])
 
     def test_import_edit_preserves_integer_guards_on_unpacked_fields(self):
         original = """import { Packet } from "./types";

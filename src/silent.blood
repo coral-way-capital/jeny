@@ -174,8 +174,26 @@ priv fn boolean_test(t: Vec<Token>, op: u64) -> bool {
     }
 }
 
-// Only the entire condition counts. A call argument or the last term of
-// a larger expression need not determine the selected branch.
+// A true left operand of || selects the branch without evaluating the
+// rest. Require the whole disjunction to be the condition of the if.
+priv fn leading_flag(t: Vec<Token>, value: HandlerBody) -> Option<u64> {
+    let start = value.start
+    let stop = value.end
+    enclosing_parentheses(t, mut start, mut stop)
+    if boolean_test(t, stop) && null_equality(t, stop) == (word(t, stop + 1) == "true") {
+        stop += 2
+        enclosing_parentheses(t, mut start, mut stop)
+    }
+    if word(t, stop) != "||" || before(t, start) != "(" { return .None }
+    let first = start - 1
+    let end = after_group(t, first)
+    let term = end - 1
+    if !logical_term(t, mut start, mut term, value.start) || term != stop { return .None }
+    enclosing_parentheses(t, mut first, mut end)
+    if before(t, first) != "if" { return .None }
+    .Some(t[first - 1].line)
+}
+
 priv fn direct_value_start(token: str) -> bool {
     match token {
         "" | "return" | "=>" | "=" | "(" | "[" | "{" | "," | ";" | ":" | "?" => true,
@@ -200,8 +218,8 @@ priv fn signal_branch(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     .None
 }
 
-// Follow the first use of a binding. A write, shadowing declaration or
-// intervening consumer breaks the link to the initializer.
+// Each link connects consecutive uses of the same binding, excluding
+// shadowing declarations.
 priv struct LocalCalls {
     reads: Map<u64, u64> = Map.new(),
     sites: Map<u64, Vec<u64>> = Map.new(),
@@ -212,9 +230,7 @@ priv fn local_calls(t: Vec<Token>, locals: LocalFunctions) -> LocalCalls {
     let calls = LocalCalls {}
     for i in 0..t.len() {
         let gap = t[i].previous.to_u64()
-        if gap > 0 && gap <= i && t[i - gap].previous == std.u32.MAX {
-            calls.reads.insert(i - gap, i)
-        }
+        if gap > 0 && gap <= i { calls.reads.insert(i - gap, i) }
         let .Some(entry) = local_scope(locals, t, i) else { continue }
         if free_call(t, i) { calls.sites.push_entry(entry.scope, i) }
         else if before(t, i) != "function" && !constant_at(t, i) {
@@ -228,12 +244,14 @@ priv fn signal_initializer(t: Vec<Token>, first: u64, end: u64) -> Option<u64> {
     if first < 3 || end >= t.len() || before(t, first) != "=" { return .None }
     if !initializer_ends(t, first, end) { return .None }
     let name = first - 2
+    if object_pattern(t, first, end).is_some() { return .None }
     if name >= 2 && t[name].text == "boolean" && before(t, name) == ":" { return .Some(name - 2) }
     .Some(constant_function(t, first - 1) ?? name)
 }
 
 priv fn value_use(t: Vec<Token>, first: u64, end: u64, calls: LocalCalls) -> Option<HandlerBody> {
     if signal_initializer(t, first, end) is .Some(name) {
+        if t[name].previous != std.u32.MAX { return .None }
         let .Ok(read) = try calls.reads.get(name) else { return .None }
         return .Some(HandlerBody { start: read, end: read + 1 })
     }
@@ -247,80 +265,146 @@ priv fn result_use(t: Vec<Token>, i: u64, callee: Scope, calls: LocalCalls) -> O
     value_use(t, first, after_group(t, i + 1), calls)
 }
 
-// Accept one flat literal with unique static keys. The flag must be the
-// entire field value, either shorthand or an explicit property.
-priv fn signal_property(t: Vec<Token>, open: u64, value: HandlerBody) -> str {
-    let seen: Set<str> = Set.new()
-    let field = ""
-    let i = open + 1
-    while i < t[open].mate {
-        if !identifier_at(t, i) || !seen.insert_str_view(t[i].text) { return "" }
-        let start = if word(t, i + 1) == ":" { i + 2 } else { i }
-        let end = field_end(t, start, t[open].mate)
-        if start == i && end != i + 1 { return "" }
-        if start == value.start && end == value.end { field = t[i].text.clone() }
-        i = end + 1
-    }
-    field
-}
-
 priv fn returned_property(t: Vec<Token>, s: Scope, value: HandlerBody) -> str {
     let start = last_return(t, s)
     if !result_expression(t, start) { return "" }
     for k in s.first..start - 1 { if t[k].text == "return" { return "" } }
     let obj = handler_body(t, start, s.limit)
-    if word(t, obj.start) != "{" || after_group(t, obj.start) != obj.end { return "" }
+    if !returned_object(t, obj) { return "" }
     signal_property(t, obj.start, value)
 }
 
+priv fn signal_property(t: Vec<Token>, open: u64, value: HandlerBody) -> str {
+    for field in plain_fields(t, open) {
+        if field.start == value.start && field.end == value.end { return field.name.clone() }
+    }
+    ""
+}
+
+@derive(Copy)
+priv struct FailureSignal {
+    finding: u64,
+    positive: bool,
+}
+
 priv struct FlagBranch {
+    positive: bool,
     line: u64 = 0,
     via: str = "",
     unchecked: bool = false,
 }
 
-priv fn property_branch(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Option<u64> {
-    let first = use_at.start
-    let end = use_at.end
+priv fn destructured_flags(mut values: Vec<HandlerBody>, t: Vec<Token>, open: u64, end: u64, field: str) -> bool {
+    for binding in object_locals(t, open, end) {
+        if !binding.certain { return false }
+        if binding.field != field { continue }
+        for i in binding.uses { values.push(HandlerBody { start: i, end: i + 1 }) }
+    }
+    true
+}
+
+priv fn field_read(t: Vec<Token>, first: u64, end: u64) -> bool {
     // await load().flag reads the property on the promise.
+    if word(t, first) == "await" { return false }
+    if word(t, end) != "." && word(t, end) != "?." { return false }
+    match before(t, first) {
+        "delete" | "++" | "--" => false,
+        _ => !updating(word(t, end + 2)) && word(t, end + 2) != "(",
+    }
+}
+
+priv fn flag_uses(mut values: Vec<HandlerBody>, t: Vec<Token>, obj: HandlerBody, field: str, calls: LocalCalls) -> bool {
+    let first = obj.start
+    let end = obj.end
     enclosing_parentheses(t, mut first, mut end)
-    if word(t, first) == "await" { return .None }
-    if word(t, end) != "." && word(t, end) != "?." { return .None }
-    if word(t, end + 1) != field { return .None }
-    let .Some(value) = value_use(t, first, end + 2, calls) else { return .None }
+    if object_pattern(t, first, end) is .Some(open) {
+        return destructured_flags(mut values, t, open, end, field)
+    }
+    if !field_read(t, first, end) { return false }
+    if word(t, end + 1) != field { return true }
+    let .Some(value) = value_use(t, first, end + 2, calls) else { return false }
+    values.push(value)
+    if value.end != value.start + 1 { return true }
+    let i = value.start
+    if binding_write(t, i) { return false }
+    while (try calls.reads.get(i)) is .Ok(next) {
+        if binding_write(t, next) { return false }
+        values.push(HandlerBody { start: next, end: next + 1 })
+        i = next
+    }
+    true
+}
+
+// Reading a sibling field before copying the flag is harmless. A write
+// or an escape anywhere in the binding's use chain invalidates the link.
+priv fn property_values(t: Vec<Token>, use_at: HandlerBody, field: str, calls: LocalCalls) -> Vec<HandlerBody> {
+    let values: Vec<HandlerBody> = []
+    let obj = use_at
+    loop {
+        if !flag_uses(mut values, t, obj, field, calls) { return [] }
+        if obj.end != obj.start + 1 { break }
+        let .Ok(next) = try calls.reads.get(obj.start) else { break }
+        obj = HandlerBody { start: next, end: next + 1 }
+    }
+    values
+}
+
+priv fn checked_flag(t: Vec<Token>, value: HandlerBody, positive: bool) -> Option<u64> {
+    if positive && leading_flag(t, value) is .Some(line) { return .Some(line) }
     signal_branch(t, value.start, value.end)
 }
 
-priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody) {
+priv fn flag_path(via: str, owner: str, field: str) -> str {
+    let prefix = if via.is_empty() { " through" } else { "${via} and" }
+    "${prefix} ${owner}().${field}"
+}
+
+// Only follow a second transfer when this exact value is returned in a
+// plain object. Bound the walk even if wrappers call one another.
+priv fn check_property(mut branch: FlagBranch, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, value: HandlerBody, via: str = "") {
     let cursor: u64 = 0
     let owner = handler_scope(scopes, mut cursor, value.start)
     let .Some(sites) = calls.sites.get_view(owner) else { branch.unchecked = true; return }
     let field = returned_property(t, scopes[owner], value)
     if field.is_empty() { branch.unchecked = true; return }
     if calls.escaped.contains(owner) { branch.unchecked = true }
+    let path = flag_path(via, scopes[owner].name, field)
     for i in sites {
         let .Some(obj) = result_use(t, i, scopes[owner], calls) else { branch.unchecked = true; continue }
-        if property_branch(t, obj, field, calls) is .Some(line) {
-            branch.line = line
-            branch.via = " through ${scopes[owner].name}().${field}"
-        } else { branch.unchecked = true }
+        let values = property_values(t, obj, field, calls)
+        if values.is_empty() { branch.unchecked = true }
+        for use_at in values {
+            if checked_flag(t, use_at, branch.positive) is .Some(line) {
+                branch.line = line
+                branch.via = path.clone()
+            } else if via.is_empty() {
+                check_property(mut branch, t, scopes, calls, use_at, path)
+            } else { branch.unchecked = true }
+        }
     }
 }
 
-priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<u64>>, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls) {
+priv fn signal_branches(t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls, scope: u64, positive: bool) -> FlagBranch {
+    let branch = FlagBranch { positive: positive, unchecked: calls.escaped.contains(scope) }
+    let .Some(sites) = calls.sites.get_view(scope) else { return branch }
+    for i in sites {
+        let .Some(value) = result_use(t, i, scopes[scope], calls) else { branch.unchecked = true; continue }
+        if signal_branch(t, value.start, value.end) is .Some(line) {
+            branch.line = line
+            branch.via = ""
+        } else { check_property(mut branch, t, scopes, calls, value) }
+    }
+    branch
+}
+
+priv fn cite_signal_branches(mut rows: Vec<Finding>, signals: Map<u64, Vec<FailureSignal>>, t: Vec<Token>, scopes: Vec<Scope>, calls: LocalCalls) {
     for scope in signals.keys_view() {
-        let .Some(sites) = calls.sites.get_view(scope) else { continue }
-        let branch = FlagBranch { unchecked: calls.escaped.contains(scope) }
-        for i in sites {
-            let .Some(value) = result_use(t, i, scopes[scope], calls) else { branch.unchecked = true; continue }
-            if signal_branch(t, value.start, value.end) is .Some(line) {
-                branch.line = line
-                branch.via = ""
-            } else { check_property(mut branch, t, scopes, calls, value) }
+        let .Some(items) = signals.get_view(scope) else { continue }
+        for item in items {
+            let branch = signal_branches(t, scopes, calls, scope, item.positive)
+            if branch.line == 0 { continue }
+            cite_branch(mut rows[item.finding], branch)
         }
-        if branch.line == 0 { continue }
-        let .Some(ids) = signals.get_view(scope) else { continue }
-        for id in ids { cite_branch(mut rows[id], branch) }
     }
 }
 
@@ -334,16 +418,19 @@ priv fn cite_branch(mut row: Finding, branch: FlagBranch) {
 priv fn silent_failures(mut report: Report, mut facts: Facts, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
     let cursor: u64 = 0
     let locals = handler_functions(t, scopes, lang)
-    let signals: Map<u64, Vec<u64>> = Map.new()
+    let signals: Map<u64, Vec<FailureSignal>> = Map.new()
     let parsers: Vec<ParseSite> = []
     for i in 0..t.len() {
         let kind = failure_kind(t, i, lang, scopes, locals)
         if parse_candidate(t, i, lang, facts.command, kind) {
-            collect_parser(mut parsers, t, i, kind, report.findings.len(), path)
+            let parser = ParseSite { keyword: i, finding: report.findings.len(), location: at_line(path, t[i].line) }
+            collect_parser(mut parsers, t, scopes, locals, kind, move parser)
         }
         if kind.is_empty() { continue }
         let scope = handler_scope(scopes, mut cursor, i)
-        if returned_signal(t, i, kind) { signals.push_entry(scope, report.findings.len()) }
+        if returned_signal(t, i, kind) {
+            signals.push_entry(scope, FailureSignal { finding: report.findings.len(), positive: kind == "fallback true" })
+        }
         if facts.command is .Review && is_web(lang) {
             let site = catch_identity(t, i, kind, scopes, locals)
             facts.review.catches.insert(report.findings.len(), site)

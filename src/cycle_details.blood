@@ -14,6 +14,7 @@ priv struct CycleEdge {
 priv struct CycleSummary {
     cycles: u64 = 0,
     type_only: u64 = 0,
+    runtime: u64 = 0,
     shortest: Vec<Vec<str>> = [],
 }
 
@@ -96,6 +97,7 @@ priv fn refresh_cycle_summary(mut result: Outcome) {
         if row.rule != "dependency-cycle" || row.cycle.is_empty() { continue }
         summary.cycles += 1
         if row.type_only is .Some(true) { summary.type_only += 1 }
+        if row.runtime_cycle is .Some(true) { summary.runtime += 1 }
         summary.shortest.push(row.cycle.clone())
         summary.shortest.sort_by { a, b => by_cycle_length(a, b) }
         if summary.shortest.len() > 5 { let _ = summary.shortest.pop() ?? [] }

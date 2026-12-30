@@ -263,6 +263,7 @@ priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs, std.sys.P
 }
 
 priv fn finish_analysis(mut report: Report, mut corpus: Corpus, opts: Options) {
+    resolve_limits(mut corpus.facts.review)
     if opts.checks.unused_imports { resolve_traits(corpus.traits, mut report) }
     if opts.checks.dead_code { resolve_shared(mut corpus.reach, mut report) }
     if opts.duplicates {

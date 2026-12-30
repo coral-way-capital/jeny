@@ -337,6 +337,18 @@ let position: number, value: import('./b').Value;
         self.write("a.ts", "type Amount = number\nuse(import('./b'))")
         self.assertTrue(self.report("coupling")["findings"][0]["runtime_cycle"])
 
+    def test_runtime_count_distinguishes_mixed_groups_with_and_without_value_cycles(self):
+        self.write("a.ts", "import './b';")
+        self.write("b.ts", "type A = import('./a').A;")
+        self.write("c.ts", "import type { D } from './d'; import './d';")
+        self.write("d.ts", "import './c';")
+        summary = self.report("coupling")["cycle_summary"]
+        self.assertEqual((summary["cycles"], summary["type_only"], summary["runtime"]), (2, 0, 1))
+        self.assertIn("2 cycles   0 type-only   1 runtime", self.run_jeny("coupling"))
+        for path, count in (("b.ts", 0), ("c.ts", 1)):
+            summary = self.report("coupling", "--path", path)["cycle_summary"]
+            self.assertEqual((summary["cycles"], summary["runtime"]), (1, count))
+
     def test_explicit_type_queries_and_value_require_properties(self):
         self.write("a.ts", "import type Mod = require('./b');\n"
                            "type Item = import('./b').Item;\n"
@@ -371,7 +383,7 @@ let position: number, value: import('./b').Value;
         self.assertEqual(summary["type_only"], 0)
         self.assertEqual(summary["shortest"], [[c + ".ts"] * 2 for c in "abcde"])
         self.assertEqual(self.report("coupling", "g.ts")["cycle_summary"],
-                         {"cycles": 0, "type_only": 0, "shortest": []})
+                         {"cycles": 0, "type_only": 0, "runtime": 0, "shortest": []})
 
     def test_review_ignores_changed_closing_edge_for_existing_component(self):
         self.write("before/a.ts", "import './b'; import './c';")

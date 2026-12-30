@@ -8,9 +8,14 @@ priv enum LogicalLink { Single, And, Or }
 // are deliberately excluded.
 priv struct Condition {
     operand: str,
+    presence: bool = false,
+    source: Option<GuardSource> = .None,
+    receiver: Option<GuardSource> = .None,
     operator: str,
     value: i64,
     literal: str = "",
+    imported: Option<NamedImport> = .None,
+    limit_at: Option<Location> = .None,
     line: u64,
     start: u64 = 0,
     end: u64 = 0,
@@ -88,6 +93,26 @@ priv fn exits_early(t: Vec<Token>, start: u64) -> bool {
     }
 }
 
+// An earlier term in a compound if guards the same exit as the final
+// term. Exclude an argument inside a call or a ternary expression.
+priv fn compound_exit(t: Vec<Token>, c: Condition) -> bool {
+    if c.early { return true }
+    let start = c.start
+    let end = c.end
+    enclosing_parentheses(t, mut start, mut end)
+    match word(t, end) {
+        "||" | "&&" => {},
+        _ => return false,
+    }
+    let close = end
+    while close < t.len() && t[close].text != ")" { close = after_group(t, close) }
+    if close >= t.len() || !exits_early(t, close) { return false }
+    let open = t[close].mate
+    if before(t, open) != "if" { return false }
+    let first = open + 1
+    logical_term(t, mut first, mut close, start) && first == start && close == end
+}
+
 priv fn reverse_comparison(op: str) -> str {
     match op {
         "<" => ">",
@@ -124,7 +149,7 @@ priv fn initializer_ends(t: Vec<Token>, start: u64, end: u64) -> bool {
 }
 
 // Only a complete integer initializer is a known threshold. Never evaluate
-// expressions or look outside this file for a value.
+// expressions or load a module to find a value.
 priv fn integer_initializer(t: Vec<Token>, start: u64) -> Option<u64> {
     let first = start
     while word(t, first) == "(" { first += 1 }
@@ -145,11 +170,131 @@ priv fn numeric_initializer(t: Vec<Token>, name: u64) -> Option<u64> {
     integer_initializer(t, eq + 1)
 }
 
-priv fn module_constants(t: Vec<Token>, lang: Language) -> Map<str, u64> {
+// Collect just the static integers and named imports from this snapshot.
+// Resolution happens after the walk, so file order cannot affect review.
+priv struct GuardNumber {
+    value: i64 = 0,
+    literal: str = "",
+    imported: Option<NamedImport> = .None,
+}
+
+priv struct ExportedNumber {
+    value: i64,
+    literal: str,
+    line: u64,
+}
+
+priv struct GuardLimits {
+    exported: Map<str, ExportedNumber> = Map.new(),
+    pending: Map<str, u8> = Map.new(),
+}
+
+priv fn integer_token(t: Vec<Token>, i: u64) -> Option<GuardNumber> {
+    let .Some(n) = threshold_number(t, i, before(t, i) == "-") else { return .None }
+    .Some(GuardNumber { value: n, literal: t[i].text.clone() })
+}
+
+priv fn bound_number(t: Vec<Token>, decl: u64, imports: Map<u64, NamedImport>) -> Option<GuardNumber> {
+    if imports.get_view(decl) is .Some(link) {
+        return .Some(GuardNumber { imported: .Some(link.to_owned()) })
+    }
+    let .Some(k) = numeric_initializer(t, decl) else { return .None }
+    integer_token(t, k)
+}
+
+priv fn limit_import(mut imports: Map<u64, NamedImport>, mut constants: Map<str, u64>, t: Vec<Token>, path: str, i: u64) {
+    let from = import_end(t, i)
+    if from == i || word(t, i + 1) == "type" || before(t, from) != "}" { return }
+    let .Some(module) = caller_module(t, from, path) else { return }
+    for k in t[from - 1].mate + 1..from - 1 {
+        if !binding_start(t, k) { continue }
+        let .Some(link) = import_pair(t, k, module) else { continue }
+        let name = if word(t, k + 1) == "as" { k + 2 } else { k }
+        index_position(mut constants, link.local, name)
+        imports.insert(name, link.clone())
+    }
+}
+
+priv fn exported_names(mut names: Map<str, str>, t: Vec<Token>, open: u64) {
+    if word(t, after_group(t, open)) == "from" { return }
+    for k in open + 1..t[open].mate {
+        if !binding_start(t, k) || !identifier_at(t, k) { continue }
+        let label = if word(t, k + 1) == "as" { k + 2 } else { k }
+        if !binding_end(word(t, label + 1)) { continue }
+        unique_key(mut names, t[label].text.clone(), t[k].text)
+    }
+}
+
+priv fn numeric_exports(t: Vec<Token>) -> Map<str, str> {
+    let names: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < t.len() {
+        let start = i
+        i = after_group(t, i)
+        if t[start].text != "export" { continue }
+        if constant_at(t, i + 1) { unique_key(mut names, t[i + 1].text.clone(), t[i + 1].text) }
+        if word(t, i) == "{" { exported_names(mut names, t, i) }
+    }
+    names
+}
+
+priv fn export_limits(mut limits: GuardLimits, path: str, t: Vec<Token>, spans: Vec<BindingSpan>, constants: Map<str, u64>) {
+    let names = numeric_exports(t)
+    for name in names.keys_view() {
+        let .Some(local) = names.get_view(name) else { continue }
+        let decl = constants.get_str(local) ?? std.u64.MAX
+        if decl >= t.len() { continue }
+        if !constant_at(t, decl) || spans[decl].assigned { continue }
+        let .Some(k) = numeric_initializer(t, decl) else { continue }
+        let .Some(number) = integer_token(t, k) else { continue }
+        limits.exported.insert("${path}\u{0}${name}", ExportedNumber {
+            value: number.value, literal: number.literal.clone(), line: t[decl].line,
+        })
+    }
+}
+
+priv fn resolve_limit(mut c: Condition, limits: GuardLimits, files: Set<str>) -> bool {
+    let .Some(link) = c.imported else { return true }
+    let site = ImportSite { file: "", target: link.source.clone(), line: link.line, lang: .TypeScript }
+    let .Some(path) = resolved_site(files, ImportTable {}, site) else { return false }
+    let .Some(number) = limits.exported.get_view("${path}\u{0}${link.exported}") else { return false }
+    c.value = number.value
+    c.literal = number.literal.clone()
+    c.limit_at = .Some(at_line(path, number.line))
+    c.imported = .None
+    true
+}
+
+priv fn resolve_limits(mut index: ReviewIndex) {
+    if index.limits.pending.is_empty() { return }
+    let files: Set<str> = Set.new()
+    for path in index.lines.keys_view() { let _ = files.insert_str_view(path) }
+    for key in index.limits.pending.keys_view() {
+        let revisions = index.revisions.get_str(key) ?? []
+        for rev in mut revisions {
+            for c in move std.mem.take(mut rev.conditions) {
+                if resolve_limit(mut c, index.limits, files) { rev.conditions.push(move c) }
+            }
+        }
+        index.revisions.insert_str_view(key, move revisions)
+    }
+}
+
+priv fn save_revision(mut index: ReviewIndex, move key: str, move rev: Revision) {
+    for c in rev.conditions {
+        if c.imported.is_none() { continue }
+        index.limits.pending.insert_str_view(key, 0)
+        break
+    }
+    index.revisions.push_entry(move key, move rev)
+}
+
+priv fn module_constants(t: Vec<Token>, lang: Language, path: str, mut imports: Map<u64, NamedImport>) -> Map<str, u64> {
     let constants: Map<str, u64> = Map.new()
     if !is_web(lang) { return constants }
     let i: u64 = 0
     while i < t.len() {
+        if t[i].text == "import" { limit_import(mut imports, mut constants, t, path, i) }
         if constant_at(t, i + 1) && numeric_initializer(t, i + 1).is_some() {
             index_position(mut constants, t[i + 1].text, i + 1)
         }
@@ -212,27 +357,32 @@ priv fn threshold_reference(t: Vec<Token>, i: u64, decl: u64, spans: Vec<Binding
     spans[i].declaration == decl || named_reference(t, i)
 }
 
-priv fn module_numbers(t: Vec<Token>, lang: Language, spans: Vec<BindingSpan>, scopes: Vec<Scope>) -> Map<u64, u64> {
-    let numbers: Map<u64, u64> = Map.new()
-    let constants = module_constants(t, lang)
+priv fn module_numbers(t: Vec<Token>, lang: Language, spans: Vec<BindingSpan>, scopes: Vec<Scope>, path: str, mut limits: GuardLimits) -> Map<u64, GuardNumber> {
+    let numbers: Map<u64, GuardNumber> = Map.new()
+    let imports: Map<u64, NamedImport> = Map.new()
+    let constants = module_constants(t, lang, path, mut imports)
     if constants.is_empty() { return numbers }
     let patterns = binding_patterns(t, scopes, mut constants)
+    export_limits(mut limits, path, t, spans, constants)
     let hidden: Map<str, u64> = Map.new()
     for i in 0..t.len() {
         if (try patterns.get(i)) is .Ok(end) { hide_pattern(mut hidden, t, i, end) }
         if !comparison(before(t, i)) && !comparison(word(t, i + 1)) { continue }
         let .Ok(decl) = try constants.get_str(t[i].text) else { continue }
         if !threshold_reference(t, i, decl, spans, hidden) { continue }
-        if numeric_initializer(t, decl) is .Some(k) { numbers.insert(i, k) }
+        if bound_number(t, decl, imports) is .Some(n) { numbers.insert(i, n.clone()) }
     }
     numbers
 }
 
-priv fn literal_first(t: Vec<Token>, i: u64, literal: u64) -> Option<Condition> {
-    let negative = before(t, literal) == "-"
-    let start = if negative && literal == i - 1 { i - 2 } else { i - 1 }
+priv fn limit_number(t: Vec<Token>, i: u64, numbers: Map<u64, GuardNumber>) -> Option<GuardNumber> {
+    if numbers.get_view(i) is .Some(n) { return .Some(n.to_owned()) }
+    integer_token(t, i)
+}
+
+priv fn literal_first(t: Vec<Token>, i: u64, n: GuardNumber) -> Option<Condition> {
+    let start = if before(t, i - 1) == "-" && t[i - 1].kind is .Literal { i - 2 } else { i - 1 }
     if !left_boundary(before(t, start)) || !identifier_at(t, i + 1) { return .None }
-    let .Some(value) = threshold_number(t, literal, negative) else { return .None }
     let name = t[i + 1].text.clone()
     let end = i + 2
     while word(t, end) == "." && identifier_at(t, end + 1) {
@@ -241,27 +391,25 @@ priv fn literal_first(t: Vec<Token>, i: u64, literal: u64) -> Option<Condition> 
     }
     if !right_boundary(word(t, end)) { return .None }
     .Some(Condition {
-        operand: move name, operator: reverse_comparison(t[i].text), value: value,
-        start: start, end: end,
-        line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[literal].text.clone(),
+        operand: move name, operator: reverse_comparison(t[i].text), value: n.value,
+        start: start, end: end, imported: n.imported.clone(),
+        line: t[i].line, early: exits_early(t, end), reversed: true, literal: n.literal.clone(),
     })
 }
 
-priv fn simple_condition(t: Vec<Token>, i: u64, numbers: Map<u64, u64> = Map.new()) -> Option<Condition> {
+priv fn simple_condition(t: Vec<Token>, i: u64, numbers: Map<u64, GuardNumber> = Map.new()) -> Option<Condition> {
     if i > 0 && identifier_at(t, i + 1) {
-        let left = numbers.get(i - 1) ?? i - 1
-        if t[left].kind is .Literal { return literal_first(t, i, left) }
+        if limit_number(t, i - 1, numbers) is .Some(n) { return literal_first(t, i, n) }
     }
     let .Some(name) = comparison_name(t, i) else { return .None }
     let k = if word(t, i + 1) == "-" { i + 2 } else { i + 1 }
-    let literal = numbers.get(i + 1) ?? k
-    let .Some(value) = threshold_number(t, literal, before(t, literal) == "-") else { return .None }
+    let .Some(n) = limit_number(t, k, numbers) else { return .None }
     if !right_boundary(word(t, k + 1)) { return .None }
     let start = operand_start(t, i)
     .Some(Condition {
-        operand: name.clone(), operator: t[i].text.clone(), value: value,
-        start: start, end: k + 1,
-        line: t[i].line, early: exits_early(t, k + 1), literal: t[literal].text.clone(),
+        operand: name.clone(), operator: t[i].text.clone(), value: n.value,
+        start: start, end: k + 1, imported: n.imported.clone(),
+        line: t[i].line, early: exits_early(t, k + 1), literal: n.literal.clone(),
     })
 }
 
@@ -304,6 +452,7 @@ priv fn returned_test(t: Vec<Token>, start: u64, limit: u64, c: Condition) -> bo
 }
 
 priv fn condition_text(c: Condition) -> str {
+    if c.presence { return c.operand.clone() }
     if c.implicit { return if c.operator == ">" { c.operand.clone() } else { "!${c.operand}" } }
     let n = if c.value < 0 { "-${c.literal}" } else { c.literal.clone() }
     if c.reversed { return "${n} ${reverse_comparison(c.operator)} ${c.operand}" }
@@ -369,7 +518,10 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     } else if changed_combination(a, b) {
         detail = "Negating the validator changes how these checks combine. Try an input that fails only one check."
     }
-    if changed_empty_output(a, b) {
+    if changed_loop_result(a.flow, b.flow) {
+        detail = loop_result_detail(b.flow)
+        examples = witnesses(a, b)
+    } else if changed_empty_output(a, b) {
         detail = "At ${a.operand} = 0, the original branch contributed no elements. The renderer now returns a nonempty list."
         examples = ["0", "1"]
     } else if changed_list_tail(a.flow, b.flow) {
@@ -383,6 +535,7 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     }
     cite(mut row, "before", at_line(old.location.path, a.line), before)
     cite(mut row, "after", at_line(new.location.path, b.line), after)
+    if b.limit_at is .Some(loc) { cite(mut row, "limit", loc, "Imported limit ${b.value}.") }
     if b.negated_at != 0 {
         cite(mut row, "caller", at_line(caller, b.negated_at), "Negates the result of ${new.name}.")
     }
@@ -394,23 +547,54 @@ priv fn index_position(mut ids: Map<str, u64>, key: str, i: u64) {
     else { ids.insert(key.clone(), i) }
 }
 
-priv fn condition_index(entries: Vec<Condition>) -> Map<str, u64> {
+@derive(Copy)
+priv enum GuardKey { Exact, Source, Receiver, Value, Direction, Operand }
+
+priv fn guard_key(c: Condition, by: GuardKey) -> str {
+    match by {
+        .Exact => "${c.alias}\u{0}${c.operator}\u{0}${c.value}",
+        .Source => guard_origin(c),
+        .Receiver => source_key(c.receiver),
+        .Value => "${c.alias}\u{0}${c.value}",
+        .Direction => "${c.alias}\u{0}${at(c.operator, 0)}",
+        .Operand => c.alias.clone(),
+    }
+}
+
+priv struct GuardPairs {
+    old: Map<u64, u64> = Map.new(),
+    new: Map<u64, u64> = Map.new(),
+    remaining: Map<str, u64> = Map.new(),
+}
+
+priv fn condition_index(entries: Vec<Condition>, used: Map<u64, u64>, by: GuardKey) -> Map<str, u64> {
     let ids: Map<str, u64> = Map.new()
     for i in 0..entries.len() {
-        let c = entries[i]
-        index_position(mut ids, c.alias, i)
-        index_position(mut ids, "${c.alias}\u{0}${c.value}", i)
+        if used.contains(i) { continue }
+        let key = guard_key(entries[i], by)
+        if !key.is_empty() { index_position(mut ids, key, i) }
     }
     ids
 }
 
-priv fn counterpart(a: Condition, old: Map<str, u64>, new: Map<str, u64>) -> Option<u64> {
-    let key = "${a.alias}\u{0}${a.value}"
-    if !new.contains(key) { key = a.alias.clone() }
-    if (old.get_str(key) ?? std.u64.MAX) == std.u64.MAX { return .None }
-    let k = new.get_str(key) ?? std.u64.MAX
-    if k == std.u64.MAX { return .None }
-    .Some(k)
+// Reserve unchanged comparisons first. A surviving lower bound cannot
+// account for a removed upper bound on the same operand.
+priv fn pair_guards(sources: Vec<Condition>, targets: Vec<Condition>) -> GuardPairs {
+    let pairs = GuardPairs {}
+    for by in [GuardKey.Exact, GuardKey.Source, GuardKey.Receiver, GuardKey.Value, GuardKey.Direction, GuardKey.Operand] {
+        if pairs.old.len() == sources.len() { break }
+        let left = condition_index(sources, pairs.old, by)
+        let right = condition_index(targets, pairs.new, by)
+        for key in left.keys_view() {
+            let i = left.get_str(key) ?? std.u64.MAX
+            let j = right.get_str(key) ?? std.u64.MAX
+            if i == std.u64.MAX || j == std.u64.MAX { continue }
+            pairs.old.insert(i, j)
+            pairs.new.insert(j, i)
+        }
+        if by is .Operand { pairs.remaining = move right }
+    }
+    pairs
 }
 
 priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
@@ -423,22 +607,32 @@ priv fn removed_guard(old: Revision, new: Revision, a: Condition) -> Insight {
     row
 }
 
-priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, names: Map<str, str>) {
+priv fn compare_guard(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, a: Condition, b: Condition) {
+    if different_guard_value(a, b) {
+        out.findings.push(removed_guard(old, new, a))
+        return
+    }
+    if same_boundary(a, b) { return }
+    if right.revisions.get_view(b.helper) is .Some(group) {
+        out.findings.push(changed_condition(old, group[0], a, b, new.location.path))
+    } else {
+        out.findings.push(changed_condition(old, new, a, b))
+    }
+}
+
+priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right: ReviewIndex, matches: RevisionMatches, key: str) {
     if old.conditions.is_empty() { return }
-    let sources = mapped_conditions(old, prior_inputs(old, old))
-    let targets = condition_targets(old, new, right, helpers, names)
-    let previous = condition_index(sources)
-    let current = condition_index(targets)
-    for a in sources {
-        if counterpart(a, previous, current) is .Some(i) {
-            let b = targets[i]
-            if same_boundary(a, b) { continue }
-            if right.revisions.get_view(b.helper) is .Some(group) {
-                out.findings.push(changed_condition(old, group[0], a, b, new.location.path))
-            } else {
-                out.findings.push(changed_condition(old, new, a, b))
-            }
-        } else if a.early && !current.contains(a.alias) {
+    let sources = old.conditions.clone()
+    map_conditions(mut sources, old, prior_inputs(old, old))
+    let targets = condition_targets(old, new, right, matches, key)
+    let pairs = pair_guards(sources, targets)
+    align_fetched_rows(sources, mut targets, pairs)
+    for k in 0..sources.len() {
+        let a = sources[k]
+        if a.presence { continue }
+        if (try pairs.old.get(k)) is .Ok(i) {
+            compare_guard(mut out, old, new, right, a, targets[i])
+        } else if a.early && !pairs.remaining.contains(a.alias) {
             out.findings.push(removed_guard(old, new, a))
         }
     }

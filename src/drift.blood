@@ -14,6 +14,7 @@ priv struct Formula {
     path: str,
     family: Language,
     start: u64,
+    handler: bool,
     tokens: Vec<DriftToken> = [],
 }
 
@@ -46,9 +47,19 @@ priv fn replaceable_token(t: Vec<Token>, i: u64) -> bool {
     }
 }
 
+priv fn handler_formula(t: Vec<Token>, s: Scope, lang: Language) -> bool {
+    if s.name == "<anonymous>" { return true }
+    if !is_web(lang) { return false }
+    let head = if before(t, s.head) == "async" { s.head - 1 } else { s.head }
+    head >= 3 && before(t, head) == ":" && (t[head - 3].text == "{" || t[head - 3].text == ",")
+}
+
 priv fn formula(t: Vec<Token>, s: Scope, path: str, lang: Language, mut symbols: Map<str, u8>, spans: Vec<BindingSpan>) -> Formula {
     let family = if is_web(lang) { Language.JavaScript } else { lang }
-    let f = Formula { path: path.clone(), label: s.name.clone(), family: family, start: s.first }
+    let f = Formula {
+        path: path.clone(), label: s.name.clone(), family: family, start: s.first,
+        handler: handler_formula(t, s, lang),
+    }
     let names: Map<u64, u64> = Map.new()
     for i in s.params_at..s.first {
         if t[i].previous == std.u32.MAX { let id = names.len(); names.insert(i, id) }
@@ -115,7 +126,7 @@ priv fn drift_row(a: Formula, b: Formula, i: u64, symbols: Map<str, u8>) -> Insi
             advice = "These opposite operations use different offsets."
         } else if step == "1" {
             rule = "likely-inverse"
-            advice = if a.label == "<anonymous>" {
+            advice = if a.handler && b.handler {
                 "Adjacent handlers apply opposite unit steps to the same destination."
             } else { "The paired names and opposite unit steps suggest intentional inverse operations." }
         }

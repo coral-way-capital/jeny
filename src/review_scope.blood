@@ -143,9 +143,18 @@ priv fn affected(scope: ReviewScope, row: Insight) -> bool {
     }
 }
 
+// An imported limit can change while the comparison itself stays put.
+priv fn changed_limit_site(mut row: Insight, scope: ReviewScope) {
+    if row.rule != "threshold-change" || scope.changed.contains_str(row.location.path) { return }
+    for e in row.evidence {
+        if e.role == "limit" && scope.changed.contains_str(e.location.path) { row.location = e.location.clone() }
+    }
+}
+
 priv fn mark_scope(mut rows: Vec<Insight>, scope: ReviewScope, include_all: bool) {
     let kept: Vec<Insight> = []
     for row in move std.mem.take(mut rows) {
+        changed_limit_site(mut row, scope)
         if !include_all && !affected(scope, row) { continue }
         row.changed_file = .Some(scope.changed.contains_str(row.location.path))
         kept.push(move row)

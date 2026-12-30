@@ -141,45 +141,211 @@ priv fn work_argument(t: Vec<Token>, i: u64, end: u64, path: str) -> u64 {
     if name == path { next } else { i }
 }
 
-priv fn work_digest(t: Vec<Token>, start: u64, end: u64, operand: str, kind: str) -> u64 {
-    let slots: Map<u64, u64> = Map.new()
-    let path = operand.strip_suffix(".length") ?? operand.clone()
-    let digest = std.hash.wyhash(kind, 0)
+@derive(Eq)
+priv struct GuardWork {
+    body: GuardSource,
+    skipped: str = "",
+    result: str = "",
+}
+
+// Match the work in the last nested branch of an iteration. Only a
+// continue can move this work past the test without leaving the loop.
+@derive(Copy)
+priv struct LoopBranch {
+    invert: u64 = std.u64.MAX,
+    start: u64 = std.u64.MAX,
+    next: u64 = 0,
+    end: u64,
+}
+
+priv fn loop_branch(t: Vec<Token>, start: u64, end: u64) -> LoopBranch {
     let i = start
     while i < end {
-        if operation_separator(t, i) { i += 1; continue }
-        if binding_start(t, i) && word(t, i + 1) == ":" {
-            digest = std.hash.wyhash(t[i].text, digest)
-            i += 1
-            continue
+        if t[i].text == "if" && paired(t, i + 1) {
+            if iteration_work(t, i + 1, end) is .Some(branch) { return branch }
         }
+        i = after_group(t, i)
+    }
+    LoopBranch { end: end }
+}
+
+priv fn iteration_comparison(t: Vec<Token>, open: u64) -> Option<u64> {
+    let close = t[open].mate
+    let op = open + 1
+    while op < close && !comparison(t[op].text) { op = after_group(t, op) }
+    if op >= close { return .None }
+    let .Some(c) = simple_condition(t, op) else { return .None }
+    if c.start != open + 1 || c.end != close { return .None }
+    .Some(op)
+}
+
+priv fn iteration_work(t: Vec<Token>, open: u64, end: u64) -> Option<LoopBranch> {
+    let .Some(op) = iteration_comparison(t, open) else { return .None }
+    let body = t[open].mate + 1
+    let first = if word(t, body) == "{" { body + 1 } else { body }
+    let stop = guard_statement_end(t, body)
+    let next = if first == body { after_statement(t, stop) } else { stop + 1 }
+    let last = if before(t, stop) == ";" { stop - 1 } else { stop }
+    if word(t, first) == "continue" && last == first + 1 && next < end {
+        return .Some(LoopBranch { invert: op, start: body, next: next, end: end })
+    }
+    if first == body || next != end { return .None }
+    .Some(LoopBranch { start: body, next: first, end: stop })
+}
+
+// Keep full free paths for projection through a later call. A method
+// name belongs to the operation, so only project its receiver.
+priv fn work_path(t: Vec<Token>, i: u64, end: u64) -> u64 {
+    if !source_input(t, i) { return i }
+    let next = input_path_end(t, i, end)
+    if next > i + 1 && word(t, next) == "(" { return next - 2 }
+    next
+}
+
+priv fn work_digest(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardSource {
+    let slots: Map<u64, u64> = Map.new()
+    let shape = GuardSource { expression: 0 }
+    let branch = if iteration { loop_branch(t, start, end) } else { LoopBranch { end: end } }
+    let i = start
+    while i < branch.end {
+        if i == branch.start { i = branch.next; continue }
+        if operation_separator(t, i) { i += 1; continue }
         let slot = work_binding(mut slots, t, i)
-        let next = if slot == 0 { work_argument(t, i, end, path) } else { i }
-        if slot > 0 { digest = std.hash.wyhash("\u{0}${slot}", digest) }
-        else if next > i { digest = std.hash.wyhash("\u{0}input", digest) }
-        else { digest = std.hash.wyhash(t[i].text, digest) }
+        let next = if slot == 0 { work_path(t, i, branch.end) } else { i }
+        let token = t[i].text.clone()
+        if slot > 0 { token = "\u{0}${slot}" }
+        else if next > i {
+            shape.inputs.push(tokens_text(t, i, next))
+            token = "\u{0}input"
+        } else if i == branch.invert { token = complementary_operator(token) }
+        shape.expression = std.hash.wyhash(token, shape.expression)
         i = std.num.max(i + 1, next)
     }
-    digest
+    shape
+}
+
+priv fn return_value(t: Vec<Token>, first: u64, end: u64) -> str {
+    if guard_return(t, first, end) == .Undefined { return "" }
+    tokens_text(t, first + 1, end)
+}
+
+priv fn trailing_result(t: Vec<Token>, start: u64, stop: u64) -> u64 {
+    let first = stop
+    while first > start && stop - first < 3 {
+        first -= 1
+        if t[first].text != "return" || !exit_only(t, first, stop) { continue }
+        if first == start || unconditional(t, first, .JavaScript) { return first }
+    }
+    stop
+}
+
+priv fn work_body(t: Vec<Token>, start: u64, end: u64, iteration: bool) -> GuardWork {
+    let last = if before(t, end) == ";" { end - 1 } else { end }
+    let tail = if iteration { last } else { trailing_result(t, start, last) }
+    let work = GuardWork { body: work_digest(t, start, tail, iteration) }
+    if tail < last { work.result = return_value(t, tail, last) }
+    work
+}
+
+// The operands themselves are paired separately. Mark their uses
+// before projecting the remaining inputs through a helper call.
+priv fn mark_operand(mut work: GuardWork, operand: str) {
+    if operand.is_empty() { return }
+    let path = operand.strip_suffix(".length") ?? operand.clone()
+    for i in 0..work.body.inputs.len() {
+        if work.body.inputs[i] == path { work.body.inputs[i] = "\u{0}guard" }
+    }
+    if work.result == operand { work.result = "\u{0}guard" }
+}
+
+priv fn skipped_result(t: Vec<Token>, start: u64) -> Option<str> {
+    if !returns_value(t, start) { return .None }
+    let stop = guard_statement_end(t, start)
+    if !exit_only(t, start, stop) { return .None }
+    .Some(return_value(t, start, stop))
 }
 
 // Compare both the skipped result and the complete path through the work.
 // A fallthrough branch still executes the shared trailing return.
-priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand: str) -> Option<u64> {
+priv fn work_tokens(t: Vec<Token>, start: u64, end: u64, fallback: u64, operand: str = "", iteration: bool = false) -> Option<GuardWork> {
     if start >= end { return .None }
     let result = fallback
     if word(t, fallback) == "else" {
         if simple_return_digest(t, fallback + 1).is_none() { return .None }
         result = if word(t, fallback + 1) == "{" { fallback + 2 } else { fallback + 1 }
     }
-    if !returns_value(t, result) { return .Some(work_digest(t, start, end, operand, "")) }
-    let stop = guard_statement_end(t, result)
-    if !exit_only(t, result, stop) { return .Some(work_digest(t, start, end, operand, "")) }
-    let digest = work_digest(t, start, end, operand, tokens_text(t, result + 1, stop))
-    if result == fallback && fallback >= end && !terminal_return(t, start, end) {
-        digest = operation_tokens(t, fallback, stop, digest)
+    let work = work_body(t, start, end, iteration)
+    if skipped_result(t, result) is .Some(value) {
+        work.skipped = value.clone()
+        if result == fallback && fallback >= end && !terminal_return(t, start, end) {
+            work.result = value.clone()
+        }
     }
-    .Some(digest)
+    mark_operand(mut work, operand)
+    .Some(move work)
+}
+
+priv fn project_work(item: Option<GuardWork>, rev: Revision, call: ForwardedCall) -> Option<GuardWork> {
+    let .Some(work) = item else { return .None }
+    let .Some(body) = mapped_source(work.body, rev, call) else { return .None }
+    .Some(GuardWork {
+        body: body.clone(), skipped: forwarded_operand(work.skipped, rev, call),
+        result: forwarded_operand(work.result, rev, call),
+    })
+}
+
+// A standalone call to a void helper rejoins its caller on either path.
+// Preserve the result immediately following the call.
+priv fn resumed_result(t: Vec<Token>, start: u64, end: u64) -> str {
+    if !unconditional(t, start, .JavaScript) { return "" }
+    skipped_result(t, after_statement(t, end)) ?? ""
+}
+
+priv fn resume_after_call(mut flow: GuardFlow, call: ForwardedCall) {
+    if call.resume.is_empty() || flow.result != .Undefined { return }
+    let .Some(after) = flow.after_exit else { return }
+    if !after.skipped.is_empty() || !after.result.is_empty() { return }
+    let active = after.clone()
+    active.skipped = call.resume.clone()
+    active.result = call.resume.clone()
+    flow.after_exit = .Some(move active)
+}
+
+// Look for direct return calls before collecting the possible callees.
+priv fn returned_names(t: Vec<Token>, lang: Language) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if !is_web(lang) { return names }
+    for i in 0..t.len() {
+        if t[i].text == "return" && word(t, i + 2) == "(" {
+            let _ = names.insert_str_view(t[i + 1].text)
+        }
+    }
+    names
+}
+
+priv fn guard_body(t: Vec<Token>, s: Scope, rev: Revision, returned: Set<str>) -> Option<GuardWork> {
+    if rev.asynchronous || s.limit - s.first > 1024 { return .None }
+    if !rev.visible && !returned.contains_str(s.name) { return .None }
+    work_tokens(t, s.first, s.limit, t.len())
+}
+
+priv fn delegated_conditions(rev: Revision, right: ReviewIndex, names: Map<str, str>) -> Vec<Condition> {
+    let rows = rev.conditions.clone()
+    let method = rev.result_shape.call
+    if rows.is_empty() || method.is_empty() { return rows }
+    let .Some(call) = rev.arguments.get_view(method) else { return rows }
+    if call.position == 0 || call.position != rev.result_shape.start { return rows }
+    let .Some(group) = right.revisions.get_view(helper_id(names, rev, method)) else { return rows }
+    let .Some(work) = project_work(group[0].guard_body, group[0], call) else { return rows }
+    for row in mut rows {
+        if row.flow.returned_at != call.position { continue }
+        let .Some(after) = row.flow.after_exit else { continue }
+        let active = work.clone()
+        active.skipped = after.skipped.clone()
+        mark_operand(mut active, row.operand)
+        row.flow.after_exit = .Some(move active)
+    }
+    rows
 }
 
 priv fn exit_only(t: Vec<Token>, first: u64, end: u64) -> bool {
@@ -243,12 +409,14 @@ priv fn guarded_work(mut flow: GuardFlow, t: Vec<Token>, start: u64, limit: u64,
     let next = if braced { end + 1 } else { after_statement(t, end) }
     if next > limit { return }
     let stop = if before(t, end) == ";" { end - 1 } else { end }
-    flow.work = work_tokens(t, first, stop, next, operand)
+    flow.result = guard_return(t, first, stop)
+    flow.work = work_tokens(t, first, stop, next, operand, exit_at_tail(t, next, limit, true))
     if word(t, next) == "else" || !exit_only(t, first, stop) { return }
     // Bound the lookahead for long chains of successive early exits.
     let last = next_block(t, next, std.num.min(limit, next + 1024))
     if !exit_at_tail(t, last, limit, t[first].text == "continue") { return }
-    flow.after_exit = work_tokens(t, next, last, first, operand)
+    flow.after_exit = work_tokens(t, next, last, first, operand, t[first].text == "continue")
+    if returns_value(t, next) { flow.returned_at = next + 1 }
     flow.inverse = true
 }
 
