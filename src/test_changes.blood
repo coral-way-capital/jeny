@@ -5,12 +5,14 @@ priv struct TestCase {
     location: Location,
     skipped: bool,
     count: u64 = 0,
+    calls: Vec<str> = [],
+    helpers: Vec<Location> = [],
     checks: Map<str, Vec<Expectation>> = Map.new(),
 }
 
 priv struct Expectation {
     matcher: str,
-    line: u64,
+    location: Location,
 }
 
 priv fn assertion(t: Vec<Token>, i: u64, lang: Language) -> bool {
@@ -31,32 +33,38 @@ priv fn record_check(mut item: TestCase, t: Vec<Token>, i: u64) {
     let k = t[i + 1].mate
     if k - i > 128 || word(t, k + 1) != "." || word(t, k + 3) != "(" { return }
     let name = tokens_text(t, i + 2, k)
-    let check = Expectation { matcher: t[k + 2].text.clone(), line: t[k + 2].line }
+    let check = Expectation { matcher: t[k + 2].text.clone(), location: at_line(item.location.path, t[k + 2].line) }
     item.checks.push_entry(move name, move check)
 }
 
-priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disabled: bool) -> TestCase {
+priv fn test_case(path: str, t: Vec<Token>, lang: Language, span: TestSpan, disabled: bool, locals: LocalFunctions) -> TestCase {
     let item = TestCase {
         title: quoted_text(span.title) ?? span.title.clone(),
         skipped: span.skipped || disabled, location: at_line(path, t[span.first].line),
     }
-    for i in span.first + 1..span.last {
-        if !assertion(t, i, lang) { continue }
-        item.count += 1
-        if is_web(lang) { record_check(mut item, t, i) }
-    }
+    let body = AssertionSpan { start: span.first + 1, end: span.last }
+    if is_web(lang) { body.callback = test_callback(t, span) }
+    assertion_body(mut item, t, lang, body, locals)
     item
 }
 
 // Pair a unique test title even when the case moved to a different file.
-priv fn collect_cases(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>) {
+priv fn collect_cases(mut index: ReviewIndex, path: str, lang: Language, t: Vec<Token>, scopes: Vec<Scope>) {
+    let regions = test_regions(t, lang)
+    let locals = LocalFunctions {}
+    if is_web(lang) {
+        let _ = index.test_helpers.files.insert_str_view(path)
+        if regions.is_empty() && !assertion_file(path, t, lang) { return }
+        locals = local_functions(t, scopes)
+        collect_test_helpers(mut index.test_helpers, path, t, lang, scopes, locals)
+    }
     let disabled_until: u64 = 0
-    for span in test_regions(t, lang) {
+    for span in regions {
         if span.group {
             if span.skipped { disabled_until = std.num.max(disabled_until, span.last) }
             continue
         }
-        let item = test_case(path, t, lang, span, span.first < disabled_until)
+        let item = test_case(path, t, lang, span, span.first < disabled_until, locals)
         let key = "${language_name(lang)}\u{0}${item.title}"
         index.cases.push_entry(move key, move item)
     }
@@ -73,17 +81,17 @@ priv fn compare_matchers(mut out: Outcome, old: TestCase, new: TestCase) {
         let .Some(b) = new.checks.get_view(key) else { continue }
         if a.len() != 1 || b.len() != 1 || !less_specific(a[0].matcher, b[0].matcher) { continue }
         let row = Insight {
-            rule: "assertion-changed", location: at_line(new.location.path, b[0].line), symbol: new.title.clone(),
+            rule: "assertion-changed", location: b[0].location.clone(), symbol: new.title.clone(),
             reason: "This test stopped checking an exact value. Check that the new expectation is sufficient.",
             before: "expect(${key}).${a[0].matcher}", after: "expect(${key}).${b[0].matcher}",
         }
-        cite(mut row, "before", at_line(old.location.path, a[0].line), a[0].matcher)
-        cite(mut row, "after", at_line(new.location.path, b[0].line), b[0].matcher)
+        cite(mut row, "before", a[0].location, a[0].matcher)
+        cite(mut row, "after", b[0].location, b[0].matcher)
         out.findings.push(move row)
     }
 }
 
-priv fn compare_case(mut out: Outcome, a: TestCase, b: TestCase) {
+priv fn compare_case(mut out: Outcome, a: TestCase, b: TestCase, scope: ReviewScope) {
     if a.skipped { return }
     if !b.skipped { compare_matchers(mut out, a, b) }
     if !b.skipped && a.count <= b.count { return }
@@ -93,17 +101,23 @@ priv fn compare_case(mut out: Outcome, a: TestCase, b: TestCase) {
         reason: if b.skipped { "The matching test is now marked as skipped." }
             else { "Recognized assertion count fell from ${a.count} to ${b.count}. Check the remaining coverage." },
     }
+    if !b.skipped && !scope.changed.contains_str(b.location.path) {
+        cite_changed_helper(mut row, a, b, scope)
+    }
     cite(mut row, "before", a.location, "${a.count} assertions")
     cite(mut row, "after", b.location, if b.skipped { "Skipped" } else { "${b.count} assertions" })
     out.findings.push(move row)
 }
 
-priv fn compare_tests(mut out: Outcome, a: ReviewIndex, b: ReviewIndex) {
+priv fn compare_tests(mut out: Outcome, a: ReviewIndex, b: ReviewIndex, scope: ReviewScope) {
     for key in a.cases.keys_view() {
         let .Some(old) = a.cases.get_view(key) else { continue }
         if old.len() != 1 || old[0].skipped { continue }
         if b.cases.get_view(key) is .Some(new) {
-            if new.len() == 1 { compare_case(mut out, old[0], new[0]) }
+            if new.len() != 1 { continue }
+            let left = expanded_case(old[0], a.test_helpers)
+            let right = expanded_case(new[0], b.test_helpers)
+            compare_case(mut out, left, right, scope)
         } else {
             let row = Insight {
                 rule: "missing-test", symbol: old[0].title.clone(), location: old[0].location.clone(), side: "before",

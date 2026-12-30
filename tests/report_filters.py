@@ -86,6 +86,76 @@ class Filters(unittest.TestCase):
         result = subprocess.run(args, cwd=self.root / "pkg", env={"PATH": ""}, capture_output=True, check=True)
         self.assertEqual(len(json.loads(result.stdout)["findings"]), 2)
 
+    def test_scan_display_paths_include_the_selected_directory_once(self):
+        self.write("src/lib/read.ts", "export function read() { try { load() } catch { return null } }")
+        for cmd, code in (("scan", 0), ("check", 1), ("metrics", 0)):
+            args = (cmd, "./src/", "--path", "src/lib/**", "--rule", "silent-failure")
+            data = self.data(*args, code=code)
+            self.assertEqual(data["files"][0]["path"], "src/lib/read.ts")
+            self.assertEqual(data["findings"][0]["location"]["path"], "src/lib/read.ts")
+            self.assertIn("src/lib/read.ts:1", self.run_cli(*args, "--explain", code=code))
+        report = self.data("scan", ROOT / "demo", "--path", "cart.ts", "--rule", "renamed-duplicate")
+        copy, = report["findings"]
+        for key in ("location", "original"):
+            self.assertTrue(Path(copy[key]["path"]).is_file())
+        deep = "long" * 32 + "/worker.ts"
+        self.write("src/" + deep, self.a)
+        self.assertIn("src/" + deep + ":2", self.run_cli("scan", "src", "--rule", "dead-code"))
+        self.write("src/lib/bad.ts", "function broken( {")
+        broken = self.data("scan", "src", code=2)
+        self.assertEqual(broken["warnings"][0]["path"], "src/lib/bad.ts")
+
+    def test_scan_counts_suppressions_on_the_verdict_line(self):
+        self.config([{"rule": "dead-code", "path": "ui/**"}])
+        for cmd, code in (("scan", 0), ("check", 1)):
+            text = self.run_cli(cmd, code=code)
+            self.assertIn("5 findings   1 suppressed   0 duplicate blocks", text)
+            self.assertEqual(text.count("suppressed"), 1)
+        shown = self.run_cli("check", "--path", "ui", "--rule", "dead-code")
+        self.assertIn("Quality check passed   0 findings   1 suppressed", shown)
+
+    def test_subdirectory_inherits_root_allowlist_with_each_pattern_at_its_origin(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write("src/lib/read.ts", self.a)
+        self.write("src/rest/write.ts", self.a)
+        self.write("jeny.json", json.dumps({
+            "ignore": ["src/rest"],
+            "allowlist": [{"rule": "dead-code", "symbol": "stale", "path": "src/lib/**"},
+                          {"rule": "unused-import", "path": "lib/**"}],
+        }))
+        self.write(".jeny.json", '{"allowlist":[{"rule":"unused-import","path":"src/rest"}]}')
+        self.write("src/jeny.json", '{"allowlist":[{"rule":"dead-code","path":"rest/**"}]}')
+        for path in ("./src/", self.root / "src"):
+            data = self.data("scan", path)
+            self.assertEqual(data["summary"]["files"], 2)
+            self.assertEqual(data["summary"]["suppressed"], 3)
+            self.assertEqual(data["health"]["other"]["count"], 1)
+            row, = data["findings"]
+            self.assertEqual((row["rule"], row["location"]["path"]),
+                             ("unused-import", str(Path(path) / "lib/read.ts")))
+            self.assertEqual(self.data("next", path)["available"], 1)
+        self.assertEqual(self.data("scan", "src/lib/read.ts")["summary"]["suppressed"], 0)
+        self.assertEqual(self.data("check", "src", "--rule", "dead-code")["summary"]["suppressed"], 2)
+
+    def test_worktree_allowlist_without_git_and_nested_checkout_boundary(self):
+        self.write(".git", "gitdir: worktrees/fixture\n")
+        self.write("pkg/src/lib/read.ts", "export function read() { try { load() } catch { return [] } }")
+        self.config([{"rule": "silent-failure", "path": "pkg/src/**"}])
+        args = [APP, "scan", "src", "--json"]
+        def run():
+            out = subprocess.run(args, cwd=self.root / "pkg", env={"PATH": ""}, capture_output=True, check=True)
+            return json.loads(out.stdout)["summary"]
+        self.assertEqual(run()["suppressed"], 1)
+        (self.root / "pkg/.git").mkdir()
+        self.assertEqual(run()["findings"], 1)
+
+    def test_invalid_inherited_policy_is_reported_before_scanning(self):
+        (self.root / ".git").mkdir()
+        self.write("jeny.json", '{"allowlist":[{"rule":"dead-code","path":"../bad"}]}')
+        report = self.data("scan", "ui", code=2)
+        self.assertEqual(report["summary"]["files"], 0)
+        self.assertIn("Invalid Jeny configuration", report["warnings"][0]["message"])
+
     def test_prune_coupling_and_review(self):
         data = self.data("prune", "--path", "qa", "--rule", "unused-import")
         self.assertEqual([(r["location"]["path"], r["rule"]) for r in data["findings"]],
@@ -134,6 +204,29 @@ class Filters(unittest.TestCase):
         self.write("b.ts", "// jeny-ignore-next-line silent-failure\nexport function foo() { try{}catch{} }\n")
         before = self.data("review", "a.ts", "b.ts")
         self.assertEqual([r["rule"] for r in before["findings"]], ["new-suppression"])
+
+    def test_scoped_exceptions_remain_reviewable_with_or_without_reasons(self):
+        self.write("old.ts", "export function check() { return true; }")
+        reason = "a missing resource means closed"
+        self.write("new.ts", f"""export function check() {{
+  // jeny-ignore-next-line silent-failure -- {reason}
+  try {{ load() }} catch {{ return false }}
+  // jeny-ignore-next-line silent-failure
+  try {{ other() }} catch {{ return null }}
+  // eslint-disable-next-line
+  return true
+}}""")
+        args = ("review", "old.ts", "new.ts", "--rule", "new-suppression", "--fail-on-findings")
+        rows = self.data(*args, code=1)["findings"]
+        self.assertEqual([r["location"]["line"] for r in rows], [2, 4, 6])
+        self.assertIn("documented", rows[0]["reason"])
+        self.assertIn("rule-scoped", rows[0]["reason"])
+        self.assertIn("without a reason", rows[1]["reason"])
+        self.assertNotIn("rule-scoped", rows[2]["reason"])
+        self.assertNotIn(reason, json.dumps(rows))
+        self.assertIn("documented", self.run_cli(*args, code=1))
+        self.write("old.ts", (self.root / "new.ts").read_text().replace(" -- " + reason, ""))
+        self.assertEqual(self.data(*args)["findings"], [])
 
     def test_duplicate_exception_keeps_metric_reports_and_pair_indices(self):
         for name in ("a", "b", "c"):

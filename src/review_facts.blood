@@ -19,12 +19,6 @@ priv fn body_token(mut rev: Revision, t: Vec<Token>, i: u64) {
     }
 }
 
-priv fn receiver_start(t: Vec<Token>, last: u64) -> u64 {
-    let first = last
-    while first >= 2 && before(t, first) == "." && identifier_at(t, first - 2) { first -= 2 }
-    first
-}
-
 // A destructured value may become a named helper parameter. Treat a
 // simple argument path as one input, keeping calls and literals distinct.
 priv fn input_path_end(t: Vec<Token>, first: u64, stop: u64) -> u64 {
@@ -84,7 +78,7 @@ priv fn operation_digest(t: Vec<Token>, start: u64, stop: u64) -> u64 {
         if end > j { j = end; continue }
         let token = t[j]
         j += 1
-        if token.text == ";" { continue }
+        if token.text == ";" || (token.text == "," && word(t, j) == ")") { continue }
         if token.previous == 0 {
             signature = std.hash.wyhash(token.text, signature)
             continue
@@ -102,36 +96,32 @@ priv fn promise_head(t: Vec<Token>, last: u64) -> u64 {
     open
 }
 
-priv fn promise_origin(t: Vec<Token>, dot: u64) -> u64 {
+priv fn operation_start(t: Vec<Token>, dot: u64) -> u64 {
     // Include the operation before a shared .then(...) or .finally(...).
     let start = promise_head(t, dot - 1)
     while start >= 2 && (before(t, start) == "." || before(t, start) == "?.") {
         start = promise_head(t, start - 2)
     }
-    operation_digest(t, start, dot)
+    start
 }
 
-// The same attempted call can be assigned, awaited or returned after a
-// move. Compare the call itself alongside the separate fallback identity.
-priv fn catch_origin(t: Vec<Token>, i: u64) -> u64 {
+// Look past setup calls to the last outer call, including its receiver
+// and chain. A nested call in its arguments belongs to that operation.
+priv fn attempted_operation(t: Vec<Token>, i: u64) -> HandlerBody {
     if i >= 2 && (before(t, i) == "." || before(t, i) == "?.") {
-        return promise_origin(t, i - 1)
+        return HandlerBody { start: operation_start(t, i - 1), end: i - 1 }
     }
-    if before(t, i) != "}" { return 0 }
-    let start = t[i - 1].mate + 1
-    for k in start..i - 1 {
-        if t[k].text != "(" || !identifier_at(t, k - 1) { continue }
-        if reserved_method(t[k - 1].text) { continue }
-        return operation_digest(t, receiver_start(t, k - 1), t[k].mate + 1)
+    if before(t, i) != "}" { return HandlerBody { start: i, end: i } }
+    let first = t[i - 1].mate + 1
+    let body = handler_body(t, first, i - 1)
+    let k = first
+    while k < i - 1 {
+        if t[k].text != "(" || !identifier_at(t, k - 1) || reserved_method(t[k - 1].text) {
+            k += 1
+            continue
+        }
+        k = after_group(t, k)
+        body = HandlerBody { start: operation_start(t, k), end: k }
     }
-    operation_digest(t, start, i)
-}
-
-priv fn review_sites(mut index: ReviewIndex, path: str, t: Vec<Token>) {
-    index.lines.insert(path.clone(), code_lines(t))
-    for i in 0..t.len() {
-        if t[i].text != "catch" || web_failure(t, i).is_empty() { continue }
-        let key = metric_name_id(path, t[i].line, "catch")
-        index.catches.push_entry(move key, catch_origin(t, i))
-    }
+    body
 }

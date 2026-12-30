@@ -103,7 +103,12 @@ class Components(unittest.TestCase):
             full = self.report(*args)
             self.assertEqual(len(full["modules"]), 120)
             self.assertEqual(len(full["findings"][0]["edges"]), 120)
-        self.assertIn("unit119.ts", self.run_jeny("coupling", "--explain"))
+        explain = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(explain), 6000)
+        self.assertNotIn("unit119.ts", explain)
+        for label in ("100 more members", "100 more edges", "100 more modules", "--json"):
+            self.assertIn(label, explain)
+        self.assertIn("unit119.ts", self.run_jeny("coupling", "--explain", "--top=120"))
         self.write("unit119.ts", "export const end = true;")
         clean = self.run_jeny("coupling")
         self.assertIn("0 cycles", clean)
@@ -113,6 +118,50 @@ class Components(unittest.TestCase):
         self.assertIn("L1 -> unit001.ts", limited)
         self.assertNotIn("L2 ->", limited)
         self.assertIn("118 more", limited)
+
+    def test_explain_bounds_imports_names_nested_cycles_and_findings(self):
+        names = ", ".join(f"name{i}" for i in range(80))
+        source = [f"import {{ {names} }} from './leaf000';\n"]
+        for i in range(100):
+            name = f"leaf{i:03d}"
+            source.append(f"import './{name}';\n")
+            self.write(f"{name}.ts", "import './hub';")
+        self.write("hub.ts", "".join(source))
+        for i in range(30):
+            # Place the hub inside both the module and component limits.
+            group = f"group{i:02d}" if i < 15 else f"other{i:02d}"
+            self.write(f"{group}.ts", f"import './{group}';")
+        text = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(text), 16000)
+        for label in ("11 more findings", "79 more nested cycles", "81 more imports",
+                      "60 more names", "111 more modules"):
+            self.assertIn(label, text)
+        self.assertNotIn("name79", text)
+        data = self.report("coupling", "--explain", "--top=1", "--path", "hub.ts")
+        self.assertEqual(len(data["modules"]), 1)
+        self.assertEqual(len(data["modules"][0]["imports"]), 101)
+        self.assertEqual(len(data["modules"][0]["imports"][0]["names"]), 80)
+        self.assertEqual(len(data["findings"][0]["nested_cycles"]), 99)
+        self.assertEqual(len(data["findings"][0]["edges"]), 201)
+
+    def test_explain_bounds_warnings_and_preserves_incomplete_status(self):
+        for i in range(35):
+            self.write(f"broken{i}.ts", "function unfinished() {")
+        result = subprocess.run([JENY, "coupling", "--explain"], cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("15 more warnings", result.stdout)
+        self.assertIn("35 warnings", result.stdout)
+
+    def test_wide_imports_cannot_expand_default_explain_past_the_text_budget(self):
+        names = ", ".join("veryLongName" * 6 + str(i) for i in range(20))
+        self.write("types.ts", "export const value = 0;")
+        for i in range(12):
+            self.write(f"importer{i}.ts", f"export {{ {names} }} from './types';\n" * 12)
+        text = self.run_jeny("coupling", "--explain")
+        self.assertLess(len(text.encode()), 66000)
+        self.assertIn("more lines", text)
+        self.assertIn("13 files", text)
+        self.assertGreater(len(self.run_jeny("coupling", "--explain", "--top=20")), 100000)
 
     def test_literal_return_import_connects_large_groups_without_hiding_a_pair(self):
         for i in range(362):
@@ -138,6 +187,56 @@ class Components(unittest.TestCase):
             text = self.run_jeny("coupling")
             self.assertLess(len(text.splitlines()), 20)
             self.assertIn("peer.ts -> side.ts -> peer.ts", text)
+
+    def test_cut_suggestions_shrink_the_value_component_when_applied(self):
+        sources = {}
+        for i in range(90):
+            name = f"part{i:03d}.ts"
+            # The shortest loop is inside one cluster. Cutting either link
+            # between the clusters leaves a much smaller largest component.
+            start = (i // 45) * 45
+            edges = [start + (i + 1) % 45, start + (i - 1) % 45]
+            if i in (0, 45):
+                edges.append(45 - i)
+            sources[name] = "".join(f"import './part{j:03d}';\n" for j in edges)
+            self.write(name, sources[name])
+        args = ("coupling", "--explain")
+        cycle, = self.report(*args)["findings"]
+        cuts = cycle["cut_candidates"]
+        self.assertEqual(len(cuts), 2)
+        text = self.run_jeny(*args)
+        self.assertIn("Value cut", text)
+        self.assertIn("90 -> 45", text)
+        self.assertIn("part000.ts:3 -> part045.ts", text)
+        for cut in cuts:
+            self.assertEqual((cut["before_members"], cut["largest_remaining"]), (90, 45))
+            edge, = cut["edges"]
+            self.assertIn(edge, cycle["edges"])
+            self.assertEqual(edge["kind"], "value")
+            path = edge["from"]
+            lines = sources[path].splitlines(keepends=True)
+            del lines[edge["line"] - 1]
+            self.write(path, "".join(lines))
+            changed = self.report("coupling")
+            self.assertEqual(max(len(r["members"]) for r in changed["findings"]), cut["largest_remaining"])
+            self.write(path, sources[path])
+
+    def test_cut_requires_all_parallel_value_imports_and_ignores_type_edges(self):
+        for i in range(8):
+            target = (i + 1) % 8
+            self.write(f"part{i}.ts", f"import type {{ T }} from './part{target}';\n"
+                       f"import './part{target}';\nexport const load = () => import('./part{target}');")
+        cycle, = self.report("coupling")["findings"]
+        cut = cycle["cut_candidates"][0]
+        self.assertEqual((cut["before_members"], cut["largest_remaining"]), (8, 1))
+        self.assertEqual([e["line"] for e in cut["edges"]], [2, 3])
+        self.assertTrue(all(e["kind"] == "value" for e in cut["edges"]))
+        self.assertIn("together", self.run_jeny("coupling", "--explain"))
+        self.write("part0.ts", "import type { T } from './part1';")
+        mixed, = self.report("coupling")["findings"]
+        self.assertFalse(mixed["runtime_cycle"])
+        self.assertNotIn("cut_candidates", mixed)
+        self.assertNotIn("Value cut", self.run_jeny("coupling", "--explain"))
 
     def test_shorter_path_at_a_later_branch(self):
         self.write("a.ts", "import './b'; import './c';")
@@ -251,6 +350,53 @@ class Components(unittest.TestCase):
             self.write(side + "/c.ts", "import './a'")
         result = self.report("review", "before", "after")
         self.assertNotIn("new-dependency-cycle", [f["rule"] for f in result["findings"]])
+        self.assertNotIn("cycle_splits", result["effectiveness"])
+
+    def test_review_explains_split_and_classifies_each_surviving_component(self):
+        files = {
+            "a": "import './b';",
+            "b": "import './a'; import './c';",
+            "c": "import './d';",
+            "d": "import type { C } from './c'; import './e';",
+            "e": "import type { F } from './f';",
+            "f": "import type { E } from './e';",
+        }
+        for name, code in files.items():
+            self.write(f"before/{name}.ts", code + (" import './a';" if name == "f" else ""))
+            self.write(f"after/{name}.ts", code)
+        result = self.report("review", "before", "after", "--rule", "new-dependency-cycle", "--fail-on-findings")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["effectiveness"]["removed_dependencies"], 1)
+        self.assertEqual(result["before_health"]["cycles"]["count"], 1)
+        self.assertEqual(result["health"]["cycles"]["count"], 3)
+        split, = result["effectiveness"]["cycle_splits"]
+        self.assertEqual(split["before"]["member_count"], 6)
+        self.assertEqual({(r["representative"], r["member_count"], r["type_only"], r["runtime_cycle"])
+                          for r in split["after"]}, {("a.ts", 2, False, True), ("c.ts", 2, False, False),
+                                                     ("e.ts", 2, True, False)})
+        text = self.run_jeny("review", "before", "after")
+        self.assertIn("split into 3 cyclic components", text)
+        self.assertIn("a.ts   2 members   value cycle", text)
+        self.assertIn("c.ts   2 members   mixed, no value cycle", text)
+        self.assertIn("e.ts   2 members   type-only, no value cycle", text)
+        coupling = self.run_jeny("coupling", "after")
+        self.assertIn("split", coupling)
+        self.assertIn("mixed, no value cycle", coupling)
+        self.assertIn("type-only, no value cycle", coupling)
+        # A real new edge in a surviving group remains a review finding.
+        self.write("after/a.ts", "import './b'; import './a';")
+        fresh = self.report("review", "before", "after", "--rule", "new-dependency-cycle")
+        self.assertEqual(len(fresh["findings"]), 1)
+        self.assertEqual(fresh["findings"][0]["location"]["path"], "a.ts")
+
+    def test_more_unrelated_cycles_are_not_a_split(self):
+        for side in ("before", "after"):
+            self.write(f"{side}/a.ts", "import './b';")
+            self.write(f"{side}/b.ts", "import './a';")
+        self.write("after/other.ts", "import './other';")
+        data = self.report("review", "before", "after")
+        self.assertNotIn("cycle_splits", data["effectiveness"])
+        self.assertIn("new-dependency-cycle", {r["rule"] for r in data["findings"]})
 
     def test_review_points_at_the_new_edge(self):
         self.write("before/a.ts", "export const x = 1;")

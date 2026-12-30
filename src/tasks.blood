@@ -183,13 +183,27 @@ priv fn display_paths(mut result: Outcome) {
         row.location.path = "${prefix}${row.location.path}"
         for e in mut row.evidence { e.location.path = "${prefix}${e.location.path}" }
     }
-    for f in mut result.source_findings {
+    display_findings(mut result.source_findings, prefix)
+}
+
+priv fn display_findings(mut rows: Vec<Finding>, prefix: str) {
+    for f in mut rows {
         f.location.path = "${prefix}${f.location.path}"
         if f.original.clone() is .Some(loc) {
             loc.path = "${prefix}${loc.path}"
             f.original = .Some(move loc)
         }
     }
+}
+
+// Resolve output paths only after rule filters, exceptions and source lookups.
+// Incremental input already uses checkout-relative paths.
+priv fn display_scan(mut report: Report) {
+    if report.git.is_some() { return }
+    let prefix = display_prefix(report.root)
+    if prefix.is_empty() { return }
+    for file in mut report.files { file.path = "${prefix}${file.path}" }
+    display_findings(mut report.findings, prefix)
 }
 
 // Prefix only the selected copies. Task IDs, editor input and verification

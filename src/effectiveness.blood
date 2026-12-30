@@ -20,6 +20,8 @@ priv struct Effectiveness {
     added_dependencies: u64 = 0,
     removed_dependencies: u64 = 0,
     redistributed: bool = false,
+    @std.Json(omit_empty: true)
+    cycle_splits: Vec<CycleSplit> = [],
 }
 
 priv fn file_work(mut w: Workload, file: FileReport) {
@@ -102,7 +104,7 @@ priv fn introduced_edge(row: Insight, left: ModuleGraph, a: Facts, b: Facts, ali
     added
 }
 
-priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGraph, right: ModuleGraph, aliases: Map<str, str>) {
+priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: ModuleGraph, right: ModuleGraph, aliases: Map<str, str>) -> Vec<CycleSplit> {
     let old = architecture_issues(a, left)
     let new = architecture_issues(b, right)
     let earlier: Set<str> = Set.new()
@@ -121,6 +123,7 @@ priv fn compare_architecture(mut out: Outcome, a: Analysis, b: Analysis, left: M
         row.rule = "new-${f.rule}"
         out.findings.push(move row)
     }
+    cycle_splits(old, new, aliases)
 }
 
 // The move matcher supplies unique after-to-before file identities. Compare
@@ -139,8 +142,8 @@ priv fn compare_work(mut out: Outcome, a: Analysis, b: Analysis, aliases: Map<st
     report.added_dependencies = measure_work(mut report.after, b, a.facts, right, left, aliases)
     report.redistributed = report.after.max_complexity < report.before.max_complexity &&
         report.after.decisions >= report.before.decisions && report.after.functions > report.before.functions
-    out.effectiveness = .Some(report)
-    compare_architecture(mut out, a, b, left, right, aliases)
+    report.cycle_splits = compare_architecture(mut out, a, b, left, right, aliases)
+    out.effectiveness = .Some(move report)
 }
 
 priv fn show_work(mut text: str, o: Outcome) {
@@ -150,6 +153,7 @@ priv fn show_work(mut text: str, o: Outcome) {
     text.push("\nChanged files   ${a.files} -> ${b.files}   Functions ${a.functions} -> ${b.functions}   Lines ${a.code_lines} -> ${b.code_lines}\n")
     text.push("  Decisions ${a.decisions} -> ${b.decisions}   Max CC ${a.max_complexity} -> ${b.max_complexity}   Max Cog ${a.max_cognitive} -> ${b.max_cognitive}\n")
     text.push("  Max depth ${a.max_depth} -> ${b.max_depth}   Peak live ${a.peak_live} -> ${b.peak_live}   Dependencies +${delta.added_dependencies} -${delta.removed_dependencies}\n")
+    show_splits(mut text, delta.cycle_splits)
     if delta.redistributed {
         text.push("  Peak complexity fell while the total decision count held steady or grew across more functions.\n")
     }

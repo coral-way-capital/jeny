@@ -1,4 +1,4 @@
-# Using Jeny 0.11.0
+# Using Jeny 0.12.0
 
 The Blood executable reads local files, builds indexes in memory and prints
 a report. Jeny leaves the checkout untouched. Only an explicit `--test`
@@ -13,7 +13,10 @@ to either command to request model advice.
 
 ## Agent workflow
 
-`jeny next [PATH] --json` returns `available` and an ordered `tasks` array.
+`jeny next [PATH] --json` reports the full in-scope queue in
+`summary.available_tasks` and the number returned in `summary.selected_tasks`.
+For example, a queue of 24 tasks with the default limit shows 24 available
+and 1 selected. The top-level `available` also counts the full queue.
 `findings` mirrors the selected tasks in rank order, keyed by the same
 `id`. `summary.findings` counts the selected rows. Use `tasks` for the full
 constraints and edit instructions. Paths in `next src` include `src/` so
@@ -27,8 +30,10 @@ on exit 0 means the selection has no ranked tasks. Exit 2 means the scan was
 incomplete. Manual tasks sort after eligible edits and carry `manual_reason`.
 Review uncertain deletions, silent errors, tests and unnamed functions by hand.
 
-Use `jeny next --path 'src/**' --rule simplify-function --limit 5` to skip
-hotspots outside the current cleanup. Filters apply to the task's primary
+An unscoped `jeny next` can rank a hotspot outside your planned cleanup
+first. Pass `--path 'src/**'` when other directories are out of scope.
+Use `jeny next --path 'src/**' --rule simplify-function --limit 5` for
+just the first five simplifications there. Filters apply to the task's primary
 path and rule before the limit and provider selection. `available` counts
 matching tasks and `filtered_out` counts tasks outside the requested scope.
 An unfiltered queue with tasks includes a `scope_hint` in JSON. Task IDs
@@ -221,6 +226,14 @@ review. A path can be a file, a directory prefix or a glob. Subdirectory
 scans accept paths relative to the scan root or the repository root.
 For example, `jeny improve src --path 'src/parsers/**'` and
 `jeny improve src --path 'parsers/**'` both select files in `src/parsers`.
+In text and JSON, `scan src`, `check src` and `metrics src` include the
+`src/` prefix on files, warnings and both sides of copies. Open those paths
+from the working directory without adding `root` again. When exceptions
+apply, the scan summary shows the suppressed count next to visible findings.
+Directory scans such as `jeny scan src` and `jeny next src` combine local
+exceptions with the allowlists in the checkout's root `jeny.json` and
+`.jeny.json`. A root entry for `src/lib/**` matches `lib/**` inside that
+scan. The selected directory still controls exclusions and boundaries.
 Quote globs to prevent shell expansion. A bare `*.ts` matches basenames.
 Multi-file evidence can include other paths, including a copy's counterpart
 or all members of a cycle. These filters retain cross-file context.
@@ -271,6 +284,10 @@ a project under consistent settings. Findings determine quality checks.
 Use `metrics --functions` to display every profile. Function JSON includes
 the following measurements.
 
+- `lines` measures a function’s own code lines for `function-lines`.
+  Recognized nested functions and callbacks are measured separately.
+  Shared lines count once per function. The source range and file-wide
+  code line count still cover the entire function.
 - `breakdown` partitions cyclomatic increments into branches, early guards,
   loops, logical operators, nullish defaults and error paths. Sum those six
   counts and add one for entry. `nested` overlaps those categories.
@@ -285,9 +302,31 @@ the following measurements.
 - `silent-failure` marks empty handlers and direct fallback values, including
   simple `.catch` callbacks and ignored native `Err(_)` arms. Parentheses
   around a fallback and a local assigned the fallback in a catch and then
-  immediately returned count the same as a direct return. The sample
-  returns `null` on both bad input and an exception. Decide whether the
-  caller needs a different recovery path.
+  immediately returned count the same as a direct return. A web handler
+  that calls a local function or constant arrow returning only a sentinel
+  counts once at each catch site. Review follows up to four such calls.
+  Calls that log, retry or perform other recovery need manual inspection.
+
+Since the 0.11 release, an **empty-object fallback** such as `catch { return {} }` or
+`.catch(() => ({}))` counts as a silent failure. Upgrading from an older
+version can raise the count on an unchanged tree.
+
+A caller may reasonably treat `false` or `null` as denial of access, or
+accept a failed best-effort cleanup. Jeny cannot infer that contract.
+Check the caller and put a scoped explanation immediately above the
+reported line when the recovery is intentional.
+
+```ts
+try {
+  return await checkAccess()
+  // jeny-ignore-next-line silent-failure -- a failed check denies access
+} catch {
+  return false
+}
+```
+
+A rule-specific `allowlist` entry in `jeny.json` can also record the
+reason for an exception.
 
 ## Coupling, drift and hotspots
 
@@ -299,9 +338,14 @@ jeny hotspots --days 90 --limit 5 --json
 
 `coupling` summarizes cycles and shows up to five components or boundary
 violations. Use `--top N` to change the limit and add N rows of the module
-table in path order. `--explain` lists all members, edges and module imports.
-With `--explain --top N`, Jeny shows compact components and limits both
-module rows and imports per module to N. JSON retains the full selection.
+table in path order. `--explain` shows up to 20 findings and 20 modules
+by default. The same limit applies to members, nested cycles and edges
+per component, imports per module, names per import and scanner warnings.
+Jeny reports omitted counts and abbreviates long paths through the graph.
+Default graph details stop at a complete line within 64 KiB.
+Use `--explain --top N` to choose the row limit and lift that size cap.
+JSON retains the full
+selection, including every import site and the full shortest paths.
 
 Fan-in counts importing files
 and fan-out counts imported files. Depth is the longest outgoing chain
@@ -315,8 +359,32 @@ cycle survives if all type imports are removed. Both can be false in a
 mixed group. `cycle_summary` counts groups and type-only groups and
 includes up to five shortest representative cycles.
 
+For value components of at least three files, `coupling --explain` can
+suggest up to three alternative cuts. Each `cut_candidates` entry in JSON
+lists the import sites to change together, `before_members` and
+`largest_remaining`. Jeny removes those sites in memory and recomputes
+the largest strongly connected component using only value imports.
+A remaining size of one means no multi-file value cycle survives in the
+group. Type imports may still connect the files in the full graph.
+
+Jeny tests up to 512 individual import sites per component, sampling
+fewer on large graphs. If no single cut works, it tries small sets of
+incoming or outgoing imports at one file. It only suggests a cut when the
+measured size decreases. Other cuts may exist. Review the named imports
+and preserve their behavior when changing dependencies.
+
 One component can contain several loops. A one-way import between two
-components keeps them separate. Version 0.9 displayed a loop through the
+components keeps them separate. Removing an import can split a single
+component into several smaller cyclic groups. The reported count and its
+health penalty can then rise even as the number of imports falls.
+`coupling` labels each group as a value cycle, a mixed group with no
+value cycle, or a type-only group. Use `review` to compare the two graphs.
+When two or more remaining groups each belong entirely to the same
+earlier component, `effectiveness.cycle_splits` gives the representative
+path, size and value-cycle status before and after. A split alone does
+not add a review finding. Newly introduced dependencies still get checked.
+
+Version 0.9 displayed a loop through the
 first vertex visited. Since 0.10, the representative is a shortest loop,
 which can involve different files on the same graph. Version 0.10 also
 began resolving dynamic imports with a plain template literal or a
@@ -553,32 +621,56 @@ helper alone need not fail CI.
   identity. Review also checks unique file contents, function bodies,
   structural matches, names and shared token sequences for moves and
   renames. It checks newly called helpers for forwarded arguments, including
-  simple property paths and flat destructured object parameters, and
-  preserved guards. Review can follow a guard through up to four more
+  simple property paths, flat object arguments and destructured parameters.
+  A guard on `rows.length` can move to `input.items.length` when the caller
+  passes `{items: rows}`. Spreads, computed keys and inconsistent values
+  at repeated calls can prevent a match. Review can follow a guard through up to four more
   new wrappers that directly delegate and
   forward the checked input. For silent web handlers,
-  review matches the attempted operation and fallback across files and
-  counts each occurrence. Ambiguous changes can remain unmatched.
+  review reserves matching attempts and fallbacks across files, then
+  checks normalized calls and direct local wrappers. It uses the last
+  outer call in a `try` block, so a setup call can move out of the block.
+  Each occurrence can match only once. Ambiguous changes can remain unmatched.
 - For simple comparisons, Jeny pairs an identifier or dotted name with a
   decimal integer literal on either side. Digit separators and common Rust
   and Blood integer suffixes are supported. It checks the boundary
   and adjacent values. It can also show a changed threshold when the
   operand is unique, and a missing early exit when no simple comparison
-  remains. Repeated ambiguous conditions, calls, arithmetic expressions,
+  remains. A short-circuit render such as `items.length > 1 && <Panel />`
+  can become `if (items.length <= 1) return null` followed by the same JSX
+  tag. Review compares the condition under which the tag is shown. An
+  inverted guard returning `false` can also preserve a short-circuited call.
+  Repeated ambiguous conditions, calls, arithmetic expressions,
   floats and magnitudes above 9,007,199,254,740,990 are skipped.
 - An explicitly public or exported function can produce a signature change,
   including changed Blood effects. This is a comparison of declaration
   tokens. It does not resolve types or infer API compatibility.
+  Grouping formerly read arguments into a JavaScript or TypeScript parameter
+  object counts as a `signature-move` when the same inputs are still read
+  and the rest of the exported declaration is unchanged. Review recognizes
+  named field reads and simple flat destructuring. The move remains a finding
+  for `--fail-on-findings` because positional callers must change. A missing
+  read can still produce `lost-parameter`, and other public declaration
+  changes retain `public-signature`.
 - Jeny pairs uniquely named tests in the same language even across files.
   It checks for skips, missing titles, fewer recognizable assertions and
   a small set of JS and TypeScript matcher changes such as `toEqual` to
-  `toBeDefined`. A rename can appear as a missing test. Check the evidence.
+  `toBeDefined`. For JavaScript and TypeScript, review follows direct
+  calls to named local functions and constant arrows, including direct
+  TypeScript calls with type arguments and named test callbacks. It
+  resolves named and default imports of those functions from local files
+  with recognizable assertions. Each call site counts. Recursive
+  paths stop at the repeated call, and expansion is limited to 16 levels
+  and 4,096 calls per test. Dynamic dispatch, unrecognized imports and
+  renamed tests can still need manual review.
 - Jeny compares new violations and increases above a configured limit.
   Clone comparisons reserve unchanged copies first. After a split, review
   can match at least two thirds of a block to unused token sequences from
-  earlier copies. When both callers move code into the same new helper,
-  review discounts the call itself, up to a quarter of the block. A new
-  contiguous stretch as long as the token minimum still counts.
+  earlier copies. Web comparisons tolerate changed statement terminators
+  and shared imports before the function. When both callers move code into
+  the same new helper, review discounts the call and a simple guard that
+  returns its result, up to half the block. A new contiguous stretch as
+  long as the token minimum still counts.
   Two short wrappers can also delegate to the same new
   helper when its normalized body matches both former implementations.
   See [duplicate blocks](README.md#duplicate-blocks)
@@ -586,6 +678,9 @@ helper alone need not fail CI.
   across recognized file renames. A different closing line alone has no
   effect. New suppression comments, including `// jeny-ignore-next-line`,
   `// @ts-ignore` and `// eslint-disable-next-line`, are reported separately.
+  A rule-scoped Jeny exception with a reason is labeled as documented.
+  It still produces `new-suppression`. Editing only the explanation does
+  not add another suppression.
 
 Use two complete trees with comparable ignore rules. A file excluded from
 one snapshot may look absent. Move detection is heuristic.

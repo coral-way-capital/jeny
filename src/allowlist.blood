@@ -10,6 +10,27 @@ priv struct RuleException {
     reason: str = "",
 }
 
+priv struct InheritedAllowlist {
+    prefix: str = "",
+    entries: Vec<RuleException> = [],
+}
+
+// Keep the origins separate. A repository rule for lib/** must not also
+// hide src/lib/** when the user selects src as the scan directory.
+priv fn inherited_allowlist(root: str, mut report: Report) -> InheritedAllowlist needs { std.sys.Fs } {
+    let .Ok(full) = try std.path.resolve(root) else { return InheritedAllowlist {} }
+    let dir = checkout_root(full) ?? ""
+    if dir.is_empty() {
+        let .Ok(cwd) = try std.path.resolve(".") else { return InheritedAllowlist {} }
+        dir = move cwd
+    }
+    let path = std.path.relative(dir, full)
+    if path == "." || path == ".." || path.starts_with("../") { return InheritedAllowlist {} }
+    let cfg = ProjectConfig {}
+    for file in ["jeny.json", ".jeny.json"] { read_project_file(mut cfg, dir, file, mut report) }
+    InheritedAllowlist { prefix: display_prefix(path), entries: move cfg.allowlist }
+}
+
 priv fn config_key(key: str) -> bool {
     key == "ignore" || key == "boundaries" || key == "allowlist"
 }
@@ -70,18 +91,23 @@ priv fn ignored_line(facts: Facts, rule: str, loc: Location) -> bool {
 }
 
 priv fn has_exceptions(facts: Facts) -> bool {
-    !facts.config.allowlist.is_empty() || !facts.ignored_lines.is_empty()
+    !facts.config.allowlist.is_empty() || !facts.inherited.entries.is_empty() || !facts.ignored_lines.is_empty()
+}
+
+priv fn allowed_by(entries: Vec<RuleException>, rule: str, path: str, symbol: str) -> bool {
+    for entry in entries {
+        if !rule_applies(entry.rule, rule) { continue }
+        if !entry.symbol.is_empty() && entry.symbol != symbol { continue }
+        if entry.path.is_empty() || match_path_filter(path, pattern_text(entry.path)) { return true }
+    }
+    false
 }
 
 priv fn excepted(facts: Facts, rule: str, loc: Location, symbol: str) -> bool {
     if rule == "suppression" || rule == "new-suppression" { return false }
-    if ignored_line(facts, rule, loc) { return true }
-    for entry in facts.config.allowlist {
-        if !rule_applies(entry.rule, rule) { continue }
-        if !entry.symbol.is_empty() && entry.symbol != symbol { continue }
-        if entry.path.is_empty() || match_path_filter(loc.path, pattern_text(entry.path)) { return true }
-    }
-    false
+    if ignored_line(facts, rule, loc) || allowed_by(facts.config.allowlist, rule, loc.path, symbol) { return true }
+    if facts.inherited.entries.is_empty() { return false }
+    allowed_by(facts.inherited.entries, rule, "${facts.inherited.prefix}${loc.path}", symbol)
 }
 
 priv fn hidden_source(facts: Facts, row: Finding) -> bool {

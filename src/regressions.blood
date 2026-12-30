@@ -57,12 +57,14 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
     let counts: Map<str, u64> = Map.new()
     let old = finding_keys(a, matches, false)
     let new = finding_keys(b, matches, true)
+    let order = comparison_order(b, scope)
+    pair_catches(a.facts.review, b.facts.review, order, old, mut new)
     let windows = remaining_windows(a.facts.review, b.facts.review)
     for i in 0..old.len() {
         let key = old[i].clone()
         previous.push_entry(move key, i)
     }
-    for i in comparison_order(b, scope) {
+    for i in order {
         let key = new[i]
         let f = b.report.findings[i]
         let k = counts.get_str(key) ?? 0
@@ -76,8 +78,9 @@ priv fn compare_findings(mut out: Outcome, a: Analysis, b: Analysis, matches: Re
                 continue
             }
         }
-        if preserved_copy(mut windows, b, i, matches) { continue }
-        out.findings.push(new_finding(b.facts.review, f, scope))
+        let added = f.clone()
+        if preserved_copy(mut windows, b, i, matches, mut added) { continue }
+        out.findings.push(new_finding(b.facts.review, added, scope))
     }
 }
 

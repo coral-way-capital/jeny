@@ -1,6 +1,7 @@
 namespace jeny
 
 priv struct InputUse {
+    declaration: u64,
     name: str,
     line: u64,
     read_line: u64 = 0,
@@ -33,10 +34,11 @@ priv fn call_arguments(mut shape: ReturnShape, t: Vec<Token>, start: u64, stop: 
     shape.call = t[start].text.clone()
     let i = open + 1
     while i < stop - 1 {
-        let end = after_group(t, i)
-        if end + 1 != stop && word(t, end) != "," { shape.args.clear(); return }
+        let end = field_end(t, i, stop - 1)
+        let path = argument_path(t, i, end)
+        if path.is_empty() && after_group(t, i) != end { shape.args.clear(); return }
         shape.args.push(if atomic_value(t, i) { t[i].text.clone() } else { "" })
-        shape.names.push(if t[i].kind is .Word { t[i].text.clone() } else { "" })
+        shape.names.push(move path)
         i = end + 1
     }
 }
@@ -72,7 +74,7 @@ priv fn direct_result(t: Vec<Token>, s: Scope) -> ReturnShape {
 }
 
 priv fn input_use(t: Vec<Token>, span: BindingSpan, s: Scope, i: u64) -> InputUse {
-    let param = InputUse { name: t[i].text.clone(), line: t[i].line }
+    let param = InputUse { declaration: i, name: t[i].text.clone(), line: t[i].line }
     if span.read <= i || span.read >= s.limit { return param }
     param.read_line = t[span.read].line
     param.read_at = span.read
@@ -153,21 +155,29 @@ priv fn removed_inputs(mut out: Outcome, old: Revision, new: Revision) {
         } else if old.inputs[i].read_line != 0 { removed.push(i) }
     }
     if kept != new.inputs.len() { return }
-    for i in removed {
-        let p = old.inputs[i]
-        let row = Insight {
-            rule: "lost-parameter", location: new.location.clone(), symbol: new.name.clone(),
-            reason: "The earlier function read ${p.name}. Check how callers supply this value now.",
-            before: "reads ${p.name}", after: "parameter removed",
-        }
-        cite(mut row, "before", at_line(old.location.path, p.read_line), "Previous input read")
-        cite(mut row, "after", new.location, "Changed declaration")
-        out.findings.push(move row)
+    for i in removed { missing_input(mut out, old, new, old.inputs[i], "parameter removed") }
+}
+
+priv fn missing_input(mut out: Outcome, old: Revision, new: Revision, p: InputUse, detail: str) {
+    let row = Insight {
+        rule: "lost-parameter", location: new.location.clone(), symbol: new.name.clone(),
+        reason: "The earlier function read ${p.name}. Check how callers supply this value now.",
+        before: "reads ${p.name}", after: detail.clone(),
     }
+    cite(mut row, "before", at_line(old.location.path, p.read_line), "Previous input read")
+    cite(mut row, "after", new.location, "Changed declaration")
+    out.findings.push(move row)
 }
 
 priv fn compare_inputs(mut out: Outcome, old: Revision, new: Revision) {
     if old.inputs.is_empty() { return }
+    if parameter_grouping(old, new) {
+        for i in 0..old.inputs.len() {
+            let detail = grouped_loss(old, new, i)
+            if !detail.is_empty() { missing_input(mut out, old, new, old.inputs[i], detail) }
+        }
+        return
+    }
     if old.inputs.len() != new.inputs.len() { removed_inputs(mut out, old, new); return }
     for k in 0..old.inputs.len() { discard_input(mut out, old, new, k) }
 }

@@ -1,0 +1,91 @@
+namespace jeny
+
+// Resolve free calls within the enclosing block. Methods, object properties
+// and function expressions passed as arguments do not introduce local names.
+@derive(Copy)
+priv struct LocalFunction {
+    scope: u64,
+    head: u64,
+    first: u64,
+    limit: u64,
+}
+
+priv struct LocalFunctions {
+    names: Map<str, Vec<LocalFunction>> = Map.new(),
+    ends: Map<u64, u64> = Map.new(),
+}
+
+priv fn constant_at(t: Vec<Token>, name: u64) -> bool {
+    before(t, name) == "const" && identifier_at(t, name)
+}
+
+// A function expression is called by the binding on the left of '='.
+// Step over a TypeScript annotation, including a function type.
+priv fn constant_function(t: Vec<Token>, eq: u64) -> Option<u64> {
+    if eq < 2 { return .None }
+    if constant_at(t, eq - 1) { return .Some(eq - 1) }
+    let i = eq - 1
+    while i >= 2 && eq - i < 128 {
+        if t[i].text == ":" && constant_at(t, i - 1) { return .Some(i - 1) }
+        match t[i].text {
+            "=" | ";" | "," | "{" | "const" | "var" | "let" => break,
+            _ => {},
+        }
+        i = previous_group(t, i)
+        if i == 0 { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn local_function(t: Vec<Token>, s: Scope) -> Option<u64> {
+    let i = s.head
+    if before(t, i) == "async" { i -= 1 }
+    if before(t, i) == "=" { return constant_function(t, i - 1) }
+    if t[s.head].text != "function" || !identifier_at(t, s.head + 1) { return .None }
+    let declared = match before(t, i) {
+        "" | "export" | "default" | "{" | "}" | ";" => true,
+        "(" | "," | ":" | "return" => false,
+        _ => t[i - 1].last < t[i].line,
+    }
+    if declared { .Some(s.head + 1) } else { .None }
+}
+
+priv fn helper_block(mut blocks: Vec<u64>, t: Vec<Token>, mut cursor: u64, head: u64) -> u64 {
+    while cursor < head {
+        if t[cursor].text == "{" && paired(t, cursor) { blocks.push(cursor + 1) }
+        if t[cursor].text == "}" && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
+        cursor += 1
+    }
+    blocks[blocks.len() - 1]
+}
+
+priv fn local_functions(t: Vec<Token>, scopes: Vec<Scope>) -> LocalFunctions {
+    let result = LocalFunctions {}
+    let blocks: Vec<u64> = [0]
+    let cursor: u64 = 0
+    for k in 0..scopes.len() {
+        let s = scopes[k]
+        let .Some(name) = local_function(t, s) else { continue }
+        let first = helper_block(mut blocks, t, mut cursor, s.head)
+        let limit = if first == 0 { t.len() } else { t[first - 1].mate }
+        let entry = LocalFunction { scope: k, head: s.head, first: first, limit: limit }
+        result.names.push_entry(t[name].text.clone(), entry)
+        result.ends.insert(s.head, s.last)
+    }
+    result
+}
+
+priv fn local_scope(locals: LocalFunctions, t: Vec<Token>, i: u64) -> Option<LocalFunction> {
+    if !named_reference(t, i) { return .None }
+    let .Some(entries) = locals.names.get_view(t[i].text) else { return .None }
+    let best: Option<LocalFunction> = .None
+    let start: u64 = 0
+    for entry in entries {
+        if i < entry.first || i >= entry.limit || entry.first < start { continue }
+        if entry.first == start && best.is_some() { return .None }
+        start = entry.first
+        best = .Some(entry)
+    }
+    best
+}

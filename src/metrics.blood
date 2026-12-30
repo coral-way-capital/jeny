@@ -158,6 +158,33 @@ priv fn skip_child(t: Vec<Token>, scopes: Vec<Scope>, mut child: u64, i: u64, li
     skip_in_body(t, i, lang)
 }
 
+// Count the parent tokens between direct children. Shared lines (for
+// example, the call around an inline arrow) count once in the parent.
+// Token ordinals already omit blank and comment-only lines.
+priv fn span_lines(t: Vec<Token>, start: u64, end: u64, mut through: u64) -> u64 {
+    if start >= end { return 0 }
+    let first = t[start]
+    let previous = first.ordinal - (first.last - first.line) - 1
+    let count = t[end - 1].ordinal - std.num.max(through, previous)
+    through = t[end - 1].ordinal
+    count
+}
+
+priv fn function_lines(t: Vec<Token>, scopes: Vec<Scope>, k: u64) -> u64 {
+    let f = scopes[k]
+    let start = f.head
+    let through: u64 = 0
+    let lines: u64 = 0
+    for i in k + 1..scopes.len() {
+        let child = scopes[i]
+        if child.head > f.last { break }
+        if child.head < start || child.last > f.last { continue }
+        lines += span_lines(t, start, child.head, mut through)
+        start = child.last + 1
+    }
+    lines + span_lines(t, start, f.last + 1, mut through)
+}
+
 priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, explain: bool, mut exits: ExitCheck) -> Function {
     let f = scopes[k]
     let tally = Tally { explain: explain, mind: Cognitive { function: f.name.clone(), explain: explain } }
@@ -173,7 +200,7 @@ priv fn measure(t: Vec<Token>, scopes: Vec<Scope>, k: u64, lang: Language, expla
     Function {
         name: f.name.clone(), line: t[f.head].line, end_line: t[f.last].last,
         complexity: tally.complexity, parameters: f.parameters, depth: tally.depth,
-        lines: t[f.last].ordinal - t[f.head].ordinal + 1,
+        lines: function_lines(t, scopes, k),
         breakdown: tally.breakdown, decisions: move tally.decisions,
         cognitive: tally.mind.score, cognitive_decisions: move tally.mind.events,
     }
@@ -221,6 +248,16 @@ priv fn check_function(mut report: Report, path: str, f: Function) {
     report.summary.functions += 1
     report.summary.max_cognitive = std.num.max(report.summary.max_cognitive, f.cognitive)
     report.summary.max_complexity = std.num.max(report.summary.max_complexity, f.complexity)
+}
+
+test "nested callbacks split code lines without splitting source ranges" {
+    let x = lex("function outer() {\nfunction inner() {\n// note\nreturn 1;\n}\nreturn xs.map(x => {\nreturn inner() + x;\n});\n}", .JavaScript)
+    let rows = metrics(x.tokens, .JavaScript)
+    assert rows.len() == 3 && x.lines == 8
+    assert rows[0].line == 1 && rows[0].end_line == 9 && rows[0].lines == 4
+    assert rows[1].lines == 3 && rows[2].lines == 3
+    let same = metrics(lex("const run = xs => xs.map(x => x).map(y => y)", .JavaScript).tokens, .JavaScript)
+    assert same.len() == 3 && same[0].lines == 1
 }
 
 test "inner functions keep their own decisions" {

@@ -10,6 +10,7 @@ priv struct Condition {
     literal: str = "",
     line: u64,
     early: bool = false,
+    flow: GuardFlow = GuardFlow {},
     reversed: bool = false,
     alias: str = "",
     helper: str = "",
@@ -37,10 +38,15 @@ priv fn right_boundary(text: str) -> bool {
     }
 }
 
-priv fn comparison_name(t: Vec<Token>, op: u64) -> Option<str> {
-    if op == 0 || !identifier_at(t, op - 1) { return .None }
+priv fn operand_start(t: Vec<Token>, op: u64) -> u64 {
     let first = op - 1
     while first >= 2 && before(t, first) == "." && identifier_at(t, first - 2) { first -= 2 }
+    first
+}
+
+priv fn comparison_name(t: Vec<Token>, op: u64) -> Option<str> {
+    if op == 0 || !identifier_at(t, op - 1) { return .None }
+    let first = operand_start(t, op)
     if !left_boundary(before(t, first)) { return .None }
     let name = t[first].text.clone()
     for i in first + 1..op { name.push(t[i].text) }
@@ -102,6 +108,7 @@ priv fn literal_first(t: Vec<Token>, i: u64) -> Option<Condition> {
     if !right_boundary(word(t, end)) { return .None }
     .Some(Condition {
         operand: move name, operator: reverse_comparison(t[i].text), value: value,
+        flow: guard_flow(t, start, end),
         line: t[i].line, early: exits_early(t, end), reversed: true, literal: t[i - 1].text.clone(),
     })
 }
@@ -115,6 +122,7 @@ priv fn simple_condition(t: Vec<Token>, i: u64) -> Option<Condition> {
     if !right_boundary(word(t, k + 1)) { return .None }
     .Some(Condition {
         operand: name.clone(), operator: t[i].text.clone(), value: value,
+        flow: guard_flow(t, operand_start(t, i), k + 1),
         line: t[i].line, early: exits_early(t, k + 1), literal: t[k].text.clone(),
     })
 }
@@ -162,10 +170,18 @@ priv fn changed_condition(old: Revision, new: Revision, a: Condition, b: Conditi
     let after = condition_text(b)
     let detail = "The operator changed. Check the operand type and equality behavior."
     let examples: Vec<str> = []
-    if distinguishing_value(a, b) is .Some(n) {
-        detail = "At ${a.operand} = ${n}, the comparison changes from ${holds(a, n)} to ${holds(b, n)}."
+    let left = a.clone()
+    let right = b.clone()
+    let subject = "the comparison"
+    if inverted_flow(a, b) {
+        if a.flow.inverse { left.operator = complementary_operator(a.operator) }
+        if b.flow.inverse { right.operator = complementary_operator(b.operator) }
+        subject = "the condition for the guarded result"
+    }
+    if distinguishing_value(left, right) is .Some(n) {
+        detail = "At ${a.operand} = ${n}, ${subject} changes from ${holds(left, n)} to ${holds(right, n)}."
         if n < 0 { detail.push(" Verify that this input can be negative.") }
-        examples = witnesses(a, b)
+        examples = witnesses(left, right)
     }
     let row = Insight {
         rule: if a.value == b.value { "boundary-change" } else { "threshold-change" },
@@ -220,7 +236,7 @@ priv fn compare_conditions(mut out: Outcome, old: Revision, new: Revision, right
     for a in old.conditions {
         if counterpart(a, previous, current) is .Some(i) {
             let b = targets[i]
-            if a.value == b.value && a.operator == b.operator { continue }
+            if same_boundary(a, b) { continue }
             if right.revisions.get_view(b.helper) is .Some(group) {
                 out.findings.push(changed_condition(old, group[0], a, b))
             } else {

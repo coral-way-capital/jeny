@@ -1,0 +1,86 @@
+namespace jeny
+
+// Only compare polarity when the successful branch still renders the same
+// tag or invokes the same action. Two unrelated comparisons can be logical
+// complements while changing the behavior of the program.
+priv struct GuardFlow {
+    action: str = "",
+    inverse: bool = false,
+}
+
+priv fn complementary_operator(op: str) -> str {
+    match op {
+        ">" => "<=",
+        "<=" => ">",
+        "<" => ">=",
+        ">=" => "<",
+        "==" => "!=",
+        "!=" => "==",
+        "===" => "!==",
+        "!==" => "===",
+        _ => "",
+    }
+}
+
+priv fn rendered_tag(text: str) -> str {
+    if !text.starts_with("<") { return "" }
+    if text.starts_with("<>") { return "<>" }
+    let end: u64 = 1
+    while end < text.len() {
+        let c = text.byte(end)
+        if !id_part(c) && c != '.' && c != '-' { break }
+        end += 1
+    }
+    if end == 1 { return "" }
+    text[0..end].clone()
+}
+
+priv fn branch_action(t: Vec<Token>, start: u64, empty: str) -> str {
+    let i = start
+    while word(t, i) == "(" { i += 1 }
+    if i >= t.len() { return "" }
+    if t[i].kind is .Markup { return rendered_tag(t[i].text) }
+    // A short-circuited expression yields false. A non-rendering return of
+    // null is only interchangeable with false for a JSX branch.
+    if empty == "null" { return "" }
+    let stop = input_path_end(t, i, t.len())
+    if stop == i || word(t, stop) != "(" { return "" }
+    tokens_text(t, i, stop)
+}
+
+priv fn early_action(t: Vec<Token>, start: u64) -> GuardFlow {
+    let first = if word(t, start) == "{" { start + 1 } else { start }
+    if word(t, first) != "return" { return GuardFlow {} }
+    let value = word(t, first + 1)
+    if value != "null" && value != "false" { return GuardFlow {} }
+    let next = first + 2
+    if word(t, next) == ";" { next += 1 }
+    if first != start {
+        if word(t, next) != "}" { return GuardFlow {} }
+        next += 1
+    }
+    if word(t, next) != "return" { return GuardFlow {} }
+    GuardFlow { action: branch_action(t, next + 1, value), inverse: true }
+}
+
+priv fn guard_flow(t: Vec<Token>, start: u64, limit: u64) -> GuardFlow {
+    let first = start
+    let end = limit
+    while first > 0 && word(t, end) == ")" && t[end].mate == first - 1 {
+        first -= 1
+        end += 1
+    }
+    if before(t, first) == "if" { return early_action(t, end) }
+    if word(t, end) != "&&" { return GuardFlow {} }
+    GuardFlow { action: branch_action(t, end + 1, "false") }
+}
+
+priv fn inverted_flow(a: Condition, b: Condition) -> bool {
+    a.flow.inverse != b.flow.inverse && !a.flow.action.is_empty() && a.flow.action == b.flow.action
+}
+
+priv fn same_boundary(a: Condition, b: Condition) -> bool {
+    if a.value != b.value { return false }
+    if inverted_flow(a, b) { return a.operator == complementary_operator(b.operator) }
+    a.operator == b.operator
+}

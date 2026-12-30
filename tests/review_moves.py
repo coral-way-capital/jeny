@@ -59,6 +59,150 @@ class ReviewMoves(unittest.TestCase):
                 self.assertIs(row["changed_file"], row["location"]["path"] in changed)
         return out
 
+    def test_assertions_follow_called_helpers_and_still_detect_deletions(self):
+        checks = [f"expect(row[{n}]).toEqual({n});" for n in range(102)]
+        path = self.write("payments.test.ts",
+                          "test('records', async () => {\n" + "\n".join(checks) + "\n});")
+        self.commit()
+        split = ("test('records', async () => { await first(); second(); });\n"
+                 "async function first() { verify(); }\n"
+                 "const verify = () => {\n" + "\n".join(checks[:53]) + "\n};\n"
+                 "function second() {\n" + "\n".join(checks[53:]) + "\n}")
+        path.write_text(split)
+        args = ["--since", "main", "--no-duplicates"]
+        self.assertFalse([f for f in self.review(*args)["findings"] if "assertion" in f["rule"]])
+        path.write_text(split.replace(checks[-1], "").replace("toEqual(0)", "toBeTruthy()"))
+        rows = {r["rule"]: r for r in self.review(*args)["findings"]}
+        self.assertIn("102 to 101", rows["fewer-assertions"]["reason"])
+        self.assertEqual(rows["assertion-changed"]["location"]["line"], 4)
+
+    def test_assertion_calls_respect_scope_recursion_and_multiplicity(self):
+        path = self.write("suite.js", "it('numbers', () => { assert(1); assert(2); });")
+        self.commit()
+        body = ("describe('group', () => { const check = n => assert.ok(n);\n"
+                "it('numbers', () => { check(1); check(2); }); });")
+        path.write_text(body)
+        self.assertFalse([r for r in self.review()["findings"] if "assertion" in r["rule"]])
+        for changed in [body.replace("check(2);", ""),
+                        "it('numbers', () => { function uncalled() { assert(1); assert(2); } });",
+                        "it('numbers', () => { obj.check(); }); function check(){ assert(1); assert(2); }",
+                        "it('numbers', check); function check(){ assert(1); check(); }",
+                        "it('numbers', (check) => check()); function check(){ assert(1); assert(2); }"]:
+            path.write_text(changed)
+            self.assertIn("fewer-assertions", {r["rule"] for r in self.review()["findings"]}, changed)
+
+    def test_imported_assertions_retain_matcher_location_and_changed_scope(self):
+        path = self.write("tests/count.test.ts", "it('counts', () => expect(count).toBe(2));")
+        self.commit()
+        path.write_text("import { verify as check } from '../checks';\nit('counts', check);")
+        helper = self.write("checks.ts", "export function verify() {\n expect(count).toBe(2);\n}")
+        self.assertFalse([r for r in self.review()["findings"] if "assertion" in r["rule"]])
+        self.commit()
+        helper.write_text("export function verify() {\n expect(count).toBeDefined();\n}")
+        row, = [r for r in self.review()["findings"] if r["rule"] == "assertion-changed"]
+        self.assertEqual((row["location"]["path"], row["location"]["line"]), ("checks.ts", 2))
+        helper.write_text("export function verify() {}")
+        row, = [r for r in self.review()["findings"] if r["rule"] == "fewer-assertions"]
+        self.assertEqual(row["location"]["path"], "checks.ts")
+
+    def test_named_test_callbacks_and_direct_generic_calls(self):
+        path = self.write("suite.test.ts", "test('size', () => expect(items.length).toEqual(2))")
+        self.commit()
+        helper = "function check<T>() { expect(items.length).toEqual(2) }\n"
+        for args in ("check, 5000", "check,", "{ timeout: 5000 }, check",
+                     "() => check<Item>()", "() => check<Array<Item>>()"):
+            path.write_text(helper + f"test('size', {args})")
+            result = self.review("--rule", "fewer-assertions")
+            self.assertEqual(result["findings"], [], args)
+        for args in ("() => defer(check,)", "() => defer(1, check)", "() => obj.check<Item>()",
+                     "() => { const check = stub; check<Item>() }", "() => work(), check"):
+            path.write_text(helper + f"test('size', {args})")
+            row, = self.review("--rule", "fewer-assertions")["findings"]
+            self.assertIn("1 to 0", row["reason"], args)
+
+    def test_repeated_assertion_helpers_keep_counts_and_matcher_ambiguity(self):
+        body = "function check(x) { expect(x).toBe(1); }\ntest('many', () => { %s })"
+        path = self.write("suite.test.ts", body % ("check(1);" * 30))
+        self.commit()
+        path.write_text((body % ("check(1);" * 29)).replace("toBe(1)", "toBeTruthy()"))
+        rows = self.review("--no-duplicates", "--rule", "assertion-changed", "--rule", "fewer-assertions")
+        row, = rows["findings"]
+        self.assertEqual(row["rule"], "fewer-assertions")
+        self.assertIn("30 to 29", row["reason"])
+
+    def test_imported_test_helpers_use_the_exported_binding(self):
+        case = self.write("suite.test.ts", "test('count', () => expect(value).toBe(42))")
+        self.commit()
+        body = "function verify(){ expect(value).toBe(42); }"
+        helper = self.write("checks.ts", "")
+        for names, code in (("check", "export default " + body),
+                            ("{ check }", body + " export { verify as check };"),
+                            ("{ verify as check }", body + " export { verify };")):
+            case.write_text(f"import {names} from './checks'; test('count', check)")
+            helper.write_text(code)
+            self.assertFalse(self.review("--rule", "fewer-assertions")["findings"])
+            helper.write_text(body + " export function other(){}")
+            self.assertTrue(self.review("--rule", "fewer-assertions")["findings"])
+
+    def test_typed_and_named_function_expressions_count_only_when_called(self):
+        path = self.write("sizes.test.ts", "test('size', () => expect(n).toEqual(2))")
+        self.commit()
+        for head in ("const check: Checker = () =>", "const check: () => void = () =>",
+                     "const check = function inner()"):
+            helper = head + " { expect(n).toEqual(2) };"
+            for source in (helper + " test('size', () => check())",
+                           "test('size', () => { " + helper + " check(); })"):
+                path.write_text(source)
+                self.assertFalse(self.review("--rule", "fewer-assertions")["findings"], head)
+            path.write_text("test('size', () => { " + helper + " })")
+            self.assertTrue(self.review("--rule", "fewer-assertions")["findings"], head)
+
+    def test_parameter_object_preserves_reads_and_exposes_exported_calling_convention(self):
+        path = self.write("price.ts", """export function cost(input, rate, size) {
+  if (size > 12) return 0;
+  return calculate(input, rate, size);
+}""")
+        self.commit()
+        forms = [("input: Options", "", "input.base", "input.rate", "input.size"),
+                 ("{input, rate: value, size}: Options", "", "input", "value", "size"),
+                 ("options: Options", "const {input, rate, size: n} = options;", "input", "rate", "n")]
+        for params, setup, base, rate, size in forms:
+            source = (f"export function cost({params}) {{ {setup} if ({size} > 12) return 0; "
+                      f"return calculate({base}, {rate}, {size}); }}")
+            path.write_text(source)
+            row, = self.review("--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "signature-move", source)
+            self.assertIn("positional callers", row["reason"])
+            path.write_text(source.replace("> 12", ">= 12"))
+            self.assertIn("boundary-change", {r["rule"] for r in self.review()["findings"]})
+
+    def test_parameter_object_does_not_credit_an_unread_or_shadowed_field(self):
+        path = self.write("access.ts", "export function check(id, flag){ return allow(id, flag) }")
+        self.commit()
+        for replacement in ("input: Options){ return allow(input.id, false) }",
+                            "input){ input.flag = true; return allow(input.id, other.flag) }",
+                            "input){ log(input.flag); return allow(input.id, false) }",
+                            "input){ return allow(input.id, values.map(input => input.flag)) }",
+                            "{id,flag}){ return allow(id, false) }",
+                            "input){ const {id, flag} = input; return allow(id, false) }"):
+            path.write_text("export function check(" + replacement)
+            rows = {r["rule"]: r for r in self.review()["findings"]}
+            self.assertIn("public-signature", rows)
+            self.assertNotIn("signature-move", rows)
+            self.assertEqual(rows["lost-parameter"]["before"], "reads flag")
+        path.write_text("export async function check(input){ return allow(input.id, input.flag) }")
+        row, = self.review()["findings"]
+        self.assertEqual(row["rule"], "public-signature")
+
+    def test_private_grouping_retains_only_read_fields(self):
+        path = self.write("cost.js", "function cost(ctx, rate, tax){return charge(ctx, rate, tax)}")
+        self.commit()
+        path.write_text("function cost(ctx){return charge(ctx, ctx.rate, ctx.tax)}")
+        self.assertFalse(self.review("--fail-on-findings")["findings"])
+        path.write_text("function cost(ctx){return charge(ctx, ctx.rate, 0)}")
+        row, = self.review("--fail-on-findings", code=1)["findings"]
+        self.assertEqual((row["rule"], row["before"]), ("lost-parameter", "reads tax"))
+
     def test_unchanged_and_shifted_fallback_returns(self):
         text = "export function value(input) { if (ok) return input; return null; }\n"
         self.write("stable.js", text)
@@ -157,6 +301,44 @@ class ReviewMoves(unittest.TestCase):
         rows = self.review("--max-complexity=1")["findings"]
         self.assertIn("new-complexity", {r["rule"] for r in rows})
 
+    def test_moved_catches_preserve_attempts_across_setup_and_binding_changes(self):
+        self.write("handler.ts", """export function load(store, raw) {
+  try { return store.read(raw); } catch { /* absent */ return null; }
+  try { prepare(); return parse(raw); } catch { return []; }
+  try { return save(raw); } catch { return true; }
+}""")
+        self.commit()
+        self.write("handler.ts", "export function load(store, raw) { return process(raw); }")
+        moved = """export function process(raw) {
+  try { return store.read(raw); } catch { /* absent */ return null; }
+  try { return parse(raw); } catch { return fallback(); }
+  try { return persist(raw); } catch { return true; }
+}
+const fallback = () => [];
+function persist(input) { return save(input); }
+"""
+        path = self.write("actions.ts", moved)
+        args = ("--since", "main", "--rule", "new-silent-failure")
+        for flags in ((), ("--all-files",)):
+            path.write_text(moved)
+            self.assertFalse(self.review(*args, *flags)["findings"])
+            extra = "try { return store.read(raw); } catch { return null; }"
+            path.write_text(moved.replace("save(input)", "erase(input)")
+                            .replace("return parse(raw)", "prepare(); return remove(raw)")
+                            .replace("return null", "return false") +
+                            "export function another(raw) { " + extra + " }")
+            rows = self.review(*args, *flags)["findings"]
+            self.assertEqual([r["location"]["line"] for r in rows], [2, 3, 4])
+
+    def test_shared_fallback_helper_does_not_hide_a_second_swallow(self):
+        self.write("load.ts", "export function load(raw){try{return JSON.parse(raw)}catch{return []}}")
+        self.commit()
+        self.write("load.ts", """function fallback(){ return []; }
+export function load(raw){try{return JSON.parse(raw)}catch{return fallback()}}
+export function next(raw){try{return JSON.parse(raw)}catch{return fallback()}}""")
+        row, = self.review("--rule", "new-silent-failure", "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["location"]["line"], 3)
+
     def test_relocated_catch_and_new_catch_in_same_change(self):
         self.write("a.js", "export function read(v){ try { return parse(v); } catch { return null; } }")
         self.commit()
@@ -231,6 +413,34 @@ export function finish(job) { return job.catch(() => false); }
         row, = self.review("--rule", "new-silent-failure")["findings"]
         self.assertEqual(row["location"]["path"], "b.ts")
 
+    def test_inverted_early_render_retains_the_same_boundary(self):
+        path = self.write("view.tsx", "export function view(items) { return items.length > 1 && <Panel />; }")
+        self.commit()
+        args = ("--since", "main", "--rule", "boundary-change", "--rule", "threshold-change")
+        for guard in ("if (items.length <= 1) return null;", "if (1 >= items.length) { return null; }"):
+            path.write_text("export function view(items) { " + guard + " return (<Panel/>); }")
+            self.assertFalse(self.review(*args)["findings"])
+        for op, value, tag in (("<", 1, "Panel"), (">", 1, "Panel"),
+                               ("<=", 2, "Panel"), ("<=", 1, "Other")):
+            path.write_text(f"export function view(items) {{ if (items.length {op} {value}) "
+                            f"return null; return <{tag} />; }}")
+            row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+            self.assertEqual(row["rule"], "threshold-change" if value == 2 else "boundary-change")
+            self.assertIn("1", row["examples"])
+        path.write_text("export function view(items) { return items.length <= 1 && <Panel />; }")
+        self.assertEqual(self.review(*args)["findings"][0]["rule"], "boundary-change")
+
+    def test_inverted_guard_requires_the_same_result_and_an_early_exit(self):
+        path = self.write("work.js", "export function run(n){ return n >= 5 && send(n) }")
+        self.commit()
+        good = "export function run(n){ if(n < 5) return false; return send(n) }"
+        path.write_text(good)
+        self.assertFalse(self.review("--rule=boundary-change")["findings"])
+        for changed in (good.replace("send", "stop"), good.replace("false", "true"),
+                        good.replace("return false", "throw failure()")):
+            path.write_text(changed)
+            self.assertTrue(self.review("--rule=boundary-change")["findings"])
+
     def test_extracted_guard_on_a_forwarded_property(self):
         self.write("a.ts", "export function run(items){if(items.length === 0) return false; return go(items)}")
         self.commit()
@@ -280,6 +490,44 @@ export function finish(job) { return job.catch(() => false); }
         for replacement in ("allowed(other.length, values)", "allowed(1, values)", "handle(values)"):
             self.write("wrapper.ts", wrapper.replace("allowed(values.length, values)", replacement))
             self.assertIn("guard-removed", {r["rule"] for r in self.review()["findings"]})
+
+    def test_method_guard_follows_a_flat_object_into_a_called_helper(self):
+        path = self.write("editor.ts", """export class Editor {
+  submit(chosen) { if (chosen.length > 250) return false; return send(chosen); }
+}""")
+        self.commit()
+        wrapper = "export class Editor { submit(chosen) { return save({ chosen, note: label() }); } }"
+        path.write_text(wrapper)
+        body = """export function save(input: Request) {
+  if (input.chosen.length > 250) return false;
+  return send(input.chosen);
+}"""
+        helper = self.write("save.ts", body)
+        args = ("--rule=guard-removed", "--rule=threshold-change", "--rule=boundary-change")
+        self.assertFalse(self.review(*args)["findings"])
+        helper.write_text(body.replace("> 250", ">= 250"))
+        row, = self.review(*args)["findings"]
+        self.assertEqual((row["rule"], row["location"]["path"]), ("boundary-change", "save.ts"))
+        self.assertIn("input.chosen.length", row["after"])
+        helper.write_text(body.replace("250", "200"))
+        self.assertEqual(self.review(*args)["findings"][0]["rule"], "threshold-change")
+        helper.write_text(body)
+        for value in ("chosen: other", "chosen: []", "chosen, ...overrides", "chosen, chosen: other"):
+            path.write_text(wrapper.replace("{ chosen,", "{ " + value + ","))
+            row, = self.review(*args)["findings"]
+            self.assertEqual(row["rule"], "guard-removed")
+            self.assertEqual(row["symbol"], "Editor.submit")
+
+    def test_forwarded_object_aliases_and_repeated_calls(self):
+        path = self.write("run.ts", "export function run(x){ if(x.rows.length > 9) return false; return go(x) }")
+        self.commit()
+        wrapper = ("export function run(x){ return fast ? check({list: x.rows}) : check({list: x.rows}); }"
+                   "function check({list: items}) { return validate({rows: items}); }")
+        path.write_text(wrapper)
+        self.write("validate.ts", "export function validate(opts){ if(opts.rows.length > 9) return false; return go(opts) }")
+        self.assertFalse(self.review("--rule=guard-removed")["findings"])
+        path.write_text(wrapper.replace("x.rows", "x.other", 1))
+        self.assertTrue(self.review("--rule=guard-removed")["findings"])
 
     def test_guard_in_a_flat_destructured_parameter_keeps_its_input_path(self):
         self.write("a.ts", """export function run(items) {
@@ -352,6 +600,63 @@ export function finish(job) { return job.catch(() => false); }
                 self.assertEqual(row["location"]["path"], "z.ts")
                 path.unlink()
                 (self.repo / "z.ts").unlink()
+
+    def test_imported_shared_session_and_result_guards_preserve_clone_counts(self):
+        original = """  const user = await fetchUser(ARG);
+  if (!user) return denied();
+  const rights = await readRights(user);
+  if (!rights.active) return denied();
+  const session = await openSession(user, rights);
+  if (!session.ready) return denied();
+"""
+        call = """  const auth = await sessionFor(ARG);
+  if (!auth.ok) return auth.response;
+  const { user, session } = auth;
+"""
+
+        def route(name, extracted, renamed):
+            arg = name + "Input" if renamed else "request"
+            imports = "import { sessionFor } from './shared';\n" if extracted else ""
+            return self.write(name + ".ts", imports + f"export async function GET({arg}: Request) {{\n"
+                              + (call if extracted else original).replace("ARG", arg)
+                              + f"  const output = await read{name}(user, session);\n  return output;\n}}\n")
+
+        args = ("--rule=new-duplicate", "--rule=new-renamed-duplicate", "--all-files")
+        for renamed in (False, True):
+            for name in "mno":
+                route(name, False, renamed)
+            self.commit()
+            for name in "mn":
+                route(name, True, renamed)
+            helper = self.write("shared.ts", "export async function sessionFor(req: Request) {\n"
+                                + original.replace("ARG", "req") + "  return { ok: true, user, session };\n}")
+            self.assertFalse(self.review(*args)["findings"])
+            for name in "az":
+                extra = route(name, True, renamed)
+                row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+                self.assertEqual(row["location"]["path"], name + ".ts")
+                self.assertEqual(row["rule"], "new-renamed-duplicate" if renamed else "new-duplicate")
+                extra.unlink()
+            helper.unlink()
+
+    def test_splitting_and_reformatting_a_clone_preserves_binding_windows(self):
+        def source(name, middle):
+            return (f"export function {name}({name}) {{\n" + clone(1, name) + middle
+                    + clone(201, name) + "}\n")
+
+        for name in "mno":
+            self.write(name + ".ts", source(name, clone(101, name)))
+        self.commit()
+        for name in "mn":
+            self.write(name + ".ts", source(name, f"shared({name});\n").replace(";", ""))
+        self.write("o.ts", source("o", clone(101, "o")).replace(";", ""))
+        self.write("shared.ts", "export function shared(value) {\n" + clone(101).replace(";", "") + "}")
+        args = ("--rule=new-duplicate", "--rule=new-renamed-duplicate")
+        self.assertFalse(self.review(*args)["findings"])
+        for name in "mn":
+            self.write(name + ".ts", source(name, f"shared({name});\n" + clone(500, name)).replace(";", ""))
+        row, = self.review(*args, "--fail-on-findings", code=1)["findings"]
+        self.assertEqual(row["rule"], "new-renamed-duplicate")
 
     def test_trimmed_copy_survives_a_shift_but_a_new_tail_is_still_reported(self):
         whole = "export function run(value) {\n" + clone() + "}\n"

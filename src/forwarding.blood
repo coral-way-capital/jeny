@@ -1,13 +1,16 @@
 namespace jeny
 
 priv struct ForwardedCall {
+    fields: Vec<ParameterPath> = [],
     names: Vec<str> = [],
     line: u64 = 0,
+    position: u64 = 0,
     tokens: u64 = 0,
 }
 
 // Flat object parameters have a known path even though they are not
 // simple bindings for lost-parameter or local lifetime analysis.
+@derive(Eq)
 priv struct ParameterPath {
     slot: u64,
     name: str,
@@ -59,29 +62,78 @@ priv fn argument_path(t: Vec<Token>, first: u64, end: u64) -> str {
     tokens_text(t, first, end)
 }
 
-priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> Vec<str> {
-    let names: Vec<str> = []
+priv fn field_end(t: Vec<Token>, start: u64, stop: u64) -> u64 {
+    let i = start
+    while i < stop && t[i].text != "," { i = after_group(t, i) }
+    i
+}
+
+// Project {items} and {items: selected.rows} without guessing the result
+// of a spread, duplicate key, computed key or method definition.
+priv fn forwarded_fields(mut call: ForwardedCall, t: Vec<Token>, open: u64) {
+    let fields: Vec<ParameterPath> = []
+    let seen: Set<str> = Set.new()
     let i = open + 1
     while i < t[open].mate {
-        if t[i].text == "..." { return [] }
-        let start = i
-        while i < t[open].mate && t[i].text != "," { i = after_group(t, i) }
-        names.push(argument_path(t, start, i))
-        i += 1
+        if !identifier_at(t, i) || !seen.insert_str_view(t[i].text) { return }
+        let key = t[i].text
+        let start = if word(t, i + 1) == ":" { i + 2 } else { i }
+        let end = field_end(t, start, t[open].mate)
+        if start == i && end != i + 1 { return }
+        let source = argument_path(t, start, end)
+        if !source.is_empty() && !atomic_value(t, start) {
+            fields.push(ParameterPath { slot: call.names.len(), name: move source, suffix: ".${key}" })
+        }
+        i = end + 1
     }
-    names
+    for field in move fields { call.fields.push(move field) }
+}
+
+priv fn forwarded_arguments(t: Vec<Token>, open: u64) -> ForwardedCall {
+    let call = ForwardedCall {}
+    let i = open + 1
+    while i < t[open].mate {
+        if t[i].text == "..." { return ForwardedCall {} }
+        let end = field_end(t, i, t[open].mate)
+        if t[i].text == "{" && after_group(t, i) == end { forwarded_fields(mut call, t, i) }
+        call.names.push(argument_path(t, i, end))
+        i = end + 1
+    }
+    call
+}
+
+// A helper result often has a small early-return guard. Only include
+// a direct check and return of that binding, never another operation.
+priv fn result_guard_end(t: Vec<Token>, i: u64, name: str) -> u64 {
+    if word(t, i) != "if" || !paired(t, i + 1) { return i }
+    let first = if word(t, i + 2) == "!" { i + 3 } else { i + 2 }
+    let end = t[i + 1].mate
+    if word(t, first) != name || input_path_end(t, first, end) != end { return i }
+    guarded_return_end(t, end + 1, name) ?? i
+}
+
+priv fn guarded_return_end(t: Vec<Token>, start: u64, name: str) -> Option<u64> {
+    let next = if word(t, start) == "{" { start + 1 } else { start }
+    if word(t, next) != "return" || word(t, next + 1) != name { return .None }
+    let stop = input_path_end(t, next + 1, t.len())
+    match word(t, stop) {
+        ";" => .Some(stop + 1),
+        "}" => .Some(stop),
+        _ => .None,
+    }
 }
 
 // Account for a simple assignment or return around an extracted call.
 priv fn invocation_size(t: Vec<Token>, i: u64) -> u64 {
     let start = i
     let end = t[i + 1].mate + 1
+    if word(t, end) == ";" { end += 1 }
     if before(t, start) == "await" { start -= 1 }
     if before(t, start) == "return" { start -= 1 }
     else if start >= 3 && before(t, start) == "=" && t[start - 2].previous == std.u32.MAX {
+        end = result_guard_end(t, end, t[start - 2].text)
         start -= 3
     }
-    if word(t, end) == ";" { end += 1 }
     end - start
 }
 
@@ -91,43 +143,56 @@ priv fn record_arguments(mut rev: Revision, t: Vec<Token>, i: u64) {
     let name = t[i].text
     rev.calls.push(name.clone())
     if !paired(t, i + 1) { return }
-    let call = ForwardedCall { names: forwarded_arguments(t, i + 1) }
+    let call = forwarded_arguments(t, i + 1)
     if rev.arguments.get_view(name) is .Some(prior) {
+        let fields = std.mem.take(mut call.fields)
+        for field in move fields {
+            if prior.fields.contains(field) { call.fields.push(move field) }
+        }
         for k in 0..call.names.len() {
             if k >= prior.names.len() || call.names[k] != prior.names[k] { call.names[k] = "" }
         }
     } else {
         call.line = t[i].line
+        call.position = i
         call.tokens = invocation_size(t, i)
     }
     rev.arguments.insert(name.clone(), move call)
 }
 
-priv fn project_path(names: Vec<str>, slot: u64, suffix: str) -> Option<str> {
-    if slot >= names.len() || names[slot].is_empty() { return .None }
-    .Some("${names[slot]}${suffix}")
+priv fn project_path(call: ForwardedCall, slot: u64, suffix: str) -> Option<str> {
+    if slot < call.names.len() && !call.names[slot].is_empty() {
+        return .Some("${call.names[slot]}${suffix}")
+    }
+    for field in call.fields {
+        if field.slot != slot { continue }
+        if suffix == field.suffix || suffix.starts_with("${field.suffix}.") {
+            return .Some("${field.name}${suffix[field.suffix.len()..]}")
+        }
+    }
+    .None
 }
 
 // Resolve a renamed parameter by position, without changing the operand
 // printed as evidence. Preserve the suffix of simple paths such as xs.len.
-priv fn forwarded_path(operand: str, helper: Revision, names: Vec<str>, keep_local: bool = false) -> Option<str> {
+priv fn forwarded_path(operand: str, helper: Revision, call: ForwardedCall, keep_local: bool = false) -> Option<str> {
     for i in 0..helper.inputs.len() {
         let name = helper.inputs[i].name
         if operand == name || operand.starts_with("${name}.") {
-            return project_path(names, i, operand[name.len()..])
+            return project_path(call, i, operand[name.len()..])
         }
     }
     for path in helper.projections {
         if operand != path.name && !operand.starts_with("${path.name}.") { continue }
-        return project_path(names, path.slot, "${path.suffix}${operand[path.name.len()..]}")
+        return project_path(call, path.slot, "${path.suffix}${operand[path.name.len()..]}")
     }
     if keep_local { return .Some(operand.clone()) }
     .None
 }
 
-priv fn forwarded_operand(operand: str, rev: Revision, names: Vec<str>) -> str {
-    if rev.inputs.len() != names.len() { return operand.clone() }
-    forwarded_path(operand, rev, names) ?? operand.clone()
+priv fn forwarded_operand(operand: str, rev: Revision, call: ForwardedCall) -> str {
+    if call.fields.is_empty() && rev.inputs.len() != call.names.len() { return operand.clone() }
+    forwarded_path(operand, rev, call) ?? operand.clone()
 }
 
 // Follow short chains of new, unambiguous wrappers only when each step
@@ -146,7 +211,7 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
     let .Some(callee) = right.revisions.get_view(key) else { return rows }
     let inner = helper_guards(key, right, names, depth - 1)
     for row in move inner {
-        let .Some(path) = forwarded_path(row.alias, callee[0], call.names) else { continue }
+        let .Some(path) = forwarded_path(row.alias, callee[0], call) else { continue }
         row.alias = path.clone()
         rows.push(move row)
     }
@@ -154,11 +219,10 @@ priv fn helper_guards(id: str, right: ReviewIndex, names: Map<str, str>, depth: 
 }
 
 priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, helpers: Vec<str>, by_name: Map<str, str>) -> Vec<Condition> {
-    let names: Vec<str> = []
-    for param in old.inputs { names.push(param.name.clone()) }
+    let inputs = prior_inputs(old, new)
     let targets = new.conditions.clone()
     for i in 0..targets.len() {
-        let name = forwarded_operand(targets[i].operand, new, names)
+        let name = forwarded_operand(targets[i].operand, new, inputs)
         targets[i].alias = move name
     }
     for id in helpers {
@@ -169,10 +233,10 @@ priv fn condition_targets(old: Revision, new: Revision, right: ReviewIndex, help
         for target in move guards {
             let name = target.alias.clone()
             if new.arguments.get_view(callee) is .Some(call) {
-                let .Some(mapped) = forwarded_path(target.alias, helper, call.names, target.helper == id) else { continue }
+                let .Some(mapped) = forwarded_path(target.alias, helper, call, target.helper == id) else { continue }
                 name = mapped.clone()
             }
-            target.alias = forwarded_operand(name, new, names)
+            target.alias = forwarded_operand(name, new, inputs)
             targets.push(move target)
         }
     }

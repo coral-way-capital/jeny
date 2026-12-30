@@ -1,0 +1,120 @@
+namespace jeny
+
+@derive(std.Json)
+priv struct CycleCut {
+    before_members: u64,
+    largest_remaining: u64,
+    edges: Vec<CycleEdge> = [],
+}
+
+@derive(Copy)
+priv struct ValueSite { from: u64, to: u64, index: u64 }
+
+priv struct ValueNode {
+    incoming: Vec<u64> = [],
+    outgoing: Vec<u64> = [],
+}
+
+priv struct ValueGraph {
+    nodes: Vec<ValueNode> = [],
+    sites: Vec<ValueSite> = [],
+}
+
+// Keep parallel declarations separate. Removing one import site can leave
+// the same dependency intact. Self-imports cannot change component sizes.
+priv fn value_graph(row: Insight) -> ValueGraph {
+    let graph = ValueGraph {}
+    let ids: Map<str, u64> = Map.new()
+    for path in row.members {
+        ids.insert_str_view(path, graph.nodes.len())
+        graph.nodes.push(ValueNode {})
+    }
+    for i in 0..row.edges.len() {
+        let edge = row.edges[i]
+        if edge.kind != "value" || edge.from == edge.to { continue }
+        let .Some(from) = ids.lookup(edge.from) else { continue }
+        let .Some(to) = ids.lookup(edge.to) else { continue }
+        graph.nodes[from].outgoing.push(graph.sites.len())
+        graph.nodes[to].incoming.push(graph.sites.len())
+        graph.sites.push(ValueSite { from: from, to: to, index: i })
+    }
+    graph
+}
+
+// Project just the adjacency lists for the existing iterative SCC walk.
+priv fn largest_value_group(graph: ValueGraph, skip: Vec<u64>) -> u64 {
+    let g = ModuleGraph {}
+    for _ in graph.nodes { g.nodes.push(Vertex { path: "" }) }
+    for i in 0..graph.sites.len() {
+        if skip.contains(i) { continue }
+        let site = graph.sites[i]
+        g.nodes[site.from].edges.push(Arc { target: site.to, line: 0 })
+        g.nodes[site.to].incoming.push(site.from)
+    }
+    let largest: u64 = 0
+    for group in components(g).members { largest = std.num.max(largest, group.len()) }
+    largest
+}
+
+@derive(Copy)
+priv struct CutTrial { site: u64, size: u64 }
+
+priv fn record_cut(mut row: Insight, graph: ValueGraph, sites: Vec<u64>, before: u64, remaining: u64) {
+    let cut = CycleCut { before_members: before, largest_remaining: remaining }
+    for i in sites { cut.edges.push(row.edges[graph.sites[i].index].clone()) }
+    row.cut_candidates.push(move cut)
+}
+
+// If no individual site suffices, try detaching a module on either side.
+// A candidate is always a complete set of at most three value imports.
+priv fn grouped_cut(mut row: Insight, graph: ValueGraph, before: u64, budget: u64) {
+    let tried: u64 = 0
+    for node in graph.nodes {
+        for sites in [node.outgoing.clone(), node.incoming.clone()] {
+            if sites.is_empty() || sites.len() > 3 { continue }
+            if tried == budget { return }
+            tried += 1
+            let remaining = largest_value_group(graph, sites)
+            if remaining >= before { continue }
+            record_cut(mut row, graph, sites, before, remaining)
+            return
+        }
+    }
+}
+
+// Test individual sites in stable order, sampling across the full group on
+// dense graphs. Prefer the largest measured reduction, then source order.
+priv fn suggest_cuts(mut row: Insight) {
+    if !(row.runtime_cycle is .Some(true)) || row.members.len() < 3 { return }
+    let graph = value_graph(row)
+    let before = largest_value_group(graph, [])
+    if before < 3 { return }
+    let budget = std.num.max(1u64, 1000000 / (graph.sites.len() + graph.nodes.len()))
+    let n = std.num.min(graph.sites.len(), std.num.min(512u64, budget))
+    let trials: Vec<CutTrial> = []
+    for k in 0..n {
+        let i = k * graph.sites.len() / n
+        let size = largest_value_group(graph, [i])
+        if size < before { trials.push(CutTrial { site: i, size: size }) }
+        if size == 1 { break }
+    }
+    trials.sort_by { x, y => if x.size == y.size { x.site.cmp(y.site) } else { x.size.cmp(y.size) } }
+    for j in 0..std.num.min(3u64, trials.len()) {
+        record_cut(mut row, graph, [trials[j].site], before, trials[j].size)
+    }
+    if trials.is_empty() { grouped_cut(mut row, graph, before, n) }
+}
+
+priv fn show_cuts(mut text: str, cuts: Vec<CycleCut>, limit: u64) {
+    for i in 0..std.num.min(cuts.len(), limit) {
+        let cut = cuts[i]
+        text.push("    Value cut ${i + 1}   largest value component ${cut.before_members} -> ${cut.largest_remaining}")
+        if cut.edges.len() > 1 { text.push("   change these imports together") }
+        text.push("\n")
+        for edge in cut.edges {
+            text.push("      ${printable(edge.from)}:${edge.line} -> ${printable(edge.to)}")
+            show_import_kind(mut text, edge.kind, edge.names, edge.dynamic, limit)
+        }
+    }
+    more_details(mut text, cuts.len(), limit, "value cut")
+}

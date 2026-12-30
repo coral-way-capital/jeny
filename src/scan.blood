@@ -73,6 +73,7 @@ priv fn discover(opts: Options, mut report: Report, mut facts: Facts) -> Vec<str
         return files
     }
     facts.config = read_project(opts.root, mut report)
+    if !(opts.command is .Review) { facts.inherited = inherited_allowlist(opts.root, mut report) }
     if !report.warnings.is_empty() { return files }
     for pattern in opts.excludes { facts.config.ignore.push(pattern.clone()) }
     walk(opts.root, facts.config.ignore, mut report)
@@ -116,7 +117,7 @@ priv fn needs_graph(cmd: Command) -> bool {
 priv fn inspect_names(mut report: Report, mut corpus: Corpus, path: str, lang: Language, mut t: Vec<Token>, scopes: Vec<Scope>) {
     let checks = report.checks
     mark_bindings(mut t, scopes, lang)
-    silent_failures(mut report, path, lang, t, scopes)
+    silent_failures(mut report, mut corpus.facts, path, lang, t, scopes)
     if needs_graph(corpus.facts.command) {
         collect_dependencies(mut corpus.facts.links, path, t, scopes, lang)
     }
@@ -239,7 +240,7 @@ priv fn analyze_project(opts: Options) -> Analysis needs { std.sys.Fs } {
     let paths = discover(opts, mut report, mut corpus.facts)
     let prior = report.warnings.len()
     for path in paths { read_source(mut report, mut corpus, path) }
-    if opts.command is .Next | .Improve { display_warnings(mut report, prior) }
+    if opts.command is .Scan | .Check | .Next | .Improve { display_warnings(mut report, prior) }
     if report.files.is_empty() && report.warnings.is_empty() {
         warn(mut report, opts.root, "No supported source files found.")
     }

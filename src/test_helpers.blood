@@ -1,0 +1,181 @@
+namespace jeny
+
+priv struct TestHelpers {
+    bodies: Map<str, TestCase> = Map.new(),
+    exported: Map<str, str> = Map.new(),
+    imports: Map<str, NamedImport> = Map.new(),
+    files: Set<str> = Set.new(),
+}
+
+// Imports carry the originating file and any local alias. A matching
+// function name elsewhere in the project is insufficient evidence.
+priv fn test_import(mut helpers: TestHelpers, path: str, t: Vec<Token>, i: u64) {
+    if word(t, i + 1) == "type" { return }
+    let from = import_end(t, i)
+    if from == i { return }
+    let .Some(module) = caller_module(t, from, path) else { return }
+    if identifier_at(t, i + 1) {
+        let name = t[i + 1].text
+        helpers.imports.insert("${path}\u{0}${name}", NamedImport {
+            source: module.clone(), exported: "default", local: name.clone(), line: t[i].line,
+        })
+    }
+    if before(t, from) != "}" { return }
+    let open = t[from - 1].mate
+    for k in open + 1..from - 1 {
+        if !binding_start(t, k) { continue }
+        let .Some(link) = import_pair(t, k, module) else { continue }
+        helpers.imports.insert("${path}\u{0}${link.local}", link.clone())
+    }
+}
+
+priv fn helper_export(mut helpers: TestHelpers, path: str, t: Vec<Token>, locals: LocalFunctions, i: u64) {
+    if word(t, i + 1) != "{" || !paired(t, i + 1) { return }
+    let end = t[i + 1].mate
+    if word(t, end + 1) == "from" { return }
+    for k in i + 2..end {
+        if !binding_start(t, k) { continue }
+        let .Some(entry) = local_scope(locals, t, k) else { continue }
+        let name = if word(t, k + 1) == "as" { word(t, k + 2) } else { word(t, k) }
+        unique_key(mut helpers.exported, "${path}\u{0}${name}", line_key(path, entry.head))
+    }
+}
+
+@derive(Copy)
+priv struct AssertionSpan {
+    start: u64,
+    end: u64,
+    callback: u64 = std.u64.MAX,
+}
+
+// A named test callback occupies the argument after the title and optional
+// options object. A timeout or trailing comma can follow that callback.
+priv fn test_callback(t: Vec<Token>, span: TestSpan) -> u64 {
+    if span.title_at >= span.last || word(t, span.title_at + 1) != "," { return std.u64.MAX }
+    let pos = span.title_at + 2
+    if word(t, pos) == "{" { pos = after_group(t, pos) + 1 }
+    if pos >= span.last || before(t, pos) != "," { return std.u64.MAX }
+    if pos + 1 == span.last || word(t, pos + 1) == "," { return pos }
+    std.u64.MAX
+}
+
+priv fn generic_test_call(t: Vec<Token>, i: u64, lang: Language) -> bool {
+    if !(lang is .TypeScript) || word(t, i + 1) != "<" { return false }
+    let open = after_generics(t, i + 1)
+    open > i + 1 && word(t, open) == "(" && word(t, after_group(t, open)) != "{"
+}
+
+priv fn assertion_call(mut item: TestCase, t: Vec<Token>, i: u64, locals: LocalFunctions) {
+    if local_scope(locals, t, i) is .Some(entry) {
+        item.calls.push(line_key(item.location.path, entry.head))
+    } else {
+        item.calls.push("${item.location.path}\u{0}${t[i].text}")
+    }
+}
+
+priv fn assertion_body(mut item: TestCase, t: Vec<Token>, lang: Language, body: AssertionSpan, locals: LocalFunctions) {
+    let i = body.start
+    while i < body.end {
+        if (try locals.ends.get(i)) is .Ok(last) { i = last + 1; continue }
+        if assertion(t, i, lang) {
+            item.count += 1
+            if is_web(lang) { record_check(mut item, t, i) }
+        } else if is_web(lang) && named_reference(t, i) {
+            if body.callback == i || free_call(t, i) || generic_test_call(t, i, lang) {
+                assertion_call(mut item, t, i, locals)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn assertion_file(path: str, t: Vec<Token>, lang: Language) -> bool {
+    if test_file(path) { return true }
+    for i in 0..t.len() { if assertion(t, i, lang) { return true } }
+    false
+}
+
+priv fn exported_test_name(t: Vec<Token>, head: u64, binding: u64) -> str {
+    let start = if before(t, binding) == "const" { binding - 1 } else { header_start(t, head) }
+    if before(t, start) != "export" { return "" }
+    if word(t, start) == "default" { "default" } else { t[binding].text.clone() }
+}
+
+priv fn collect_test_helpers(mut helpers: TestHelpers, path: str, t: Vec<Token>, lang: Language, scopes: Vec<Scope>, locals: LocalFunctions) {
+    for i in 0..t.len() {
+        if t[i].text == "import" { test_import(mut helpers, path, t, i) }
+        if t[i].text == "export" { helper_export(mut helpers, path, t, locals, i) }
+    }
+    for s in scopes {
+        let .Some(binding) = local_function(t, s) else { continue }
+        let id = line_key(path, s.head)
+        let name = exported_test_name(t, s.head, binding)
+        if !name.is_empty() { unique_key(mut helpers.exported, "${path}\u{0}${name}", id) }
+        let body = TestCase { title: s.name.clone(), skipped: false, location: at_line(path, t[s.head].line) }
+        assertion_body(mut body, t, lang, AssertionSpan { start: s.first, end: s.limit }, locals)
+        helpers.bodies.insert(move id, move body)
+    }
+}
+
+priv fn test_helper_id(helpers: TestHelpers, call: str) -> str {
+    let .Some(link) = helpers.imports.get_view(call) else { return call.clone() }
+    let site = ImportSite { file: "", target: link.source.clone(), line: link.line, lang: .TypeScript }
+    let .Some(path) = resolved_site(helpers.files, ImportTable {}, site) else { return "" }
+    helpers.exported.get_str("${path}\u{0}${link.exported}") ?? ""
+}
+
+priv struct AssertionWalk {
+    active: Vec<str> = [],
+    visits: Map<str, u64> = Map.new(),
+    remaining: u64 = 4096,
+}
+
+// Count every call. Matcher comparison only needs to know whether an
+// operand is unique, so a third visit adds no further matcher evidence.
+priv fn include_checks(mut result: TestCase, body: TestCase, id: str, mut walk: AssertionWalk) {
+    result.count += body.count
+    let n = walk.visits.get_str(id) ?? 0
+    if n >= 2 { return }
+    walk.visits.insert_str_view(id, n + 1)
+    if n == 0 { result.helpers.push(body.location.clone()) }
+    for key in body.checks.keys_view() {
+        let .Some(checks) = body.checks.get_view(key) else { continue }
+        for check in checks { result.checks.push_entry(key.clone(), check.clone()) }
+    }
+}
+
+priv fn follow_assertions(mut result: TestCase, calls: Vec<str>, helpers: TestHelpers, mut walk: AssertionWalk) {
+    if walk.active.len() >= 16 { return }
+    for call in calls {
+        if walk.remaining == 0 { return }
+        walk.remaining -= 1
+        let id = test_helper_id(helpers, call)
+        let .Some(body) = helpers.bodies.get_view(id) else { continue }
+        if walk.active.contains(id) { continue }
+        include_checks(mut result, body, id, mut walk)
+        walk.active.push(move id)
+        follow_assertions(mut result, body.calls, helpers, mut walk)
+        let _ = walk.active.pop() ?? ""
+    }
+}
+
+priv fn expanded_case(item: TestCase, helpers: TestHelpers) -> TestCase {
+    let result = item.clone()
+    let walk = AssertionWalk {}
+    follow_assertions(mut result, item.calls, helpers, mut walk)
+    result
+}
+
+// The test file may be unchanged, and a helper losing its final assertion
+// may no longer be indexed. Keep the original site as evidence in that case.
+priv fn cite_changed_helper(mut row: Insight, a: TestCase, b: TestCase, scope: ReviewScope) {
+    for loc in b.helpers {
+        if scope.changed.contains_str(loc.path) { row.location = loc.clone(); return }
+    }
+    for loc in a.helpers {
+        if !scope.changed.contains_str(loc.path) { continue }
+        row.location = loc.clone()
+        row.side = "before"
+        return
+    }
+}

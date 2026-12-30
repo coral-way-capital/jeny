@@ -2,7 +2,7 @@
 
 **Your favorite code janitor**
 
-Jeny 0.11.0 is a code scanner written in Blood. It checks TypeScript,
+Jeny 0.12.0 is a code scanner written in Blood. It checks TypeScript,
 JavaScript, Rust and Blood, even in a mixed repository. The Linux x86-64
 release is one statically linked executable. Static checks need no language
 tools, plugins, configuration, model or network access. Git comparisons
@@ -15,13 +15,13 @@ is optional and installed separately. AI notes never change a CI verdict.
 
 ## Install on Linux x86-64
 
-Download the executable and checksum list from the [v0.11.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.11.0)
+Download the executable and checksum list from the [v0.12.0 release](https://github.com/coral-way-capital/jeny/releases/tag/v0.12.0)
 into an empty directory. The archive on that page also includes the
 examples, source and tests.
 
 ```sh
-base=https://github.com/coral-way-capital/jeny/releases/download/v0.11.0
-name=jeny-0.11.0-linux-x86_64
+base=https://github.com/coral-way-capital/jeny/releases/download/v0.12.0
+name=jeny-0.12.0-linux-x86_64
 curl -fLO "$base/$name"
 curl -fLO "$base/SHA256SUMS"
 sha256sum --ignore-missing --check SHA256SUMS &&
@@ -36,6 +36,10 @@ The examples below assume `$HOME/.local/bin` is on `PATH`.
 Run from a clean repository root to use HEAD as your baseline. Jeny selects
 one task by default. Your existing coding agent can consume the JSON, make
 a change and ask Jeny to check the result. Jeny saves no task database.
+An unscoped queue may rank a hotspot outside your cleanup first. Use
+`jeny next --path 'src/**' --json` to narrow the queue before selecting
+the top result. `summary.available_tasks` counts the tasks in scope and
+`summary.selected_tasks` counts the tasks returned.
 
 ```sh
 jeny next --json
@@ -128,7 +132,7 @@ needed to analyze your own project.
 | What contributes to complexity? | `explain [PATH]` | See which branches and nesting levels contributed to a function’s complexity. |
 | What issues are present? | `scan [PATH]` | The original four-file demo has five findings. |
 | What makes a function harder to follow? | `metrics [PATH]` | Counts decisions by kind, overlapping local variables and visible operations. |
-| Which files depend on each other? | `coupling [PATH]` | Summarizes cycles and boundary violations. Use `--top N` for modules or `--explain` for all imports. |
+| Which files depend on each other? | `coupling [PATH]` | Summarizes cycles and boundary violations. Use `--explain` for bounded details, `--top N` to change the limit and `--json` for the selected graph. |
 | Where have two copies diverged? | `drift [PATH]` | Finds similar calculations with one different operator, method or value. |
 | Which complex functions change often? | `hotspots [PATH]` | Ranks functions by first-parent Git history, defaulting to 90 days. |
 | Should CI pass? | `check [PATH]` | Returns 1 if a complete scan finds any issue. |
@@ -203,7 +207,7 @@ Scan the whole project for the best coverage of references.
 | Parameters | Maximum 6 declared parameters | `--max-params` |
 | Simultaneously live locals | Maximum 10 | `--max-live` |
 | Kinds of side effect | Maximum 3 | `--max-effects` |
-| Possible swallowed exceptions | Empty or sentinel-only handlers | `silent-failure` finding |
+| Possible swallowed exceptions | Empty handlers and sentinel fallbacks, including `{}` | `silent-failure` finding |
 | Unreferenced private functions and unreachable statements | Enabled | `--no-dead-code` |
 | Unused imports | Enabled for JavaScript, TypeScript and Rust | `--no-unused-imports` |
 
@@ -231,10 +235,12 @@ checker, build configuration, macro expansion, or runtime knowledge.
 | Rust | `.rs` | Named functions and methods, including generics and lifetimes |
 | Blood | `.blood` | Named functions, dotted methods and signatures with effects |
 
-Recognized nested functions have independent scores. Rust and Blood closures
-contribute to their parent. Ranges are one-based and inclusive. Code lines
-include signatures and braces and exclude blank and comment-only lines
-outside literals. A destructured parameter counts once. A Rust receiver
+Recognized nested functions have independent scores. The `function-lines`
+limit excludes lines belonging only to a nested function or callback.
+A line with parent code around a callback counts once in the parent.
+Rust and Blood closures contribute to their parent. Ranges are one-based
+and inclusive, including the full nested source. Code lines include
+signatures and braces and exclude blank and comment-only lines outside literals. A destructured parameter counts once. A Rust receiver
 also counts once.
 
 ### Complexity
@@ -349,7 +355,10 @@ with exit 2. For `scan` and `check`, `--json` emits one object with the
 version, root, limits, enabled checks, summary, files and functions,
 findings, and warnings. Use `--json --explain` for decision-level evidence.
 
-Findings use paths relative to `root`. Metric findings carry `value` and
+For `scan src`, file and finding paths include `src/` so you can open them
+from the directory where you ran Jeny. An absolute scan path produces
+absolute paths. The `root` field identifies the scan directory.
+Metric findings carry `value` and
 `threshold`. Copies include `location`, `original` and, when applicable,
 `renames`. The `renamed_blocks` count is included in `duplicated_blocks`.
 Reference and unreachable findings carry `symbol` and `reason` and use
@@ -383,14 +392,23 @@ Create `jeny.json` at the root you scan. Run `jeny scan .` or
   Jeny rejects invalid JSON configuration before scanning.
 - `allowlist` entries specify a rule and a path or symbol. When both are
   present, both must match. The reason is optional. For a single site,
-  put `// jeny-ignore-next-line silent-failure` immediately above the
-  flagged line. The file still contributes to other checks. Reports show
-  the count in `summary.suppressed`. Review flags new suppression comments.
+  put `// jeny-ignore-next-line silent-failure -- a failed check denies access`
+  immediately above the flagged line. The file still contributes to other checks.
+  Scan and check show the suppressed count beside the finding total when
+  exceptions apply. JSON keeps the count in `summary.suppressed`.
+  Review flags new suppression
+  comments and distinguishes scoped exceptions with a reason.
+  See [silent failures](COMMANDS.md#metrics-and-silent-failures) for how
+  to interpret fail-closed values and empty-object fallbacks.
 - `boundaries` lists forbidden internal dependencies. Here code under
   `src/domain` may not import files under `src/ui`. Paths in boundary
   pairs are rooted at the scan directory. See `jeny coupling --explain`.
-- Directory scans read configuration at the selected root only. A direct
-  file bypasses directory configuration. Git comparisons use the repository root, combine
+- Directory scans read configuration in the selected directory and also
+  inherit the nearest Git checkout's root `allowlist`. Outside Git, running
+  `jeny scan src` also uses the working directory's allowlist. Each
+  allowlist matches paths relative to its own configuration file. Ignores
+  and boundaries still come from the selected directory. A direct file
+  bypasses directory configuration. Git comparisons use the repository root, combine
   exclusions across both snapshots and respect Git ignores when discovering
   untracked files. Ordinary directory scans use Jeny’s own patterns.
 - The walker skips symlinks, dependency and output folders including

@@ -1,6 +1,6 @@
 namespace jeny
 
-priv fn release_version() -> str { "0.11.0" }
+priv fn release_version() -> str { "0.12.0" }
 
 priv fn banner() -> str { "Jeny ${release_version()}  |  Your favorite code janitor\n" }
 
@@ -140,6 +140,7 @@ priv fn scan_summary(report: Report, check: bool) -> str {
         out.push("Quality check ${verdict}   ")
     }
     out.push(label_count(report.findings.len(), "finding"))
+    if report.summary.suppressed > 0 { out.push("   ${report.summary.suppressed} suppressed") }
     out.push("   ")
     out.push(label_count(report.summary.duplicated_blocks, "duplicate block"))
     out.push("\n")
@@ -179,7 +180,6 @@ priv fn render(report: Report, opts: Options, check: bool) -> str {
     else { brief_scan(mut out, report, opts.top, opts.metrics && opts.filters.rules.is_empty()) }
     if report.ai is .Some(ai) { out.push(show_ai(ai)) }
     if !report.duplicates_enabled { out.push("\nDuplicate detection disabled.\n") }
-    show_suppressed(mut out, report.summary.suppressed)
     out.push(scan_summary(report, check))
     out
 }
@@ -252,11 +252,7 @@ priv fn git_review(opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env,
 priv fn advice(mut analysis: Analysis, opts: Options) -> Outcome needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Clock } {
     if opts.command is .Next { return next_tasks(analysis, opts) }
     if opts.command is .Hotspots { return hotspots(analysis, opts) }
-    if opts.command is .Coupling {
-        let graph = coupling(analysis)
-        filter_advice(mut graph, analysis, opts.filters)
-        return graph
-    }
+    if opts.command is .Coupling { return coupling(analysis, opts) }
     if opts.command is .Drift { return drift(analysis) }
     if opts.command is .Review {
         let original = opts.clone()
@@ -307,6 +303,7 @@ priv fn finish_command(mut analysis: Analysis, opts: Options) -> u8 needs { std.
         } else { incomplete_ai() }
         analysis.report.ai = .Some(move notes)
     }
+    display_scan(mut analysis.report)
     emit_report(analysis.report, opts)?
 }
 
